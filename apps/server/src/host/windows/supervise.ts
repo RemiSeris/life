@@ -93,6 +93,28 @@ export interface SupervisorMachine {
   wait: (ms: number) => Promise<void>;
 }
 
+/** How long the tray's menu read may take: it reads the integrations, some over the network, and the minute's loop
+ * waits on it. */
+export const MENU_READ_MS = 30 * SECOND;
+
+/** `read`'s answer, or `fallback` once `ms` passed without one (the read itself may still finish, unheard). */
+export async function within<T>(
+  read: Promise<T>,
+  ms: number,
+  fallback: () => T
+): Promise<T> {
+  let timer: Timer | undefined;
+  const late = new Promise<"late">((resolve) => {
+    timer = setTimeout(() => resolve("late"), ms);
+  });
+  try {
+    const first = await Promise.race([read, late]);
+    return first === "late" ? fallback() : first;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** The supervisor's decisions, apart from the machine: what to keep running when, and what the tray shows. */
 export function supervisorOf(machine: SupervisorMachine) {
   const children = new Map<string, Child>();
@@ -555,9 +577,17 @@ export async function superviseCommand(): Promise<number> {
     },
   });
 
+  // The menu's own items (Set up, Pair, Quit) before the first reconcile, which may take a while: never an empty tray.
+  tell(lastMenu);
   // Setup's page by itself while Life isn't set up or no phone is paired, as the Mac's window opens.
-  const first = await supervisor.reconcile();
-  if (
+  // A first read that failed leaves Life running and opens no page: the next minute reconciles again.
+  const first = await supervisor.reconcile().catch((error: unknown) => {
+    reportSupervisorError(error);
+    return undefined;
+  });
+  if (first === undefined) {
+    // Nothing known yet: no page opens on a guess.
+  } else if (
     first.started &&
     settings().voice?.transcriber === "local" &&
     speechToRecheck() !== undefined
@@ -567,7 +597,13 @@ export async function superviseCommand(): Promise<number> {
     page.open(first.started ? "pair" : undefined);
   }
   let lastHandoffsVersion = computerHandoffsVersionOf(readComputerHandoffs());
-  tell(await supervisor.menu());
+  // The menu reads the integrations, some over the network: one that never answers keeps the tray's last menu.
+  const menuNow = () =>
+    within(supervisor.menu(), MENU_READ_MS, () => {
+      reportSupervisorError(new Error("tray menu read timed out"));
+      return lastMenu;
+    });
+  tell(await menuNow().catch(() => lastMenu));
   supervisor.nightly();
   // Velopack's update: at start and every six hours, applied at the first minute setup is done and no nightly runs (an
   // update may fix a setup that never got to pairing).
@@ -590,7 +626,7 @@ export async function superviseCommand(): Promise<number> {
       .minute()
       .then(() => {
         lastHandoffsVersion = computerHandoffsVersionOf(readComputerHandoffs());
-        return supervisor.menu();
+        return menuNow();
       })
       .then(tell)
       .catch((error: unknown) => {
