@@ -200,6 +200,8 @@ async function build(version: string) {
         ? [
             `--windows-icon=${ICON}`,
             "--windows-title=Life",
+            // Task Manager names a process by its description: "Life", not Bun's default.
+            "--windows-description=Life",
             `--windows-version=${version}.0`,
           ]
         : []),
