@@ -204,6 +204,7 @@ normal publication rules would refuse it. Verify the remote result. The exceptio
 
 ## Workflow
 
+- Code, plans and reviews use two lenses: `ponytail` (ultra: question the ask, then the smallest complete change) and `unhobble` (give models judgment, keep invariants in code). Every review brief names both.
 - Read [how code moves](docs/workflow.md) first: priorities, the path to his devices and to production, and who fixes what when main is red. Main may be red; value lands fast; production is verified.
 - After review and proof, land on main without waiting on pending Life CI. If unsure, run `tools/merge-pr.sh NUMBER --check-only`. Failing checks never block it (see the top of this file).
 - Keep one simulator per thread. Before booting a new interactive simulator run `bun scripts/e2e/simulator.ts` and respect its result. Leave other sessions alone.
