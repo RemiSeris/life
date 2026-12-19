@@ -1,5 +1,13 @@
 # Life
 
+## Landing on main: read this before you hold anything back
+
+Main is the dev branch and it is allowed to be red. Before landing, ask one question: **does this change add value?** If yes, land it now.
+
+- A failing test, build, lint or hosted run on your PR, new or inherited, never holds a landing on main. Name it in the proof and land; the promoter's repair cycle fixes it before production ([how code moves](docs/workflow.md)).
+- Only these hold a landing: an invariant broken (privacy, security, his data, sends), the door refusing, a required review not clear, or the change not delivering its value.
+- Never stop to fix an unrelated failure, never wait on CI, never re-review for small things.
+
 ## Development phase
 
 Life is in private pilot. There is no commitment to support earlier Life versions.
@@ -197,7 +205,7 @@ normal publication rules would refuse it. Verify the remote result. The exceptio
 ## Workflow
 
 - Read [how code moves](docs/workflow.md) first: priorities, the path to his devices and to production, and who fixes what when main is red. Main may be red; value lands fast; production is verified.
-- After review and proof, land on main without waiting on pending Life CI. If unsure, run `tools/merge-pr.sh NUMBER --check-only`. A known new failure still blocks clearance.
+- After review and proof, land on main without waiting on pending Life CI. If unsure, run `tools/merge-pr.sh NUMBER --check-only`. Failing checks never block it (see the top of this file).
 - Keep one simulator per thread. Before booting a new interactive simulator run `bun scripts/e2e/simulator.ts` and respect its result. Leave other sessions alone.
 - Follow [Contributing](CONTRIBUTING.md). Choose your own tools and review strategy. Resolve blocking findings and preserve explicit approvals.
 - Cover fixes with regression cases. Measure prompt changes on relevant cases. Prove reprocessing on the smallest useful copy first.

@@ -17,6 +17,10 @@ When two goals pull apart, the higher one wins.
    correctness is enforced, after the fact, in batches.
 4. **Tidiness comes later.** Style findings are listed, never blocking. A daily cleanup works them down.
 
+**The landing question is only: does this change add value?** A failing test, build, lint or hosted run on a PR, new
+or inherited, never holds a landing on main: name it in the proof and land. Only an invariant gate, the door, a
+required review or a change that doesn't deliver holds it.
+
 Main is the dev branch, and it is allowed to be red. A failing gate on main is normal traffic: the promoter finds it in
 its next batch and repairs it through main. What main must never do is ship a broken app to the owner's devices, and
 the release job guards that separately (release checks, swap health, rollback).
@@ -149,9 +153,9 @@ flowchart TD
   R1 --> R2["One repair builder per target per 6 hours<br/>fixes main through a reviewed PR"]
   F -->|"a style finding"| S1["Printed as listed:, never blocks"]
   S1 --> S2["Daily cleanup lowers the ceilings<br/>(at most 3 small PRs)"]
-  F -->|"a hosted run on your PR"| H1{"New on your head?"}
-  H1 -->|"yes"| H2["Fix it before Result: clear"]
-  H1 -->|"inherited from main"| H3["Cite the run's comparison and land"]
+  F -->|"a check on your PR"| H1{"Does the change add value?"}
+  H1 -->|"yes"| H2["Name the failure in the proof and land:<br/>the repair cycle fixes it"]
+  H1 -->|"it breaks an invariant"| H3["Fix it first:<br/>privacy, security, data, sends"]
 ```
 
 Repairs never weaken a check, drop a regression case or change intended behavior. Mechanical fixes land on their own
@@ -187,6 +191,7 @@ promotion|admissions` are the kill switches.
 | 18 Dec | Speed over polish: merge on a clear review, minor findings go to follow-ups. Building phase: delete legacy without asking. | the owner, in the T3 cutover thread |
 | 19 Dec | Main may be red. Value merged fast wins over a green main; the promoter and its repairs keep production verified. | the owner, this page |
 | 19 Dec | The owner: keep merging on main at full speed; a failed batch is fixed on its own until it is promoted, the rest repaired in the background. A failed batch is repaired on its own snapshot; main keeps moving. Its recheck is that snapshot plus its fixes picked from main, and production folds back into main after. | `plan/2026-12-19-pinned-batch-repair.md` D1-D8 |
+| 19 Dec | The owner: "we don't care about those small things, they're gonna be repaired later; we just want to answer the question, is this added value?" A failing check on a PR, new or inherited, no longer holds a landing; only invariants, the door and required review do. The old "a new failure blocks clear" rule is gone. | `AGENTS.md`, `CONTRIBUTING.md` |
 
 Next: [Contributing](../CONTRIBUTING.md) for the exact door rules, [Releasing](releasing.md) for promotion and
 releases, [the maintainer reference](builders.md) for locks and uncertain writes.
