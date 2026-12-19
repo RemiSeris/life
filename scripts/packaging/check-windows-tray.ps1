@@ -1,0 +1,217 @@
+param([Parameter(Mandatory = $true)][string]$Out)
+# The tray's desktop probe, on a disposable Windows runner: a screenshot proves the interactive desktop; tray.ps1, fed one
+# menu by a fake supervisor that then goes silent, must log `menu` then `frozen`; then UI Automation finds its icon in the
+# notification area, a real click opens its menu, and Active Accessibility clicks "Copy diagnostics..." (a zip of Logs in Downloads) and "Restart Life" (the fake ends).
+# Synthetic only: made-up rows, a sleeping process for the supervisor, a temporary Logs folder.
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') {
+  throw 'This probe requires a disposable Windows runner.'
+}
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ProbeMouse {
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+  public static void Click(int x, int y) { SetCursorPos(x, y); mouse_event(2, 0, 0, 0, UIntPtr.Zero); mouse_event(4, 0, 0, 0, UIntPtr.Zero); }
+  public delegate bool EachWindow(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EachWindow f, IntPtr l);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  // The visible top-level windows of one process: UIA's desktop children leave out a WinForms menu's popup.
+  public static System.Collections.Generic.List<IntPtr> WindowsOf(int process) {
+    var found = new System.Collections.Generic.List<IntPtr>();
+    EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (pid == process && IsWindowVisible(h)) found.Add(h); return true; }, IntPtr.Zero);
+    return found;
+  }
+  public static void RightClick(int x, int y) { SetCursorPos(x, y); mouse_event(8, 0, 0, 0, UIntPtr.Zero); mouse_event(16, 0, 0, 0, UIntPtr.Zero); }
+}
+"@
+# The menu's items through Active Accessibility, the API UIA bridges: the managed UIA client sees a WinForms menu's popup as
+# an empty pane (its items are MSAA children only), so its items are named and clicked here.
+Add-Type -ReferencedAssemblies Accessibility -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Accessibility;
+public static class ProbeAcc {
+  [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr h, uint id, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+  [DllImport("oleacc.dll")] static extern int AccessibleChildren(IAccessible a, int start, int count, [Out] object[] kids, out int got);
+  static IEnumerable<KeyValuePair<string, Action>> Items(IntPtr h) {
+    var iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+    object o;
+    if (AccessibleObjectFromWindow(h, 0xFFFFFFFC, ref iid, out o) != 0) yield break;
+    var acc = (IAccessible)o;
+    var kids = new object[acc.accChildCount];
+    int got;
+    AccessibleChildren(acc, 0, kids.Length, kids, out got);
+    for (int i = 0; i < got; i++) {
+      var child = kids[i] as IAccessible;
+      if (child != null) { var c = child; yield return new KeyValuePair<string, Action>(c.get_accName(0), () => c.accDoDefaultAction(0)); }
+      else if (kids[i] is int) { var id = (int)kids[i]; yield return new KeyValuePair<string, Action>(acc.get_accName(id), () => acc.accDoDefaultAction(id)); }
+    }
+  }
+  public static string[] Names(IntPtr h) { var n = new List<string>(); foreach (var i in Items(h)) n.Add(i.Key); return n.ToArray(); }
+  public static bool Do(IntPtr h, string name) { foreach (var i in Items(h)) if (i.Key == name) { i.Value(); return true; } return false; }
+}
+"@
+[void](New-Item -ItemType Directory -Force -Path $Out)
+$logs = Join-Path $Out 'Logs'
+[void](New-Item -ItemType Directory -Force -Path $logs)
+$trayLog = Join-Path $logs 'tray.log'
+$checkLog = Join-Path $Out 'check.log'
+Set-Content -LiteralPath $checkLog -Value 'made-up speech check'
+$ellipsis = [char]0x2026
+
+function Shot([string]$name) {
+  $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+  $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+  $g = [System.Drawing.Graphics]::FromImage($bmp)
+  try {
+    $g.CopyFromScreen($b.Left, $b.Top, 0, 0, $bmp.Size)
+    $bmp.Save((Join-Path $Out "$name.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+  } finally { $g.Dispose(); $bmp.Dispose() }
+  Write-Host "Screenshot $name ($($b.Width)x$($b.Height))"
+}
+
+function WaitFor([string]$what, [int]$seconds, [scriptblock]$done) {
+  $until = (Get-Date).AddSeconds($seconds)
+  while ((Get-Date) -lt $until) {
+    $r = & $done
+    if ($r) { return $r }
+    Start-Sleep -Milliseconds 250
+  }
+  throw "Timed out after ${seconds}s waiting for $what"
+}
+
+function TrayStates { if (Test-Path -LiteralPath $trayLog) { @(Get-Content -LiteralPath $trayLog | ForEach-Object { ($_ -split ' ', 2)[1] }) } else { @() } }
+
+Shot 'desktop'
+
+# A child's log held open for writing, as Life's children keep theirs: "Copy diagnostics..." must still read it.
+$held = [System.IO.File]::Open((Join-Path $logs 'life-gateway.log'), 'Append', 'Write', 'ReadWrite')
+$heldBytes = [System.Text.Encoding]::UTF8.GetBytes("made-up gateway line`r`n")
+$held.Write($heldBytes, 0, $heldBytes.Length); $held.Flush()
+
+$fake = Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 900' -WindowStyle Hidden -PassThru
+$dir = Join-Path $PWD 'apps\server\src\host\windows'
+$psi = New-Object System.Diagnostics.ProcessStartInfo 'powershell.exe'
+$psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$dir\tray.ps1`" -Icon `"$dir\tray.ico`" -BrokenIcon `"$dir\tray-broken.ico`" -SupervisorPid $($fake.Id) -Exe `"$env:SystemRoot\System32\whoami.exe`" -Logs `"$logs`" -CheckLog `"$checkLog`" -FrozenAfterTicks 10"
+$psi.UseShellExecute = $false
+$psi.RedirectStandardInput = $true
+$psi.RedirectStandardOutput = $true
+$tray = [System.Diagnostics.Process]::Start($psi)
+$clicks = $tray.StandardOutput.ReadToEndAsync()
+try {
+  WaitFor 'the tray to start' 30 { (TrayStates) -contains 'started' } | Out-Null
+  $tray.StandardInput.WriteLine('{"broken":false,"rows":[{"dot":"ok","text":"Example source"}]}')
+  $tray.StandardInput.Flush()
+  # Then silent: 10 ticks of 400 ms, so frozen within seconds; 30 s is the bound.
+  $states = WaitFor 'menu then frozen in tray.log' 30 {
+    $s = TrayStates
+    $m = [array]::IndexOf($s, 'menu')
+    if ($m -ge 0 -and [array]::LastIndexOf($s, 'frozen') -gt $m) { $s }
+  }
+  Write-Host "tray.log states: $($states -join ', ')"
+  Shot 'frozen'
+
+  # UI Automation: the tray's icon in the notification area, or behind its chevron.
+  $AE = [System.Windows.Automation.AutomationElement]
+  $all = [System.Windows.Automation.Condition]::TrueCondition
+  $root = $AE::RootElement
+  function LifeIcon {
+    foreach ($w in $root.FindAll('Children', $all)) {
+      if ($w.Current.ClassName -notin @('Shell_TrayWnd', 'NotifyIconOverflowWindow', 'TopLevelWindowForOverflowXamlIsland')) { continue }
+      foreach ($e in $w.FindAll('Descendants', $all)) { if ($e.Current.Name -like 'Life*') { return $e } }
+    }
+  }
+  function TreeNames {
+    foreach ($w in $root.FindAll('Children', $all)) {
+      if ($w.Current.ClassName -notin @('Shell_TrayWnd', 'NotifyIconOverflowWindow', 'TopLevelWindowForOverflowXamlIsland')) { continue }
+      Write-Host "[$($w.Current.ClassName)]"
+      foreach ($e in $w.FindAll('Descendants', $all)) { Write-Host "  $($e.Current.ControlType.ProgrammaticName) '$($e.Current.Name)' id=$($e.Current.AutomationId)" }
+    }
+  }
+  # The menu's item by its text, in a visible window of the tray's process (its menu's popup).
+  function MenuItem([string]$name) {
+    foreach ($h in [ProbeMouse]::WindowsOf($tray.Id)) {
+      if ([ProbeAcc]::Names($h) -contains $name) { return @{ Handle = $h; Name = $name } }
+    }
+  }
+  function TrayWindows {
+    foreach ($h in [ProbeMouse]::WindowsOf($tray.Id)) {
+      $w = $AE::FromHandle($h)
+      Write-Host "tray window [$($w.Current.ClassName)] UIA $($w.Current.ControlType.ProgrammaticName), $($w.FindAll('Descendants', $all).Count) UIA descendants; MSAA items: $(([ProbeAcc]::Names($h)) -join ' | ')"
+    }
+  }
+  # Its item clicked by its default action, as a screen reader would.
+  function ClickItem($item) {
+    if (-not [ProbeAcc]::Do($item.Handle, $item.Name)) { throw "The menu lost '$($item.Name)'" }
+    Write-Host "Clicked '$($item.Name)' through accessibility"
+  }
+  function ShowOverflow {
+    foreach ($e in $root.FindFirst('Children', (New-Object System.Windows.Automation.PropertyCondition($AE::ClassNameProperty, 'Shell_TrayWnd'))).FindAll('Descendants', $all)) {
+      if ($e.Current.Name -match 'hidden icons|Notification Chevron') {
+        try { $e.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { $r = $e.Current.BoundingRectangle; [ProbeMouse]::Click([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)) }
+        Start-Sleep -Seconds 1
+        return
+      }
+    }
+  }
+  # Each way a person opens it, in turn, until the menu's item shows: a left click (the tray's own), UIA's Invoke, a right click.
+  function OpenMenu([string]$item) {
+    foreach ($how in @('left', 'invoke', 'right')) {
+      $icon = LifeIcon
+      if (-not $icon) { ShowOverflow; $icon = LifeIcon }
+      if (-not $icon) { TreeNames; throw 'UI Automation found no Life icon in the notification area' }
+      $r = $icon.Current.BoundingRectangle
+      $x = [int]($r.X + $r.Width / 2); $y = [int]($r.Y + $r.Height / 2)
+      Write-Host "Opening the menu by $how on '$($icon.Current.Name)' at $x,$y"
+      switch ($how) {
+        'invoke' { try { $icon.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { Write-Host "  no Invoke: $($_.Exception.Message)" } }
+        'left' { [ProbeMouse]::Click($x, $y) }
+        'right' { [ProbeMouse]::RightClick($x, $y) }
+      }
+      try {
+        $found = WaitFor "the menu's '$item'" 5 { MenuItem $item }
+        Write-Host "  menu opened by $how"
+        TrayWindows
+        return $found
+      } catch {
+        Shot "no-menu-$how"
+        TrayWindows
+        [System.Windows.Forms.SendKeys]::SendWait('{ESC}')
+      }
+    }
+    TreeNames
+    foreach ($w in $root.FindAll('Children', $all)) { Write-Host "window [$($w.Current.ClassName)] '$($w.Current.Name)' $($w.Current.ControlType.ProgrammaticName)" }
+    throw "No way opened the tray's menu to '$item'"
+  }
+
+  $copy = OpenMenu "Copy diagnostics$ellipsis"
+  Shot 'menu-open'
+  ClickItem $copy
+  $downloads = Join-Path $env:USERPROFILE 'Downloads'
+  $zip = WaitFor 'the diagnostics zip in Downloads' 30 { Get-ChildItem -LiteralPath $downloads -Filter 'Life diagnostics *.zip' -ErrorAction SilentlyContinue | Select-Object -First 1 }
+  WaitFor 'diagnostics-copied in tray.log' 10 { (TrayStates) -contains 'diagnostics-copied' } | Out-Null
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $zipped = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
+  $names = @($zipped.Entries | ForEach-Object Name)
+  $zipped.Dispose()
+  Write-Host "Zipped: $($names -join ', ')"
+  foreach ($want in @('tray.log', 'life-gateway.log', 'check.log')) { if ($names -notcontains $want) { throw "The diagnostics zip has no $want" } }
+  Copy-Item -LiteralPath $zip.FullName -Destination $Out
+
+  $restart = OpenMenu 'Restart Life'
+  ClickItem $restart
+  WaitFor 'restart-clicked in tray.log' 10 { (TrayStates) -contains 'restart-clicked' } | Out-Null
+  WaitFor 'the fake supervisor to end' 30 { $fake.Refresh(); $fake.HasExited } | Out-Null
+  Write-Host 'Restart Life ended the frozen supervisor'
+  Shot 'after-restart'
+} finally {
+  $held.Dispose()
+  if (-not $tray.HasExited) { $tray.Kill() }
+  if (-not $fake.HasExited) { $fake.Kill() }
+  Write-Host "Tray stdout: $($clicks.Result)"
+}
