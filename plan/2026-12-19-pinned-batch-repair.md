@@ -57,4 +57,4 @@ round fixed all its causes and still hit the 4-round cap twice.
 - [x] Picked recheck + publisher admission + brief + caps, with tests
 - [x] Rehearsal: main keeps breaking during repair and the batch still promotes C + fixes; overlapping fixes fold; a conflicting pick falls back; an emergency move mid-recheck; a restart keeps the patched sha; the next batch after the fold
 - [x] Docs: `docs/workflow.md`, `docs/releasing.md`
-- [ ] Independent strict review, land, then the live batch uses it
+- [x] Independent strict review, land (#3698), then the live batch uses it: v0.12.2 carried it to production; v0.12.3's recheck ran on a5cb6d8156 plus its own fixes (713678baae)
