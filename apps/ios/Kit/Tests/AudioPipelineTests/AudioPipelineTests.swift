@@ -497,6 +497,22 @@ extension Array {
     #expect(overrun.millis > 0)
 }
 
+/// 19 Dec 2026: the classic tap's block, written inside `MicCapture.start`, inherited the main actor and the audio
+/// thread calling it trapped on every dictation. The block is called here off the main actor, as the engine does.
+@Test func theTapBlockRunsOffTheMainActorAsTheAudioThreadCallsIt() async throws {
+    let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+    let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1_024))
+    buffer.frameLength = 1_024
+    let (buffers, sink) = MicCapture.Buffers.makeStream()
+    let block = MicCapture.tapBlock(into: sink)
+    // A nonisolated async test runs on the cooperative pool, off the main actor, like the engine's audio thread.
+    block(buffer, AVAudioTime(sampleTime: 0, atRate: 48_000))
+    sink.finish()
+    var taken = 0
+    for try await tap in buffers { taken += 1; #expect(tap.pcm(as: format)?.frameLength == 1_024) }
+    #expect(taken == 1)
+}
+
 @Test internal func pcmDictationRecordingClampsEncodesTracksLevelAndCapsInMemory() throws {
     let recording: DictationRecording = try DictationRecording(encoding: .pcm16kMono)
     try recording.append([-2.0, -0.5, 0.0, 0.5, 2.0])
