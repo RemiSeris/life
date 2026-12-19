@@ -119,6 +119,9 @@ export function isKnown(id) {
       return aiIntegration()?.howFarBack?.picked !== undefined;
     case "you":
       return started();
+    case "agents":
+      // Only ever opened from outside (its setup step, once agents are on): never a step of the first setup.
+      return true;
     default:
       return false;
   }

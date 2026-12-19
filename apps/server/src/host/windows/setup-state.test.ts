@@ -15,6 +15,7 @@ import {
 import {
   createClaudeLines,
   createCodexActions,
+  AGENTS,
   createStepsUI,
   elapsedOf,
   progressOf,
@@ -101,6 +102,15 @@ test("setup-explicit-known-step: an explicit done or broken step opens exactly t
   expect(stepNow()).toBe("ai");
   S.explicitStep = "unknown";
   expect(live()).not.toContain("unknown");
+});
+
+test("a change on the agents page alone redraws it (its state is in the snapshot)", () => {
+  const source = readFileSync(
+    new URL("./setup/setup.js", import.meta.url),
+    "utf8"
+  );
+  const snapshot = source.split("function snapshot() {")[1]?.split("\n}\n")[0];
+  expect(snapshot).toContain("JSON.stringify([S, AGENTS]");
 });
 
 /** Compile the existing setup action once; inject all its side effects. */
@@ -791,5 +801,99 @@ describe("windows-setup-closing", () => {
     expect(page).toContain(
       'addEventListener("pagehide", () => abortStreamsOutside(""))'
     );
+  });
+});
+
+describe("agent accounts", () => {
+  const row = (over: Record<string, unknown>) => ({
+    canInstall: false,
+    canSignIn: false,
+    canSignOut: false,
+    canUpdate: false,
+    enabled: true,
+    instanceId: "alpha",
+    label: "Alpha",
+    ready: true,
+    signedIn: false,
+    ...over,
+  });
+
+  test("never a step of the first setup; only opened from outside", () => {
+    S.explicitStep = "";
+    expect(live()).not.toContain("agents");
+    S.explicitStep = "agents";
+    expect(live()).toContain("agents");
+  });
+
+  test("each account offers only what T3 says can be done now", () => {
+    AGENTS.rows = [
+      row({ canSignIn: true, instanceId: "a" }),
+      row({
+        account: "someone@example.test",
+        canSignOut: true,
+        canUpdate: true,
+        instanceId: "b",
+        signedIn: true,
+      }),
+      row({ enabled: false, instanceId: "c", note: "Turned off" }),
+    ];
+    const page = createStepsUI({ LANGS, S }).agents();
+    expect(page).toContain('data-agent-sign-in="a"');
+    expect(page).not.toContain('data-agent-sign-in="b"');
+    expect(page).toContain("Signed in as someone@example.test");
+    expect(page).toContain('data-agent-update="b"');
+    expect(page).toContain('data-agent-sign-out="b"');
+    expect(page).toContain('data-agent-on="c"');
+    expect(page).toContain('data-agent-off="a"');
+    expect(stepAnswerOf("agents", { S })).toBe("Done");
+  });
+
+  test("Install when T3 says so; Sign out asks once, in the row; T3's line beside a signed-in account", () => {
+    AGENTS.rows = [
+      row({ canInstall: true, instanceId: "a" }),
+      row({
+        canSignOut: true,
+        instanceId: "b",
+        note: "Update failed",
+        signedIn: true,
+      }),
+    ];
+    AGENTS.signingOut = undefined;
+    let page = createStepsUI({ LANGS, S }).agents();
+    expect(page).toContain('data-agent-install="a"');
+    expect(page).toContain("Update failed");
+    expect(page).toContain('data-agent-sign-out="b"');
+    expect(page).not.toContain("data-agent-leave");
+    AGENTS.signingOut = "b";
+    page = createStepsUI({ LANGS, S }).agents();
+    expect(page).toContain('data-agent-leave="b"');
+    expect(page).toContain("data-agent-stay");
+    AGENTS.signingOut = undefined;
+  });
+
+  test("a running sign-in shows T3's code and asks for what he pastes or types back, escaped", () => {
+    AGENTS.rows = [row({ canSignIn: true })];
+    AGENTS.signIn = {
+      instanceId: "alpha",
+      step: {
+        fields: [{ label: "API key", name: "apiKey", secret: true }],
+        flowId: "f",
+        phase: "waiting",
+        url: "https://sign-in.example.test/?a=1&b=<2>",
+        userCode: "ABCD-1234",
+      },
+    };
+    const page = createStepsUI({ LANGS, S }).agents();
+    expect(page).toContain("ABCD-1234");
+    expect(page).toContain('type="password"');
+    expect(page).toContain("data-agent-finish");
+    expect(page).toContain("&amp;b=&lt;2&gt;");
+    expect(page).not.toContain("data-agent-sign-in");
+    AGENTS.signIn = {
+      instanceId: "alpha",
+      step: { phase: "waiting", terminal: true },
+    };
+    expect(createStepsUI({ LANGS, S }).agents()).toContain("data-agent-cancel");
+    AGENTS.signIn = undefined;
   });
 });

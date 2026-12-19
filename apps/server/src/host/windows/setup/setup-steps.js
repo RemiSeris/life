@@ -159,6 +159,8 @@ export function stepAnswerOf(id, ctx) {
   switch (id) {
     case "ai":
       return S.flows.ai?.done === true ? "Continue" : null;
+    case "agents":
+      return "Done";
     case "backup":
       if (S.backupKey) {
         return "I saved it";
@@ -633,6 +635,154 @@ const createCodexActions = (deps) => {
   };
 };
 
+/**
+ * One agent account as T3 lists it (`agent-service providers`' rows, `ProviderRow`).
+ * @typedef {{ account?: string, canInstall: boolean, canSignIn: boolean, canSignOut: boolean, canUpdate: boolean,
+ *   enabled: boolean, instanceId: string, label: string, note?: string, ready: boolean, signedIn: boolean }} AgentRow
+ * A sign-in T3 runs (`SignInStep`).
+ * @typedef {{ fields?: { label: string, name: string, secret: boolean }[], flowId?: string, interactionId?: string,
+ *   message?: string, pasteBack?: string, phase: string, terminal?: boolean, url?: string, userCode?: string }} AgentStep
+ */
+
+/** The agents page's own state, typed (the page's `S` declares no shape): his accounts as T3 lists them (none until
+ * read), a sign-in he started, the account whose Sign out he tapped (asking once before it signs out across this PC),
+ * and why the last ask failed. */
+export const AGENTS = {
+  /** @type {AgentRow[] | undefined} */
+  rows: undefined,
+  /** @type {{ instanceId: string, step: AgentStep } | undefined} */
+  signIn: undefined,
+  /** @type {string | undefined} */
+  signingOut: undefined,
+  why: "",
+};
+
+/** Whether `value` is T3's list of accounts. Pure.
+ * @param {unknown} value
+ * @returns {value is AgentRow[]} */
+export const isAgentRows = (value) =>
+  Array.isArray(value) &&
+  value.every(
+    (row) => typeof row === "object" && row !== null && "instanceId" in row
+  );
+
+/** Whether `value` is a sign-in's step from T3. Pure.
+ * @param {unknown} value
+ * @returns {value is AgentStep} */
+export const isAgentStep = (value) =>
+  typeof value === "object" && value !== null && "phase" in value;
+
+/** A command's JSON answer, or null. Pure.
+ * @param {string} text
+ * @returns {unknown} */
+export const parsedOf = (text) => {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+};
+
+/** One agent account's line as T3 tells it: signed in (with the account), ready, off, or T3's own words.
+ * @param {AgentRow} a */
+const agentStateOf = (a) => {
+  if (!a.enabled) {
+    return "Off";
+  }
+  if (a.signedIn) {
+    return a.account === undefined ? "Signed in" : `Signed in as ${a.account}`;
+  }
+  return a.note ?? (a.ready ? "Not signed in" : "Not ready");
+};
+
+const AGENT_CANCEL =
+  '<button type="button" class="chip" data-agent-cancel>Cancel</button>';
+
+/** A running sign-in: the page T3 opened, the code to enter there, and what he pastes or types back.
+ * @param {AgentRow} a */
+const agentSignInOf = (a) => {
+  const flow = AGENTS.signIn;
+  if (flow?.instanceId !== a.instanceId) {
+    return "";
+  }
+  const step = flow.step;
+  if (step.terminal === true) {
+    return `<div class="say">This account requires signing in from a terminal.</div><div class="chips">${AGENT_CANCEL}</div>`;
+  }
+  const page =
+    step.url === undefined
+      ? step.phase === "starting"
+        ? '<div class="say">Preparing to sign in.</div>'
+        : ""
+      : `<div class="say">Finish signing in on the page in your browser. <a href="${esc(step.url)}" target="_blank" rel="noopener noreferrer">Open it again</a></div>`;
+  const code =
+    step.userCode === undefined
+      ? ""
+      : `<div class="kv"><span>Code</span><b>${esc(step.userCode)}</b></div>`;
+  const paste =
+    step.pasteBack === undefined
+      ? ""
+      : `<div class="field"><label for="agent-paste">${step.pasteBack === "code" ? "Paste the code from the page" : "Paste the address the page ended on"}</label><input id="agent-paste" autocomplete="off"></div>`;
+  const fields = (step.fields ?? [])
+    .map(
+      (f) =>
+        `<div class="field"><label for="agent-field-${esc(f.name)}">${esc(f.label)}</label><input id="agent-field-${esc(f.name)}" data-agent-field="${esc(f.name)}" type="${f.secret ? "password" : "text"}" autocomplete="off"></div>`
+    )
+    .join("");
+  const finish =
+    paste !== "" || fields !== ""
+      ? '<button type="button" class="chip" data-agent-finish>Continue</button>'
+      : "";
+  return `${page}${code}${paste}${fields}<div class="chips">${finish}${AGENT_CANCEL}</div>`;
+};
+
+/** The controls T3 says apply to an account now; Sign out asks once first.
+ * @param {AgentRow} a */
+const agentChipsOf = (a) => {
+  const id = esc(a.instanceId);
+  if (AGENTS.signIn?.instanceId === a.instanceId) {
+    return "";
+  }
+  if (AGENTS.signingOut === a.instanceId) {
+    return `<div class="say">Sign out of ${esc(a.label)}? This signs you out across this computer and stops any running agents.</div><div class="chips"><button type="button" class="chip" data-agent-leave="${id}">Sign out</button><button type="button" class="chip" data-agent-stay>Cancel</button></div>`;
+  }
+  const chips = [
+    a.canInstall
+      ? `<button type="button" class="chip" data-agent-install="${id}">Install</button>`
+      : "",
+    a.canSignIn
+      ? `<button type="button" class="chip" data-agent-sign-in="${id}">Sign in</button>`
+      : "",
+    a.canUpdate
+      ? `<button type="button" class="chip" data-agent-update="${id}">Update</button>`
+      : "",
+    a.canSignOut
+      ? `<button type="button" class="chip" data-agent-sign-out="${id}">Sign out</button>`
+      : "",
+    a.enabled
+      ? `<button type="button" class="chip" data-agent-off="${id}">Turn off</button>`
+      : `<button type="button" class="chip" data-agent-on="${id}">Turn on</button>`,
+  ].join("");
+  return `<div class="chips">${chips}</div>`;
+};
+
+/** Agent accounts: the AI accounts T3 runs his agents on, each turned on or off and signed in through T3. */
+export function agentsPage() {
+  const lead =
+    '<p class="lead">Your agents run on these accounts. Turn on the ones you use and sign in.</p>';
+  if (AGENTS.rows === undefined) {
+    return `${mark()}<h2 class="q">Agent accounts</h2>${lead}<div class="say">${AGENTS.why === "" ? "Checking accounts…" : ""}</div>${whyLine(AGENTS.why)}`;
+  }
+  // The why sits in a block that is always there, so a refusal redraws it alone and never blanks what he typed.
+  const rows = AGENTS.rows
+    .map(
+      (a) =>
+        `<div class="tile"><div class="kv"><span>${esc(a.label)}</span><b>${esc(agentStateOf(a))}</b></div>${a.signedIn && a.note !== undefined ? `<div class="say">${esc(a.note)}</div>` : ""}${agentSignInOf(a)}${agentChipsOf(a)}</div>`
+    )
+    .join("");
+  return `${mark()}<h2 class="q">Agent accounts</h2>${lead}${rows}<div>${whyLine(AGENTS.why)}</div><div class="priv">Each account signs in on its own site. Life never stores passwords.</div>`;
+}
+
 /** Builds each setup step's HTML renderer from shared state `S` and host helpers. */
 export function createStepsUI(ctx) {
   const {
@@ -649,6 +799,7 @@ export function createStepsUI(ctx) {
   } = ctx;
   const S = ctx.S ?? ctx.state;
   return {
+    agents: () => agentsPage(),
     ai() {
       const running = S.flows.ai?.running === true;
       const picks =
