@@ -759,6 +759,11 @@ describe("Windows install proof planning", () => {
       "apps/server/src/host/http/mac-link.ts",
       "apps/server/src/host/connector/oauth-store.ts",
       "apps/server/src/host/status/app-answer.ts",
+      "apps/server/src/models/providers/codex-package.ts",
+      "scripts/e2e/windows-setup.ts",
+      "scripts/e2e/windows-install.ps1",
+      "scripts/packaging/check-windows-tray.ps1",
+      "scripts/packaging/check-windows-speech.ts",
     ].map(
       (file) =>
         [
@@ -779,6 +784,11 @@ describe("Windows install proof planning", () => {
       "a branch run touching Windows packaging",
       { ...dispatch, changedFiles: ["scripts/packaging/windows-t3.ts"] },
       true,
+    ],
+    [
+      "a branch run touching another e2e script",
+      { ...dispatch, changedFiles: ["scripts/e2e/simulator.ts"] },
+      false,
     ],
     [
       "a branch run elsewhere",
