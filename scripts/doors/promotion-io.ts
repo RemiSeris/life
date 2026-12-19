@@ -3,8 +3,11 @@
 import { appendFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import process from "node:process";
+
 import { clock } from "@life/server/src/core/clock";
+
 import { INTERRUPTED_CHECK } from "../gates/check-interruption";
+import { LINT_COMMAND } from "../gates/ts-static";
 import { execSyncResult } from "../shared/script-cli";
 import { readPushed } from "./merge-trace";
 
@@ -166,11 +169,10 @@ const runFormatters = (
       dir,
       env
     );
-    commandOf(
-      ["bunx", "biome", "check", "--write", ...files.formatted],
-      dir,
-      env
-    );
+    commandOf(["bun", "lint", "--fix", ...files.formatted], dir, env);
+    // A fix that lowers a suppressed count would turn the lint gate red until pruned.
+    commandOf([...LINT_COMMAND, "--quiet", "--prune-suppressions"], dir, env);
+    commandOf(["bun", "fmt", ...files.formatted], dir, env);
   }
   if (files.swift.length > 0) {
     commandOf(["swift", "format", "--in-place", ...files.swift], dir, env);
@@ -256,7 +258,7 @@ const landFormatterDiff = (dir: string, candidate: string): string => {
   );
   const head = gitIn(["rev-parse", "HEAD"], dir);
   const body = [
-    `The promoter's deterministic autofix for main snapshot ${candidate}: \`biome check --write\` and \`swift format\` on the files it changed. No model wrote this.`,
+    `The promoter's deterministic autofix for main snapshot ${candidate}: \`bun lint --fix\`, \`bun fmt\` and \`swift format\` on the files it changed. No model wrote this.`,
     "",
     "## Focused review",
     `Reviewed head: ${head}`,
