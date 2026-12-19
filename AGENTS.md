@@ -34,6 +34,10 @@ REST contract (`apps/voice-server/openapi.json`), never its code or its database
 Life's `core/`. Only instants cross that contract: a local day is Life's to bound (`zoneAt`). The phone app is a client
 of Life's connector, paired like any app; it holds no second API. One gate, `bun run check` at the root, covers both.
 
+## Where Life's value is
+
+Life's value is what it captures, the memory it builds and the tools it gives agents. Running agents is not Life's job: the embedded T3 server does that (sessions, models, turns, tool loops), and Life stays out of it. This is the biggest unhobbling: put effort into capture, memory and tools, keep agent plumbing to a thin seam, and when agent machinery starts growing in Life, move it into T3 or delete it.
+
 ## Model judgment
 
 Apply the `unhobble` skill when designing or changing model behavior, agent capabilities, routing or workflows.
