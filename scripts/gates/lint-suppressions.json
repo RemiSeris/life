@@ -4748,11 +4748,6 @@
 			"count": 1
 		}
 	},
-	"apps/server/src/host/windows/setup-server.test.ts": {
-		"typescript/no-unsafe-type-assertion": {
-			"count": 4
-		}
-	},
 	"apps/server/src/host/windows/setup-server.ts": {
 		"import/default": {
 			"count": 4
@@ -4774,17 +4769,6 @@
 		},
 		"typescript/strict-void-return": {
 			"count": 2
-		}
-	},
-	"apps/server/src/host/windows/setup-state.test.ts": {
-		"require-await": {
-			"count": 1
-		},
-		"typescript/no-unsafe-member-access": {
-			"count": 1
-		},
-		"typescript/no-unsafe-type-assertion": {
-			"count": 3
 		}
 	},
 	"apps/server/src/host/windows/setup/setup-run.js": {
@@ -4821,7 +4805,7 @@
 			"count": 12
 		},
 		"typescript/no-unsafe-member-access": {
-			"count": 57
+			"count": 56
 		},
 		"typescript/no-unsafe-return": {
 			"count": 17
@@ -4911,9 +4895,6 @@
 		},
 		"typescript/strict-boolean-expressions": {
 			"count": 1
-		},
-		"typescript/strict-void-return": {
-			"count": 3
 		}
 	},
 	"apps/server/src/host/windows/supervise.ts": {
