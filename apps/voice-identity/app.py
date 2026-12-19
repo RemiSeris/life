@@ -880,7 +880,14 @@ class Handler(BaseHTTPRequestHandler):
         given = self.headers.get("X-Identity-Secret", "").encode()
         if not hmac.compare_digest(given, self.secret):
             return self.reply(401, {"error": "unauthorized"})
-        length = int(self.headers.get("Content-Length") or 0)
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            length = 0
+        else:
+            stripped = raw_length.strip()
+            if not stripped.isascii() or not stripped.isdigit():
+                return self.reply(400, {"error": "invalid Content-Length"})
+            length = int(stripped)
         if length > MAX_OGG_BYTES:
             return self.reply(413, {"error": "body too large"})
         priority = self.headers.get("X-Priority", "ordinary")
