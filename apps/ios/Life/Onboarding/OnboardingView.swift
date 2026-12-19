@@ -367,6 +367,7 @@ struct OnboardingView: View {
             )
             .padding(.leading, indent).padding(.top, Metrics.Spacing.s)
             .appears(Motion.arrives)
+            OmiUpdateSection(isPairing: true).padding(.leading, indent).padding(.top, Metrics.Spacing.s)
         }
 
         if isOpen && !isApproved {
@@ -527,7 +528,8 @@ struct OnboardingView: View {
         let caughtUp = pairingSince.map { since in capture.lastCaughtUp.map { !($0 < since) } ?? false } ?? false
         return .of(
             connection: capture.shown.connection, hasCaughtUp: caughtUp, hasGivenUp: hasGivenUp,
-            kind: capture.shown.deviceKind, firmwareRevision: capture.shown.firmwareRevision)
+            kind: capture.shown.deviceKind, firmwareRevision: capture.shown.firmwareRevision,
+            modelNumber: capture.shown.modelNumber)
     }
 
     private func startPairing(skippingTried: Bool = false) async {

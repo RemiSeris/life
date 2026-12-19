@@ -26,7 +26,8 @@ struct PairPendantSheet: View {
     private var phase: PendantPairing {
         .of(
             connection: connection, hasCaughtUp: hasCaughtUp, hasGivenUp: hasGivenUp,
-            kind: capture.shown.deviceKind, firmwareRevision: capture.shown.firmwareRevision)
+            kind: capture.shown.deviceKind, firmwareRevision: capture.shown.firmwareRevision,
+            modelNumber: capture.shown.modelNumber)
     }
 
     var body: some View {
@@ -97,6 +98,7 @@ struct PairPendantSheet: View {
             VStack(alignment: .leading, spacing: Metrics.Spacing.l) {
                 if connection != .scanTimedOut { RowGroup(surface: .sheet) { checks(failedAt: 1) } }
                 Text(reason).font(.line).foregroundStyle(Palette.muted)
+                OmiUpdateSection(isPairing: true)
             }
         }
     }

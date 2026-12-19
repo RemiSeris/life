@@ -68,9 +68,12 @@ struct OnboardingFlowView: View {
     /// Paired with this phone is enough to go on: the first sync downloads all the pendant already holds, which can be
     /// hours of audio over Bluetooth, and carries on in the background (the Pendant screen shows it).
     private var pendantPairing: PendantPairing {
-        .of(
+        // An Omi updating first is found and connected, not paired yet: pairing goes on once it is done.
+        if capture.omiUpdate.holdsPairing { return .pairing }
+        return .of(
             connection: capture.shown.connection, hasCaughtUp: true, hasGivenUp: hasGivenUp,
-            kind: capture.shown.deviceKind, firmwareRevision: capture.shown.firmwareRevision)
+            kind: capture.shown.deviceKind, firmwareRevision: capture.shown.firmwareRevision,
+            modelNumber: capture.shown.modelNumber)
     }
 
     private var totalSteps: Int {
@@ -153,12 +156,17 @@ struct OnboardingFlowView: View {
                 Motion.animate(Motion.standard) { stepStates[.pendant] = .idle }
             }
         }
-        .givesUpPairing(since: pairingSince, phase: { pendantPairing }, hasGivenUp: $hasGivenUp)
+        // Not while its firmware updates: the update bounds its own waits (`OmiUpdateRun`).
+        .givesUpPairing(
+            since: capture.omiUpdate.holdsPairing ? nil : pairingSince, phase: { pendantPairing },
+            hasGivenUp: $hasGivenUp
+        )
         .onChange(of: currentStage, initial: true) { old, new in
             if old == .pair, new != .pair { onboarding.reporter.left(.pair, isSkipped: false) }
             onboarding.reporter.shown(new)
         }
         .onDisappear {
+            capture.omiUpdate.leaveSetup()
             flow.cancel()
             flow.cancel(.pairAdvance)
             flow.cancel(.advance)
@@ -280,6 +288,7 @@ struct OnboardingFlowView: View {
                         notThisOne: capture.hasKnownPendant ? nil : { Task { await pairPendant(skippingTried: true) } }
                     )
                     .appears(Motion.arrives)
+                    OmiUpdateSection(isPairing: true).appears(Motion.arrives)
                 }
             } else {
                 PermissionPreviewCard(access: access)
@@ -512,6 +521,8 @@ struct OnboardingFlowView: View {
     private func skipAccess(_ access: PhoneAccess) {
         if flow.isTransitioning { flow.whenSettled { skipAccess(access) }; return }
         onboarding.skip(access)
+        // Going on without a pendant ends an Omi update's setup step and its hold, unless it runs.
+        if access == .pendant { capture.omiUpdate.leaveSetup() }
         onboarding.reporter.left(.access(access), isSkipped: true)
         advance(after: access)
     }
@@ -563,7 +574,7 @@ struct OnboardingFlowView: View {
     private func pairPendant(skippingTried: Bool) async {
         let kind = pendantKind
         hasGivenUp = false
-        await capture.discoverPendant(kind: kind, skippingTried: skippingTried) {
+        await capture.discoverPendant(kind: kind, skippingTried: skippingTried, updatesFirst: true) {
             pairingSince = .now
             onboarding.reporter.pairingBegan(kind)
         }

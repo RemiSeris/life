@@ -101,14 +101,18 @@ private func evaluate(
     }
 
     @Test func anOmiTheFirmwareGateLetGoOfIsTooOldNotBusy() {
-        func busy(_ kind: DeviceKind, _ revision: String?) -> [CaptureCondition] {
+        func busy(_ kind: DeviceKind, _ revision: String?, model: String? = nil) -> [CaptureCondition] {
             evaluate(.busyElsewhere(pendant)) {
                 $0.deviceKind = kind
                 $0.firmwareRevision = revision
+                $0.modelNumber = model
             }
         }
-        #expect(busy(.omi, "3.0.19") == [.omiFirmwareTooOld(revision: "3.0.19")])
-        #expect(busy(.omi, nil) == [.omiFirmwareTooOld(revision: nil)])
+        #expect(busy(.omi, "3.0.19") == [.omiFirmwareTooOld(revision: "3.0.19", isUpdatable: true)])
+        #expect(busy(.omi, "3.0.5") == [.omiFirmwareTooOld(revision: "3.0.5", isUpdatable: false)])
+        #expect(
+            busy(.omi, "3.0.19", model: "Omi Glass") == [.omiFirmwareTooOld(revision: "3.0.19", isUpdatable: false)])
+        #expect(busy(.omi, nil) == [.omiFirmwareTooOld(revision: nil, isUpdatable: false)])
         #expect(busy(.omi, "3.0.21") == [.busyElsewhere])
         #expect(busy(.limitless, nil) == [.busyElsewhere])
     }
@@ -133,7 +137,7 @@ private func evaluate(
             $0.deviceKind = .omi
             $0.firmwareRevision = "3.0.4"
         }
-        #expect(omi == [.omiFirmwareTooOld(revision: "3.0.4")])
+        #expect(omi == [.omiFirmwareTooOld(revision: "3.0.4", isUpdatable: false)], "below 3.0.6: Life can't update it")
         let incomplete = evaluate(.ready(pendant)) { $0.sync = .failed(.incomplete(missingFrom: 7)) }
         #expect(incomplete == [.transferIncomplete(missingFrom: 7)])
     }

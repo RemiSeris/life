@@ -27,10 +27,22 @@
         case firstSync
         /// An Omi on firmware 3.0.21, which frees records on delivery: drained, then let go until the next sync.
         case omi
-        /// An Omi on firmware 3.0.19, which never answers INFO: blocked until it is updated (`OmiFirmware.isTooOld`).
-        case omiFirmwareTooOld
+        /// First setup of an Omi on 3.0.19, 80 % battery: Life offers its update before the first sync.
+        case omiOldFirmware
+        /// The same at 12 %, off the charger: the update waits for power.
+        case omiOldFirmwareLowBattery
+        /// The same with a battery that never answers: the update waits for a read.
+        case omiOldFirmwareBatteryUnread
+        /// A paired Omi on 3.0.24: the Pendant screen's quiet update row. `-fakeOmiUpdate` picks how its update
+        /// ends (`FakeOmiUpload.Outcome`).
+        case omiUpdateAvailable
 
         static let launchKey = "fakePendant"
+
+        /// How a simulated Omi update ends, from the launch argument `-fakeOmiUpdate <name>`; installed by default.
+        static var uploadOutcome: FakeOmiUpload.Outcome {
+            UserDefaults.standard.string(forKey: "fakeOmiUpdate").flatMap(FakeOmiUpload.Outcome.init) ?? .installed
+        }
 
         var id: Self { self }
 
@@ -39,16 +51,26 @@
             UserDefaults.standard.string(forKey: launchKey).flatMap(FakeScenario.init)
         }
 
-        /// Every scenario but `neverSetUp` and `severalNearby` is a Pendant paired before, like a relaunch.
-        var isSetUp: Bool { self != .neverSetUp && self != .severalNearby }
+        /// Every scenario but `neverSetUp`, `severalNearby` and the first setups of an old Omi is a Pendant paired
+        /// before, like a relaunch.
+        var isSetUp: Bool {
+            ![.neverSetUp, .severalNearby, .omiOldFirmware, .omiOldFirmwareLowBattery, .omiOldFirmwareBatteryUnread]
+                .contains(self)
+        }
 
         /// The simulated device and its Bluetooth identifier.
         func makeTransport() async -> (any PendantTransport, UUID) {
-            if self == .omi || self == .omiFirmwareTooOld {
-                let omi = FakeOmiTransport()
-                if self == .omiFirmwareTooOld { await omi.reportFirmware("3.0.19") }
+            switch self {
+            case .omi, .omiOldFirmware, .omiOldFirmwareLowBattery, .omiOldFirmwareBatteryUnread, .omiUpdateAvailable:
+                let omi = FakeOmiTransport(custody: self == .omiUpdateAvailable)
                 await omi.record(600)
+                if [.omiOldFirmware, .omiOldFirmwareLowBattery, .omiOldFirmwareBatteryUnread].contains(self) {
+                    await omi.reportFirmware("3.0.19")
+                }
+                await omi.setBattery(self == .omiOldFirmwareLowBattery ? 12 : 80)
+                await omi.withholdBattery(self == .omiOldFirmwareBatteryUnread)
                 return (omi, omi.id)
+            default: break
             }
             // Real firmware applies a pause or resume a moment after the command, so the pending state shows.
             let fake = FakePendantTransport(
@@ -109,7 +131,7 @@
                 await fake.record(pages: 3_000)
             case .firstSync:
                 await fake.record(pages: 6_000)
-            case .omi, .omiFirmwareTooOld:
+            case .omi, .omiOldFirmware, .omiOldFirmwareLowBattery, .omiOldFirmwareBatteryUnread, .omiUpdateAvailable:
                 break
             }
             return (fake, fake.id)
