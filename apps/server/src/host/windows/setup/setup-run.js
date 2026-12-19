@@ -112,11 +112,19 @@ export function json(out) {
   }
 }
 
-/** One JSON answer of the page's own server (`/integrations`, `/app`, `/settings`), or null. */
-export async function readJson(path) {
+/** How long a read of the page's own server may take: past it, Life counts as not answering (a hung supervisor). */
+export const READ_TIMEOUT_MS = 10_000;
+
+/** How long `/integrations` may take: it checks the engine and voice on the way, slow on a busy PC but never hung. */
+export const SLOW_READ_TIMEOUT_MS = 60_000;
+
+/** One JSON answer of the page's own server (`/integrations`, `/app`, `/settings`), or null, also after `timeoutMs`
+ * without an answer. */
+export async function readJson(path, timeoutMs = READ_TIMEOUT_MS) {
   try {
     const reply = await fetch(path, {
       headers: { authorization: `Bearer ${S.key}` },
+      signal: AbortSignal.timeout(timeoutMs),
     });
     return reply.ok ? await reply.json() : null;
   } catch {
@@ -134,6 +142,7 @@ export function reportStep(step) {
       "content-type": "application/json",
     },
     method: "POST",
+    signal: AbortSignal.timeout(READ_TIMEOUT_MS),
   }).catch(() => {
     // A lost report changes nothing on the page.
   });
