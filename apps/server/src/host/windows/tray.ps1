@@ -1,8 +1,9 @@
-param([string]$Icon, [string]$BrokenIcon)
+param([string]$Icon, [string]$BrokenIcon, [int]$SupervisorPid, [string]$Exe)
 
 # Life's tray: the Windows supervisor's menu (the Mac's menu bar here). It reads the supervisor's menu on its stdin, one
 # JSON line ("rows" of text, dot and line, and whether anything is broken), draws it, and writes its clicks on stdout, one
 # JSON line each: {"click":"set-up-life"}, {"click":"pair-an-app"} or {"click":"quit"}. Run by the supervisor, never by hand.
+# The supervisor writes its menu every minute; silent for three, it is frozen, and the menu offers "Restart Life" itself.
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
@@ -42,6 +43,34 @@ $menu = New-Object System.Windows.Forms.ContextMenuStrip
 $notify.ContextMenuStrip = $menu
 $notify.add_MouseClick({ $notify.ContextMenuStrip.Show([System.Windows.Forms.Cursor]::Position) })
 $notify.Visible = $true
+
+# When the supervisor last wrote: a frozen one reads no clicks, so the tray must say so and restart it itself.
+# Counted in the pump's own ticks (400 ms), not the clock: they stop while the PC sleeps, so a wake never looks frozen.
+$script:silentTicks = 0
+$script:frozen = $false
+$FROZEN_AFTER_TICKS = 450
+
+# Ends the frozen supervisor's tree and starts Life again. Started through WMI: a process of ours stays in the
+# supervisor's job and would die with it; WMI's is outside it.
+function RestartLife {
+  $cmd = "cmd.exe /c taskkill /PID $SupervisorPid /T /F & timeout /t 3 /nobreak >nul & start `"`" `"$Exe`""
+  $hidden = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]0 }
+  Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; ProcessStartupInformation = $hidden } | Out-Null
+}
+
+function ShowFrozen {
+  $menu.Items.Clear()
+  $item = New-Object System.Windows.Forms.ToolStripMenuItem
+  $item.Text = [char]0x25CF + " Life isn" + [char]0x2019 + "t responding"
+  $item.ForeColor = [System.Drawing.ColorTranslator]::FromHtml($dots.broken)
+  [void]$menu.Items.Add($item)
+  [void]$menu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+  $restart = New-Object System.Windows.Forms.ToolStripMenuItem("Restart Life")
+  $restart.add_Click({ RestartLife })
+  [void]$menu.Items.Add($restart)
+  $notify.Icon = New-Object System.Drawing.Icon($BrokenIcon)
+  $notify.Text = "Life isn" + [char]0x2019 + "t responding"
+}
 
 function Show($line) {
   $menu.Items.Clear()
@@ -94,7 +123,7 @@ function Show($line) {
   })
   [void]$menu.Items.Add($quit)
   # The icon's own dot: the same L, with the flag while anything is broken.
-  $wasBroken = $notify.Text -eq "Life: something needs you"
+  $wasBroken = $notify.Text -ne "Life"
   if ($state.broken -and -not $wasBroken) {
     $notify.Icon = New-Object System.Drawing.Icon($BrokenIcon)
   } elseif (-not $state.broken -and $wasBroken) {
@@ -109,7 +138,15 @@ $pump.add_Tick({
   if ([LifeStdin]::Line) {
     $line = [LifeStdin]::Line
     [LifeStdin]::Line = $null
+    $script:silentTicks = 0
+    $script:frozen = $false
     try { Show $line } catch { }
+  } elseif (-not $script:frozen) {
+    $script:silentTicks += 1
+    if ($script:silentTicks -gt $FROZEN_AFTER_TICKS) {
+      $script:frozen = $true
+      ShowFrozen
+    }
   }
 })
 $pump.Start()
