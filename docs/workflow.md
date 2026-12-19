@@ -163,6 +163,22 @@ proof, because the recheck proves them; a fix touching tests or behavior is chec
 paths keep their independent review. `tools/release-main.sh hold "<reason>"` and `tools/promote.sh pause
 promotion|admissions` are the kill switches.
 
+## When an automated thread finishes
+
+The promoter's repair and approval threads, the release job's "Unblock the … release" threads and changelog threads
+(all titled with a commit id) settle themselves when their job is done: `t3_thread_organize` with `action: "settle"`.
+
+A thread that hit a problem with the workflow itself (the promoter, the door, release-main, a gate or rule that slowed
+landing) stays open only if its suggestion survives two checks:
+
+1. **Not a yoyo.** It read this page's decisions table and `git log -p --since=<two weeks ago> -- docs/workflow.md
+   docs/releasing.md CONTRIBUTING.md AGENTS.md` and confirmed the suggestion doesn't undo an earlier decision.
+2. **Faster.** It would make landing or promotion faster, without weakening an invariant.
+
+Then it ends with a section headed `RECOMMENDATIONS TO GO FASTER` (each: the problem it hit, the change, the earlier
+decisions it checked) and does not settle. Anything else, including a suggestion that failed either check, is one line
+in its final message, and the thread settles.
+
 ## Reviews without review hell
 
 - One focused review per landing, of the exact head. Fix what blocks `clear`; push minor findings to follow-ups.
