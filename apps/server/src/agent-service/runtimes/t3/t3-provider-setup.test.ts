@@ -32,6 +32,7 @@ const config = {
       displayName: "Beta work",
       driver: "beta",
       instanceId: "beta_2",
+      setup: { canAddAccount: true, canAuthenticate: true, canInstall: false },
       versionAdvisory: {
         canUpdate: true,
         latestVersion: "2.0.0",
@@ -77,6 +78,7 @@ describe("provider rows", () => {
   test("each instance in T3's words, with what T3 says can be done now", () => {
     expect(providerRowsOf(config)).toEqual([
       {
+        canAddAccount: false,
         canInstall: false,
         canSignIn: true,
         canSignOut: false,
@@ -89,6 +91,7 @@ describe("provider rows", () => {
       },
       {
         account: "someone@example.test",
+        canAddAccount: true,
         canInstall: false,
         canSignIn: false,
         canSignOut: true,
@@ -100,6 +103,7 @@ describe("provider rows", () => {
         signedIn: true,
       },
       {
+        canAddAccount: false,
         canInstall: false,
         canSignIn: false,
         canSignOut: false,
@@ -111,6 +115,33 @@ describe("provider rows", () => {
         ready: false,
         signedIn: false,
       },
+    ]);
+  });
+
+  test("another account is offered where T3 can make one, beside an account in use", () => {
+    const setup = {
+      canAddAccount: true,
+      canAuthenticate: true,
+      canInstall: false,
+    };
+    const rows = providerRowsOf({
+      providers: [
+        provider({ auth: { status: "authenticated" }, setup }),
+        provider({ instanceId: "beta", setup }),
+        provider({
+          auth: { status: "authenticated" },
+          enabled: false,
+          instanceId: "gamma",
+          setup,
+        }),
+        provider({ auth: { status: "authenticated" }, instanceId: "delta" }),
+      ],
+    });
+    expect(rows.map((r) => r.canAddAccount)).toEqual([
+      true,
+      false,
+      false,
+      false,
     ]);
   });
 
@@ -412,6 +443,28 @@ describe("updating", () => {
     expect(await runProviderSetup(t3.client, { op: "list" })).toMatchObject([
       { canInstall: true, instanceId: "alpha" },
     ]);
+  });
+
+  test("another account is T3's own: asked of the instance to copy, then the rows again", async () => {
+    const t3 = fakeT3({ "server.getConfig": config });
+    await runProviderSetup(t3.client, {
+      instanceId: "beta_2",
+      op: "add-account",
+    });
+    expect(t3.calls.map((c) => c.tag)).toEqual([
+      "server.getConfig",
+      "provider.addAccount",
+      "server.getConfig",
+    ]);
+    expect(t3.calls[1]?.payload).toEqual({ instanceId: "beta_2" });
+  });
+
+  test("never asked beside an account T3 offers none for", async () => {
+    const t3 = fakeT3({ "server.getConfig": config });
+    await expect(
+      runProviderSetup(t3.client, { instanceId: "alpha", op: "add-account" })
+    ).rejects.toThrow("T3 offers no other account beside alpha");
+    expect(t3.calls.map((c) => c.tag)).toEqual(["server.getConfig"]);
   });
 
   test("an install is T3's own", async () => {
