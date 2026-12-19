@@ -18,7 +18,7 @@ import { madeBy } from "../../test-data/record-fixtures";
 import { PERSON_PICTURES_INDEX } from "../identity/party";
 import * as matters from "../matters/matters";
 import * as summaries from "../people/conversation-summaries";
-import { readPeopleWithStamp } from "../people/people-stamp";
+import { readPeopleWithStamp } from "../people/read-people";
 import { readPeople } from "../people/read-people";
 import { readReplies } from "../people/read-replies";
 import * as storeReplyFile from "../people/store-reply";
@@ -400,6 +400,23 @@ test("matter-records-current-covers-people: a change to the pictures' index read
   writeFileSync(PERSON_PICTURES_INDEX, "{}");
   try {
     expect(matters.isMatterRecordsCurrent(records)).toBe(false);
+  } finally {
+    rmSync(PERSON_PICTURES_INDEX, { force: true });
+  }
+});
+
+test("readMatterRecords with stale people does not poison the cache for fresh people", async () => {
+  rmSync(PERSON_PICTURES_INDEX, { force: true });
+  const stalePeople = await readPeople();
+  mkdirSync(dirname(PERSON_PICTURES_INDEX), { recursive: true });
+  writeFileSync(PERSON_PICTURES_INDEX, "{}");
+  try {
+    const staleRecords = await matters.readMatterRecords(stalePeople);
+    const freshPeople = await readPeopleWithStamp();
+    const freshRecords = await matters.readMatterRecords(freshPeople);
+    expect(matters.isMatterRecordsCurrent(freshRecords)).toBe(true);
+    expect(freshRecords.refOf).toBe(freshPeople.refOf);
+    expect(staleRecords.refOf).toBe(stalePeople.refOf);
   } finally {
     rmSync(PERSON_PICTURES_INDEX, { force: true });
   }

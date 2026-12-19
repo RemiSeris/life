@@ -4,14 +4,13 @@ import { readChangeStamp } from "../../core/file-stamp";
 import { OWNER_DATA_DIR } from "../../core/paths";
 import { PERSON_PICTURES_INDEX } from "../identity/party";
 import {
+  CLOSENESS,
   CONTACT_PEOPLE,
   CORRECTIONS,
   FACT_CHECK_ANSWERS,
   FACT_CHECKS,
   INFERRED,
 } from "../store/memory-paths";
-import type { People } from "./read-people";
-import { readPeople } from "./read-people";
 import { lidPhonesNow } from "./who";
 
 // The people stamp (glossary): what last changed in what `readPeople` (`memory/people/who.ts`) reads, so a cache of who people
@@ -26,9 +25,10 @@ const DIRECTORY_READS = [
   PERSON_PICTURES_INDEX,
 ];
 
-/** The files `readPeople` reads: the directory's, his corrections and fact-check answers. */
+/** The files `readPeople` reads: the directory's, closeness, his corrections and fact-check answers. */
 const PEOPLE_READS = [
   ...DIRECTORY_READS,
+  CLOSENESS,
   CORRECTIONS,
   FACT_CHECKS,
   FACT_CHECK_ANSWERS,
@@ -53,11 +53,3 @@ export const readPeopleStamp = (lids: Map<string, string> = lidPhonesNow()) =>
 export const readDirectoryStamp = (
   lids: Map<string, string> = lidPhonesNow()
 ) => `${readChangeStamp(DIRECTORY_READS)}/${lidHashOf(lids)}`;
-
-/** The night reads people before it writes episodes. Stamp each input just before its own read. */
-export const readPeopleWithStamp = async (): Promise<
-  People & { peopleStamp: string }
-> => {
-  const peopleStamp: string = readPeopleStamp();
-  return { ...(await readPeople()), peopleStamp };
-};

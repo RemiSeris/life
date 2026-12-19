@@ -31,6 +31,33 @@ create table if not exists passages (id text primary key, unit text, source text
 create index if not exists passages_dates on passages(source, start, end);
 create table if not exists coverage (source text, start text, end text, primary key(source,start));`;
 
+const FTS_SCHEMA = `
+create virtual table if not exists passage_search using fts5(normalized, content='passages', content_rowid='rowid', tokenize='trigram');
+create trigger if not exists passages_ai after insert on passages begin
+  insert into passage_search(rowid, normalized) values (new.rowid, new.normalized);
+end;
+create trigger if not exists passages_ad after delete on passages begin
+  insert into passage_search(passage_search, rowid, normalized) values('delete', old.rowid, old.normalized);
+end;
+create trigger if not exists passages_au after update on passages begin
+  insert into passage_search(passage_search, rowid, normalized) values('delete', old.rowid, old.normalized);
+  insert into passage_search(rowid, normalized) values (new.rowid, new.normalized);
+end;`;
+
+function ensurePassageSchema(db: Database) {
+  db.run(SCHEMA);
+  const hadFts =
+    db
+      .query<{ n: number }, []>(
+        "select count(*) n from sqlite_master where type = 'table' and name = 'passage_search'"
+      )
+      .get()?.n === 1;
+  db.run(FTS_SCHEMA);
+  if (!hadFts) {
+    db.run("insert into passage_search(passage_search) values('rebuild')");
+  }
+}
+
 const rowOf = (events: SourceEvent[]): Passage => {
   const first = events[0] as SourceEvent;
   const text = events.map((e) => e.text).join("\n");
@@ -218,7 +245,20 @@ function publishPassageRows(
   bounds: ReturnType<typeof runBoundsOf>
 ) {
   const insert = db.prepare(
-    "insert or replace into passages values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    `insert into passages (id, unit, source, chat, start, end, hash, text, events, normalized, run_start, run_end)
+     values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     on conflict(id) do update set
+       unit = excluded.unit,
+       source = excluded.source,
+       chat = excluded.chat,
+       start = excluded.start,
+       end = excluded.end,
+       hash = excluded.hash,
+       text = excluded.text,
+       events = excluded.events,
+       normalized = excluded.normalized,
+       run_start = excluded.run_start,
+       run_end = excluded.run_end`
   );
   for (const [source, list] of Map.groupBy(eligible, (e) => e.source)) {
     const groups =
@@ -305,9 +345,10 @@ function preparePassages(
     );
     mkdirSync(dirname(path), { recursive: true });
     const db = openWritable(path, 30_000);
-    db.run(SCHEMA);
     try {
+      db.run("pragma recursive_triggers = on");
       db.transaction(() => {
+        ensurePassageSchema(db);
         for (const [source, r] of refreshed.intervals) {
           db.query(
             "delete from passages where source = ? and end >= ? and start < ?"

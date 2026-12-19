@@ -34,6 +34,7 @@ import {
 import { peopleReadsOf } from "../people/people-reads";
 import { readPeopleStamp } from "../people/people-stamp";
 import type { People, Shown } from "../people/read-people";
+import { peopleStampOf } from "../people/read-people";
 import { parseRef } from "../refs/refs";
 import {
   EPISODES,
@@ -90,16 +91,43 @@ export interface MatterView extends MatterReading {
   nextStep?: NextStep & { at: string; by: "life" };
 }
 
-/** The records every matter's steps are read from, as they stand today: episodes, observations, ledger. */
+let keptMatterRecords:
+  | {
+      promise: Promise<ReturnType<typeof recordsOf>>;
+      stamp: string;
+    }
+  | undefined;
+
+/** The records every matter's steps are read from, as they stand today: episodes, observations, ledger. Kept until their stamp moves. */
 export async function readMatterRecords(
   people: People & { peopleStamp?: string }
 ) {
-  const stamp = people.peopleStamp && matterRecordsStampOf(people.peopleStamp);
-  const [episodes, now] = await Promise.all([
-    episodesWhere(() => true),
-    observationsNow(people),
-  ]);
-  return { ...recordsOf(people, episodes, now, readLedger()), stamp };
+  const load = async () => {
+    const [episodes, now] = await Promise.all([
+      episodesWhere(() => true),
+      observationsNow(people),
+    ]);
+    return recordsOf(people, episodes, now, readLedger());
+  };
+  const peopleStamp = people.peopleStamp ?? peopleStampOf(people);
+  if (peopleStamp === undefined) {
+    return { ...(await load()), stamp: undefined };
+  }
+  const stamp = matterRecordsStampOf(peopleStamp);
+  if (keptMatterRecords?.stamp !== stamp) {
+    const promise = load();
+    const entry = { promise, stamp };
+    keptMatterRecords = entry;
+    promise.catch(() => {
+      if (keptMatterRecords === entry) {
+        keptMatterRecords = undefined;
+      }
+    });
+  }
+  return {
+    ...(await keptMatterRecords.promise),
+    stamp: people.peopleStamp ? stamp : undefined,
+  };
 }
 
 const recordsOf = (

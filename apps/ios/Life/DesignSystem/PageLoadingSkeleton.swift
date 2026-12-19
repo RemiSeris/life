@@ -13,9 +13,19 @@ struct PageLoadingSkeleton: View {
     }
 
     let kind: Kind
+    var status: String? = nil
+    @State private var showStatus = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metrics.Spacing.l) {
+            if let status, showStatus {
+                HStack(spacing: Metrics.Spacing.xs) {
+                    Spinner(size: .small)
+                    Text(status)
+                        .font(.threadCaption)
+                        .foregroundStyle(Palette.muted)
+                }
+            }
             switch kind {
             case .ask:
                 VStack(alignment: .leading, spacing: Metrics.Spacing.l) {
@@ -81,7 +91,14 @@ struct PageLoadingSkeleton: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Opening")
+        .accessibilityLabel(status ?? "Opening")
         .padding(.top, Metrics.Spacing.s)
+        .task(id: status) {
+            showStatus = false
+            guard status != nil else { return }
+            try? await Task.sleep(for: .seconds(0.25))
+            guard !Task.isCancelled else { return }
+            showStatus = true
+        }
     }
 }
