@@ -1,45 +1,10 @@
 import Foundation
 import Security
-import Synchronization
 import Testing
 
 @testable import MacLink
 
-/// A Keychain in memory: records each call's dictionary, answers listing from what it holds.
-private final class FakeItems: SavedLoginItems, @unchecked Sendable {
-    private let lock = NSLock()
-    private(set) var added: [[String: Any]] = []
-    private(set) var updated: [(query: [String: Any], changes: [String: Any])] = []
-    private(set) var deleted: [[String: Any]] = []
-    private(set) var reads: [[String: Any]] = []
-    var rows: [[String: Any]] = []
-    var password: String?
-
-    func add(_ item: [String: Any]) -> OSStatus { lock.withLock { added.append(item) }; return errSecSuccess }
-    func update(_ query: [String: Any], with changes: [String: Any]) -> OSStatus {
-        lock.withLock { updated.append((query, changes)) }
-        return errSecSuccess
-    }
-    func delete(_ query: [String: Any]) -> OSStatus { lock.withLock { deleted.append(query) }; return errSecSuccess }
-    func copyMatching(_ query: [String: Any]) -> (OSStatus, AnyObject?) {
-        lock.withLock {
-            if query[kSecReturnData as String] as? Bool == true {
-                reads.append(query)
-                return password.map { (errSecSuccess, Data($0.utf8) as NSData) } ?? (errSecUserCanceled, nil)
-            }
-            return rows.isEmpty ? (errSecItemNotFound, nil) : (errSecSuccess, rows as NSArray)
-        }
-    }
-
-    static func row(_ server: String, port: Int? = nil, account: String, ref: String) -> [String: Any] {
-        var row: [String: Any] = [
-            kSecAttrServer as String: server, kSecAttrProtocol as String: kSecAttrProtocolHTTPS as String,
-            kSecAttrAccount as String: account, kSecValuePersistentRef as String: Data(ref.utf8),
-        ]
-        if let port { row[kSecAttrPort as String] = port }
-        return row
-    }
-}
+private typealias FakeItems = FakeSavedLoginItems
 
 private let site = URL(string: "https://billing.example.test/login")
 private let now = Date(timeIntervalSince1970: 1_000_000)
