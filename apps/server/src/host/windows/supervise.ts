@@ -271,14 +271,14 @@ export function supervisorOf(machine: SupervisorMachine) {
         args,
       ])
     );
-    for (const [name, child] of children) {
+    for (const [name, child] of [...children]) {
       if (!(!wanted.has(name) || isRelaunchDue(name, nextFingerprints[name]))) {
         continue;
       }
+      machine.stop(child);
       children.delete(name);
       childFingerprints.delete(name);
       crashes.delete(name);
-      machine.stop(child);
     }
     for (const [name, args] of wanted) {
       if (backingOff.has(name)) {
@@ -388,22 +388,28 @@ export interface QuitSteps {
 }
 
 /**
- * Quit, once however often asked: the tray goes at once, then the children stop, and only once none runs is the page
- * released: a start while a nightly ends finds this supervisor still running and only opens its page, never a second
- * supervisor beside the nightly.
+ * Quit, once however often asked: the tray goes at once, then the children stop. An update's `handoff` runs only when
+ * stopping the children succeeded, while the page still holds the single-instance guard; only immediately before exit
+ * is the page released, so no second supervisor starts beside a running nightly or a pending update hand-off.
  */
 export function quitOf(steps: QuitSteps) {
   let isQuitting = false;
-  return () => {
+  return (handoff?: () => Promise<void>) => {
     if (isQuitting) {
       return;
     }
     isQuitting = true;
     steps.hideTray();
+    let stopped = false;
     steps
       .stopChildren()
-      .catch(failedAt("quit"))
       .then(() => {
+        stopped = true;
+      }, failedAt("quit"))
+      .then(async () => {
+        if (stopped) {
+          await handoff?.().catch(failedAt("quit"));
+        }
         steps.release();
         steps.exit();
       });
@@ -677,7 +683,12 @@ export async function superviseCommand(): Promise<number> {
   // The last menu told: re-told every minute even when the minute failed, as the tray reads three silent minutes as a
   // frozen supervisor.
   let lastMenu: TrayMenu = { broken: false, rows: [] };
+  let trayOpen = true;
   const tell = (menu: TrayMenu) => {
+    // The minute that starts an update can finish after Quit closes the pipe. EPIPE would kill Velopack's wait target.
+    if (!trayOpen) {
+      return;
+    }
     lastMenu = menu;
     tray.stdin.write(`${trayMessageOf(menu)}\n`);
   };
@@ -689,6 +700,7 @@ export async function superviseCommand(): Promise<number> {
     hideTray: () => {
       clearInterval(timer);
       clearInterval(handoffTimer);
+      trayOpen = false;
       tray.kill();
     },
     release: () => {
@@ -784,7 +796,7 @@ export async function superviseCommand(): Promise<number> {
   }, MIN);
 
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.on(signal, quit);
+    process.on(signal, () => quit());
   }
   await clicking;
   // Until he quits: the tray's click or a signal ends it (`quit`).
