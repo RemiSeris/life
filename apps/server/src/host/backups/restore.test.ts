@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -22,6 +23,7 @@ import {
   OWNER_DATA_DIR,
   PROJECT_WORK_FOLDERS,
 } from "../../core/paths";
+import { WINDOWS } from "../../core/platform";
 import {
   readSettings,
   SETTINGS,
@@ -61,6 +63,15 @@ test("an export comes back whole into a new install: the same lines, the same ro
   expect(linesIn(to.data)).toEqual(linesIn(join(dir, "data")));
   expect(rowsIn(join(to.archive, "whatsapp.sqlite"))).toEqual({ messages: 2 });
   expect(Object.keys(linesIn(OWNER_DATA_DIR)).length).toBeGreaterThan(0);
+});
+
+test("an export of an install with no archive store yet comes back with an empty archive", async () => {
+  const dir = join(temp("export"), "out");
+  await stage(dir, temp("archive"));
+  const to = install();
+  await restore(dir, to);
+  expect(linesIn(to.data)).toEqual(linesIn(join(dir, "data")));
+  expect(readdirSync(to.archive)).toEqual([]);
 });
 
 test("an import changes nothing when a file is not as exported, his data is there, or the archive holds less", async () => {
@@ -490,7 +501,8 @@ test("an occupied archive accepts advanced mutable cursors (bridged copied.strea
   expect(ok.kept).toBe(advanced.archive);
 });
 
-test("disposable restore rehearsal: export -> restore to new root -> v8 store survives -> next backup succeeds", async () => {
+/** A rehearsal's restore: an export holding the agent service's v8 store, restored into a fresh, separate root. */
+async function rehearsedRestore() {
   mkdirSync(dirname(AGENT_SERVICE_STORE), { recursive: true });
   const agentService = new Database(AGENT_SERVICE_STORE, { create: true });
   agentService.run(`${SCHEMA}; pragma user_version=${STORE_VERSION}`);
@@ -517,7 +529,11 @@ test("disposable restore rehearsal: export -> restore to new root -> v8 store su
     state: join(root, "state"),
   };
   await restore(exportDir, to);
+  return { root, to };
+}
 
+test("disposable restore rehearsal: export -> restore to new root -> v8 store survives", async () => {
+  const { root, to } = await rehearsedRestore();
   const restoredAgentService = new Database(
     join(to.state, "agent-service", "agent-service.sqlite"),
     {
@@ -533,14 +549,22 @@ test("disposable restore rehearsal: export -> restore to new root -> v8 store su
   } finally {
     restoredAgentService.close();
   }
+  rmSync(root, { force: true, recursive: true });
+});
 
-  // Re-attach backup key + repo in the restored install and run `bun life backup` cleanly.
-  const bin = join(root, "bin");
-  mkdirSync(bin, { recursive: true });
-  const resticLog = join(root, "restic.log");
-  writeFileSync(
-    join(bin, "restic"),
-    `#!/bin/sh
+// Its fake restic is a shell script, so not on Windows, where `backup-round-trip.test.ts` backs up and restores with the
+// packaged restic (a backup after a restore is not run there).
+test.skipIf(WINDOWS)(
+  "disposable restore rehearsal: the restored install's next backup succeeds",
+  async () => {
+    const { root, to } = await rehearsedRestore();
+    // Re-attach backup key + repo in the restored install and run `bun life backup` cleanly.
+    const bin = join(root, "bin");
+    mkdirSync(bin, { recursive: true });
+    const resticLog = join(root, "restic.log");
+    writeFileSync(
+      join(bin, "restic"),
+      `#!/bin/sh
 echo "$@" >> '${resticLog}'
 case "$1" in
   cat) echo "Fatal: repository does not exist" >&2; exit 10;;
@@ -548,45 +572,47 @@ case "$1" in
 esac
 exit 0
 `,
-    { mode: 0o755 }
-  );
-  writeFileSync(join(to.state, "backup.key"), "rehearsal-backup-key\n");
-  const settingsPath = join(to.state, "settings.json");
-  writeFileSync(
-    settingsPath,
-    JSON.stringify({
-      ...JSON.parse(readFileSync(settingsPath, "utf8")),
-      backup: { repository: join(root, "repo") },
-    })
-  );
-  const nextBackup = Bun.spawnSync(
-    [
-      "bun",
-      join(import.meta.dir, "../../agent-service/life-entry.ts"),
-      "backup",
-    ],
-    {
-      env: {
-        ...process.env,
-        HOME: root,
-        LIFE_MACHINE_DIR: join(root, "machine"),
-        LIFE_OWNER_DATA_DIR: to.data,
-        LIFE_STATE_DIR: to.state,
-        NODE_ENV: "",
-        PATH: `${bin}:${process.env.PATH}`,
-      },
-    }
-  );
-  expect(nextBackup.exitCode).toBe(0);
-  const calls = readFileSync(resticLog, "utf8").trim().split("\n");
-  expect(calls[0]).toBe("cat config");
-  expect(calls[1]).toBe("init");
-  expect(calls[2]).toContain(
-    "backup --json --quiet --tag daily --tag life --host life"
-  );
-  expect(calls[3]).toBe("tag --add complete rehearse1234");
-  rmSync(root, { force: true, recursive: true });
-}, 60_000);
+      { mode: 0o755 }
+    );
+    writeFileSync(join(to.state, "backup.key"), "rehearsal-backup-key\n");
+    const settingsPath = join(to.state, "settings.json");
+    writeFileSync(
+      settingsPath,
+      JSON.stringify({
+        ...JSON.parse(readFileSync(settingsPath, "utf8")),
+        backup: { repository: join(root, "repo") },
+      })
+    );
+    const nextBackup = Bun.spawnSync(
+      [
+        "bun",
+        join(import.meta.dir, "../../agent-service/life-entry.ts"),
+        "backup",
+      ],
+      {
+        env: {
+          ...process.env,
+          HOME: root,
+          LIFE_MACHINE_DIR: join(root, "machine"),
+          LIFE_OWNER_DATA_DIR: to.data,
+          LIFE_STATE_DIR: to.state,
+          NODE_ENV: "",
+          PATH: `${bin}:${process.env.PATH}`,
+        },
+      }
+    );
+    expect(nextBackup.exitCode).toBe(0);
+    const calls = readFileSync(resticLog, "utf8").trim().split("\n");
+    expect(calls[0]).toBe("cat config");
+    expect(calls[1]).toBe("init");
+    expect(calls[2]).toContain(
+      "backup --json --quiet --tag daily --tag life --host life"
+    );
+    expect(calls[3]).toBe("tag --add complete rehearse1234");
+    rmSync(root, { force: true, recursive: true });
+  },
+  60_000
+);
 
 describe("developer reporting", (): void => {
   it("a restore reuses no install ID and keeps his Off", async (): Promise<void> => {
@@ -628,7 +654,7 @@ describe("restore staging", () => {
     const hash = await import("../../core/hash");
     const real = hash.sha256Of;
     const spy = spyOn(hash, "sha256Of").mockImplementation(async (path) => {
-      if (path.startsWith(`${to.data}.importing/`)) {
+      if (path.startsWith(join(`${to.data}.importing`, "/"))) {
         await writeFile(path, "changed");
       }
       return real(path);
