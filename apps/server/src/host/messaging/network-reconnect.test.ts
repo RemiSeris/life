@@ -1,7 +1,8 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { SECRETS } from "../../core/secret";
 import { readSettings, setSettings } from "../../core/settings";
 import { BRIDGES } from "../../sources/matrix/matrix-homeserver";
 import type { MatrixLoginStep } from "../../sources/matrix/matrix-service";
@@ -150,7 +151,10 @@ const staticReplies: Record<string, string> = {
   "login/start/dev.highest.matrix.line.email_login": LINE_FORM_JSON,
   "login/start/phone": PHONE_INPUT_JSON,
   "login/start/qr": QR_ONE_JSON,
+  "login/step/LINE1/dev.highest.matrix.line.enter_creds/user_input":
+    JSON.stringify(LINE_PIN_STEP),
   "login/step/QR1/qr1/display_and_wait": QR_TWO_JSON,
+  "login/step/WA1/tg-2fa/user_input": DONE_JSON,
 };
 
 const fakeBridgeResponse = (
@@ -241,6 +245,11 @@ const withFakeBridge = async (
   const prevHold = { ...HOLD };
   HOLD.ms = WIDE_HOLD_MS;
   const kept = await writeFakeConfigs(FAKE_BRIDGE_PORT);
+  const stateFiles = [SECRETS.networkForms, join(BRIDGES, "sign-back-in.json")];
+  for (const file of stateFiles) {
+    kept.set(file, await readFile(file, "utf8").catch(() => undefined));
+    await rm(file, { force: true });
+  }
   try {
     await fn({
       releaseWait: (): void => {
@@ -425,28 +434,43 @@ describe("phone bridge reconnect: qr refresh", () => {
   });
 });
 
-describe("phone bridge reconnect: line remembered form", () => {
-  test("line uses remembered form on loopback for a copyable pin and refuses when missing or rejected", async (): Promise<void> => {
+describe("phone bridge reconnect: line form and remembered form", () => {
+  test("line uses remembered form when present and falls back to email/password input on phone when missing or rejected", async (): Promise<void> => {
     await withFakeBridge(async (): Promise<void> => {
-      await expect(
-        reconnectMessagingNetwork({ network: "line" }, PHONE, noop, {
-          hasRememberedForm: () => false,
-        })
-      ).rejects.toThrow(
-        "Not done: LINE needs you to sign in on your computer."
-      );
-
-      const pinStep = await reconnectMessagingNetwork(
+      const formStep = await reconnectMessagingNetwork(
         { network: "line" },
         PHONE,
         noop,
-        {
-          hasRememberedForm: () => true,
-          submitRememberedForm: () =>
-            Promise.resolve({ outcome: "step", step: LINE_PIN_STEP }),
-        }
+        { submitRememberedForm: () => Promise.resolve({ outcome: "none" }) }
       );
-      expect(pinStep).toStrictEqual({
+      expect(formStep).toStrictEqual({
+        status: "step",
+        step: {
+          fields: [
+            { id: "email", name: "Email", type: "email" },
+            { id: "password", name: "Password", type: "password" },
+          ],
+          instructions: "Sign in with your LINE email.",
+          loginId: "LINE1",
+          stepId: "dev.highest.matrix.line.enter_creds",
+          type: "user_input",
+        },
+      });
+
+      const fromPhoneCreds = await reconnectMessagingNetwork(
+        {
+          answers: {
+            email: "owner@example.test",
+            password: "made-up-secret-value",
+          },
+          loginId: "LINE1",
+          network: "line",
+          stepId: "dev.highest.matrix.line.enter_creds",
+          type: "user_input",
+        },
+        PHONE
+      );
+      expect(fromPhoneCreds).toStrictEqual({
         status: "step",
         step: {
           display: { data: "482913", type: "code" },
@@ -456,15 +480,33 @@ describe("phone bridge reconnect: line remembered form", () => {
           type: "display_and_wait",
         },
       });
+      const savedForms = JSON.parse(
+        await readFile(SECRETS.networkForms, "utf8")
+      ) as Record<string, Record<string, string>>;
+      expect(savedForms.line).toStrictEqual({
+        email: "owner@example.test",
+        password: "made-up-secret-value",
+      });
+      expect((await stat(SECRETS.networkForms)).mode & 0o777).toBe(0o600);
 
-      await expect(
-        reconnectMessagingNetwork({ network: "line" }, PHONE, noop, {
-          hasRememberedForm: () => true,
-          submitRememberedForm: () => Promise.resolve({ outcome: "refused" }),
-        })
-      ).rejects.toThrow(
-        "Not done: LINE didn't accept the saved sign-in. Sign in on your computer."
+      const pinStep = await reconnectMessagingNetwork(
+        { network: "line" },
+        PHONE,
+        noop,
+        {
+          submitRememberedForm: () =>
+            Promise.resolve({ outcome: "step", step: LINE_PIN_STEP }),
+        }
       );
+      expect(pinStep).toStrictEqual(fromPhoneCreds);
+
+      const refusedFallback = await reconnectMessagingNetwork(
+        { network: "line" },
+        PHONE,
+        noop,
+        { submitRememberedForm: () => Promise.resolve({ outcome: "refused" }) }
+      );
+      expect(refusedFallback).toStrictEqual(formStep);
     });
   });
 });
@@ -502,42 +544,46 @@ describe("phone bridge reconnect refusals: gates", () => {
   });
 });
 
-describe("phone bridge reconnect refusals: secrets", () => {
-  test("password steps and secret answer fields are refused on the phone", async (): Promise<void> => {
+describe("phone bridge reconnect: telegram 2fa password", () => {
+  test("telegram password step is returned and submitted over the phone connector", async (): Promise<void> => {
     await withFakeBridge(async ({ setTelegramTwoFactor }): Promise<void> => {
       setTelegramTwoFactor(true);
-      await expect(
-        reconnectMessagingNetwork(
-          {
-            answers: { phone: "+33600000001" },
-            loginId: "WA1",
-            network: "telegram",
-            stepId: "phone-input",
-            type: "user_input",
-          },
-          PHONE,
-          noop,
-          { pendingAppKeys: () => Promise.resolve([]) }
-        )
-      ).rejects.toThrow(
-        "Not done: Telegram needs a password step. Finish signing in on your computer."
+      const twoFactorStep = await reconnectMessagingNetwork(
+        {
+          answers: { phone: "+33600000001" },
+          loginId: "WA1",
+          network: "telegram",
+          stepId: "phone-input",
+          type: "user_input",
+        },
+        PHONE,
+        noop,
+        { pendingAppKeys: () => Promise.resolve([]) }
       );
+      expect(twoFactorStep).toStrictEqual({
+        status: "step",
+        step: {
+          fields: [{ id: "password", name: "Password", type: "password" }],
+          instructions: "Enter your Telegram two-step verification password.",
+          loginId: "WA1",
+          stepId: "tg-2fa",
+          type: "user_input",
+        },
+      });
       setTelegramTwoFactor(false);
 
-      await expect(
-        reconnectMessagingNetwork(
-          {
-            answers: { password: "made-up-secret-value" },
-            loginId: "WA1",
-            network: "telegram",
-            stepId: "tg-2fa",
-            type: "user_input",
-          },
-          PHONE
-        )
-      ).rejects.toThrow(
-        "Not done: Telegram needs a password step. Finish signing in on your computer."
+      const done = await reconnectMessagingNetwork(
+        {
+          answers: { password: "made-up-secret-value" },
+          loginId: "WA1",
+          network: "telegram",
+          stepId: "tg-2fa",
+          type: "user_input",
+        },
+        PHONE
       );
+      expect(done).toStrictEqual({ network: "telegram", status: "done" });
+      await expect(readFile(SECRETS.networkForms, "utf8")).rejects.toThrow();
     });
   });
 });
