@@ -173,7 +173,7 @@ function fakeT3(
     clientOf: () => client,
     holdRecipients: () => undefined,
     holdTurnSession: () => true,
-    clearRootSessions: () => undefined,
+    clearSessionFiles: () => undefined,
     linkRootSession: () => undefined,
     newId: () => `id_${++n}`,
     prepare: () => Promise.resolve({ mcpServers: {}, toolHooks: [] }),

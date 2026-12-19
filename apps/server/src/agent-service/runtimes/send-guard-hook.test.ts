@@ -6,7 +6,10 @@ import { join } from "node:path";
 import {
   AGENT_ACTS_ENV,
   ROOT_SESSIONS_ENV,
+  setTurnRecipients,
   TURN_RECIPIENTS_ENV,
+  turnRecipientsOf,
+  UNLINKED,
 } from "../../core/agent-acts";
 import { exec } from "../../core/proc";
 import { READS_THREAD, SEND_FACTS_ENV } from "./send-guard";
@@ -270,10 +273,13 @@ test("on a read-only turn's thread, every call but Life's two tool servers' and 
   ).toBe(0);
 });
 
-test("a task delegated under a scope's limit, from its turn's thread or a child it follows, names an allowed instance or is refused; an unreadable file refuses", async () => {
+test("a task delegated under a scope's limit, from its turn's thread or a child it follows, names an allowed instance or is refused; a child not yet linked, or an unreadable file, refuses", async () => {
   const recipients = join(dir, "turn-recipients.json");
   const roots = join(dir, "roots-scope.json");
-  writeFileSync(recipients, JSON.stringify({ "thread-scoped": ["codex"] }));
+  writeFileSync(
+    recipients,
+    JSON.stringify({ "thread-other": null, "thread-scoped": ["codex"] })
+  );
   writeFileSync(roots, JSON.stringify({ "child-1": "thread-scoped" }));
   const env = { [ROOT_SESSIONS_ENV]: roots, [TURN_RECIPIENTS_ENV]: recipients };
   const delegate = (threadId: string, providerInstanceId: string) =>
@@ -294,6 +300,31 @@ test("a task delegated under a scope's limit, from its turn's thread or a child 
   expect((await delegate("child-1", "claudeAgent")).code).toBe(2);
   // A turn no scope limits delegates anywhere on this Mac.
   expect((await delegate("thread-other", "claudeAgent")).code).toBe(0);
+  // child-linked-too-late: a child no turn named, not yet linked to its root, is refused while a limit holds.
+  const early = await delegate("child-early", "claudeAgent");
+  expect([early.code, early.stderr]).toEqual([
+    2,
+    expect.stringContaining("not yet linked"),
+  ]);
+  // With no limit held, nothing is refused for it.
+  writeFileSync(recipients, JSON.stringify({ "thread-other": null }));
+  expect((await delegate("child-early", "claudeAgent")).code).toBe(0);
   writeFileSync(recipients, "{not json");
   expect((await delegate("thread-other", "codex")).code).toBe(2);
+});
+
+test("the runtime's recipients file: every turn named, its entry forgotten at its end, an unreadable one never rewritten", () => {
+  const file = join(dir, "turn-recipients-writes.json");
+  expect(setTurnRecipients(file, "thread-scoped", ["codex"])).toBe(true);
+  // A turn no scope limits is named, so it never reads as an unlinked child.
+  expect(setTurnRecipients(file, "thread-free", null)).toBe(true);
+  expect(turnRecipientsOf("thread-free", file)).toBeUndefined();
+  expect(turnRecipientsOf("child-early", file)).toBe(UNLINKED);
+  // Its turn ended: no limit stays behind it.
+  expect(setTurnRecipients(file, "thread-scoped", undefined)).toBe(true);
+  expect(turnRecipientsOf("child-early", file)).toBeUndefined();
+  // Unreadable: left refusing, never rewritten without the limits it held.
+  writeFileSync(file, "{not json");
+  expect(setTurnRecipients(file, "thread-free", null)).toBe(false);
+  expect(turnRecipientsOf("thread-free", file)).toEqual([]);
 });

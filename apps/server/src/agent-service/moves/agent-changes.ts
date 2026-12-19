@@ -169,9 +169,9 @@ export function startOnHisWords(
     // and options are the scope's at each turn, `agentSelectionOf`).
     const scope = taker ? [] : readScopeOfMatter(c.matter);
     // A choice its own scope's limits leave out registers nothing: its turns would only be refused.
-    const scoped = [scopeSelectionOf(scope)].find(
-      (s) => s && !scopeRefusalOf(scope, s.instanceId)
-    );
+    const choice = scopeSelectionOf(scope);
+    const scoped =
+      choice && !scopeRefusalOf(scope, choice.instanceId) ? choice : undefined;
     if (scoped && isFull(agentService.db)) {
       return { error: "the agent service keeps 50 agents active at most" };
     }
@@ -186,9 +186,11 @@ export function startOnHisWords(
       const allowed = scopeRecipientsOf(scope);
       return {
         error: `no agent takes this matter: start a registered agent first${
-          allowed
-            ? ` on one of ${allowed.join(", ")}, which its scope allows`
-            : ""
+          allowed === undefined
+            ? ""
+            : allowed.length > 0
+              ? ` on one of ${allowed.join(", ")}, which its scope allows`
+              : ", though its scope allows no agent program"
         }`,
       };
     }

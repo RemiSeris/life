@@ -487,7 +487,7 @@ test.skipIf(!(BUILT && CODEX && CLAUDE))(
         client = t3ClientOf(endpoint, REAL_T3_CLIENT_DEPS);
         return client;
       },
-      clearRootSessions: () => undefined,
+      clearSessionFiles: () => undefined,
       holdRecipients: () => undefined,
       holdTurnSession: () => true,
       linkRootSession: (child, root) =>

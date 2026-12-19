@@ -81,43 +81,74 @@ export function linkRootSession(file: string, child: string, root?: string) {
 }
 
 /**
- * The environment variable naming the file of each turn session's allowed recipients (`{<session>: [<instance>…]}`):
- * the T3 instances its matter's scope lets see its work (`scopeRecipientsOf`), written by the runtime as the turn
- * starts, read by the send guard's hook for a task the turn delegates. A session with none named is not limited.
+ * The environment variable naming the file of each turn session's allowed recipients (`{<session>: [<instance>…] | null}`):
+ * the T3 instances its matter's scope lets see its work (`scopeRecipientsOf`), `null` when none limits it, written by the
+ * runtime for every turn as it starts and read by the send guard's hook for a task the turn delegates.
  */
 export const TURN_RECIPIENTS_ENV = "LIFE_TURN_RECIPIENTS";
 
+/** A thread no turn named and no turn linked yet (a child before the runtime follows it): its root is unknown. */
+export const UNLINKED = "unlinked";
+
 /**
- * The instances session `session`'s turn may hand work to; undefined when none limits it; none at all (`[]`) when the
- * file is there but can't be read (fails closed). Never throws.
+ * The instances session `session`'s turn may hand work to; undefined when none limits it; `UNLINKED` for a session no
+ * turn named while some turn is limited; none at all (`[]`) when the file is there but can't be read (fails closed).
+ * Never throws.
  */
 export function turnRecipientsOf(
   session: string,
   file = process.env[TURN_RECIPIENTS_ENV]
-): readonly string[] | undefined {
+): readonly string[] | typeof UNLINKED | undefined {
   if (!(file && existsSync(file))) {
     return undefined;
   }
   try {
-    return z
-      .record(z.string(), z.array(z.string()))
-      .parse(JSON.parse(readFileSync(file, "utf8")))[session];
+    const sessions = z
+      .record(z.string(), z.array(z.string()).nullable())
+      .parse(JSON.parse(readFileSync(file, "utf8")));
+    if (session in sessions) {
+      return sessions[session] ?? undefined;
+    }
+    return Object.values(sessions).some((r) => r !== null)
+      ? UNLINKED
+      : undefined;
   } catch {
     return [];
   }
 }
 
-/** Names session `session`'s allowed recipients in `file`, or none (`undefined`); whether it was written. One process writes it, whole. Never throws. */
+/** `file`'s turn recipients to rewrite: empty when absent, undefined when it is there but can't be read. */
+function recipientsToRewrite(file: string) {
+  if (!existsSync(file)) {
+    return {};
+  }
+  try {
+    return z
+      .record(z.string(), z.array(z.string()).nullable())
+      .parse(JSON.parse(readFileSync(file, "utf8")));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Names session `session`'s allowed recipients in `file`, `null` that none limits it, or forgets it (`undefined`, its
+ * turn ended); whether it was written. A file that can't be read is left as is, refusing every delegation, never
+ * rewritten without the limits it held. One process writes it, whole. Never throws.
+ */
 export function setTurnRecipients(
   file: string,
   session: string,
-  recipients: readonly string[] | undefined
+  recipients: readonly string[] | null | undefined
 ) {
-  const sessions = sessionMapIn(file, z.array(z.string()));
+  const sessions = recipientsToRewrite(file);
+  if (sessions === undefined) {
+    return false;
+  }
   if (recipients === undefined) {
     delete sessions[session];
   } else {
-    sessions[session] = [...recipients];
+    sessions[session] = recipients && [...recipients];
   }
   return writeSessionMap(file, sessions);
 }

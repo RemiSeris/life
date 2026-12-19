@@ -20,6 +20,7 @@ import {
 } from "../../memory/matters/matter-scope";
 import type { TurnOutcome } from "../../records/registered-agent";
 import { readAssignmentPower } from "../assignments/assignment-power";
+import { clearEndedAssignmentWork } from "../assignments/assignment-writes";
 import type { AgentPower, Run, RunEnd } from "../runtimes/contract";
 import { PrePromptCancelled, SessionLive } from "../runtimes/contract";
 import { runtimeFor } from "../runtimes/runtime-for";
@@ -32,7 +33,9 @@ import type { AgentService } from "../store/agent-service-writes";
 import {
   closeOpenAssignment,
   recordSession,
+  runAgentServiceTransaction,
 } from "../store/agent-service-writes";
+import { deliverHandedWork } from "../store/handed-results";
 import {
   claimTurn,
   recordTurnInputEvents,
@@ -385,9 +388,17 @@ export async function runAgentTurn(
     }
     // His scope's recipients hold before anything of its matter reaches the instance: refused in words, never moved,
     // never retried. Its assignment closes with why (`why_not_started`), which leaves the matter to an allowed worker; a
-    // move's first turn fails instead, so the move rolls back. A matter unreadable now proves no scope: the claim rolls
-    // back and the wake stays due.
+    // move's first turn fails instead, so the move rolls back. What it owes on an ask he handed it goes, as the refusal,
+    // where that ask came from. A matter unreadable now proves no scope: the claim rolls back and the wake stays due.
     const outOfScope = scopeRefusalOf(scope, options.agent.runtime);
+    if (outOfScope) {
+      log("agent-service.turn", {
+        agent: options.agent.id,
+        assignment: options.assignmentId,
+        what: "scope.refused",
+        why: outOfScope,
+      });
+    }
     if (outOfScope && scope.includes(UNREADABLE_SCOPE)) {
       rollbackUnstartedTurn(db, turn);
       return { kind: "refused", reason: "cancelled", why: outOfScope };
@@ -396,18 +407,20 @@ export async function runAgentTurn(
       const settled = await settleWith(agentService, context, turn, {
         end: { ok: false, why: outOfScope },
       });
-      if (!options.move) {
-        closeOpenAssignment(db, options.assignmentId, {
-          outcome: null,
-          whyNotStarted: outOfScope,
+      if (!options.move && held) {
+        runAgentServiceTransaction(db, () => {
+          deliverHandedWork(db, held.id, {
+            isFailure: true,
+            refs: [],
+            text: `Not done: ${outOfScope}.`,
+          });
+          closeOpenAssignment(db, held.id, {
+            outcome: null,
+            whyNotStarted: outOfScope,
+          });
         });
+        await clearEndedAssignmentWork(agentService, held);
       }
-      log("agent-service.turn", {
-        agent: options.agent.id,
-        assignment: options.assignmentId,
-        what: "scope.refused",
-        why: outOfScope,
-      });
       return settled;
     }
     const events =

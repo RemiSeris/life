@@ -861,7 +861,6 @@ test("his agent choices per scope: a new choice or a looser limit needs his yes,
         },
       },
     ]) {
-      // biome-ignore lint/performance/noAwaitInLoops: each change checked in turn
       await expect(typed(value)).rejects.toThrow('"Are you sure?"');
     }
     await set("agentService.scopes", {
