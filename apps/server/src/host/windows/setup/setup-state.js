@@ -58,7 +58,8 @@ export const S = {
   openedUrl: "",
   origin: "",
   originWhy: "",
-  pairedAtEntry: false,
+  // Whether a phone was paired when he entered the pair step; unknown (undefined) until `/app` answers there.
+  pairedAtEntry: undefined,
   pairSince: 0,
   phone: "",
   picked: {},
@@ -213,12 +214,31 @@ export function phoneOriginProblem() {
   return S.app?.phonePairProblem ?? "";
 }
 
-/** Setup is finished: Life runs and a phone is paired (the server's own `isFinished`), by `/app`'s answer. */
+/**
+ * Setup is finished: Life runs and a phone is paired (the server's own `isFinished`), by `/app`'s answer.
+ * @param {{ phonePaired?: boolean, started?: boolean } | null | undefined} app
+ */
 export const isFinished = (app) =>
-  app?.started === true && app?.phonePaired === true;
+  app?.started === true && app.phonePaired === true;
 
-export function enterPair() {
-  S.pairedAtEntry = S.app?.phonePaired === true;
+/**
+ * Notes `/app`'s answer on the pair step; true when it shows a phone paired since he entered it. The first answer after an
+ * unanswered entry only notes the phone it finds: a paired install's "Pair an app…" stays on the code (#3742).
+ * @param {{ phonePaired?: boolean }} app
+ */
+export function notePhoneOnPairStep(app) {
+  const paired = app.phonePaired === true;
+  S.pairedAtEntry ??= paired;
+  return S.pairedAtEntry === false && paired;
+}
+
+/**
+ * The pair step entered, with `/app`'s last answer: none yet notes nothing, and its first answer on this step does
+ * (`notePhoneOnPairStep`, #3742).
+ * @param {{ phonePaired?: boolean } | null} app
+ */
+export function enterPair(app) {
+  S.pairedAtEntry = app === null ? undefined : app.phonePaired === true;
   S.pairSince = pageNow();
   S.link = "";
   S.code = "";

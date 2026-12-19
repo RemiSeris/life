@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import {
   aiCommand,
   aiPicks,
+  enterPair,
+  notePhoneOnPairStep,
   LANGS,
   live,
   nextStep,
@@ -795,9 +797,7 @@ describe("windows-setup-closing", () => {
     expect(page).not.toContain("abortStreamsOutside(step)");
     expect(page).toContain("abortStreamsOutside(S.current)");
     // The tray's "Pair an app…" on a paired install stays on the code: nothing ends the setup before start entered it.
-    expect(page).toContain(
-      'if (!S.started || stepNow() !== "pair" || S.pairedAtEntry || S.done)'
-    );
+    expect(page).toContain('if (!S.started || stepNow() !== "pair" || S.done)');
     expect(page).toContain(
       'addEventListener("pagehide", () => abortStreamsOutside(""))'
     );
@@ -933,4 +933,19 @@ describe("agent accounts", () => {
     expect(topBlocks(quiet)).toBe(topBlocks(refused));
     AGENTS.why = "";
   });
+});
+
+test('windows-pair-entry (#3742): "Pair an app…" on a paired install stays on the code when the first /app read failed', () => {
+  enterPair(null);
+  expect(S.pairedAtEntry).toBeUndefined();
+  // The first answer only notes the phone already paired: no closing screen, now or on later polls.
+  expect(notePhoneOnPairStep({ phonePaired: true, started: true })).toBe(false);
+  expect(notePhoneOnPairStep({ phonePaired: true, started: true })).toBe(false);
+  expect(S.pairedAtEntry).toBe(true);
+  // A first setup still ends when the phone pairs.
+  enterPair({ phonePaired: false });
+  expect(notePhoneOnPairStep({ phonePaired: false, started: true })).toBe(
+    false
+  );
+  expect(notePhoneOnPairStep({ phonePaired: true, started: true })).toBe(true);
 });
