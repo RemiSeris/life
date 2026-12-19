@@ -70,6 +70,21 @@ internal struct PhoneSignInWebView: UIViewRepresentable {
             watch = nil
         }
 
+        /// The step's local storage names and `extractJs` values, read from the page; nothing once stopped.
+        private func readPageValues() async {
+            let names: [String] = step.fields.flatMap(\.sources).filter { $0.type == .localStorage }.map(\.name)
+            if !names.isEmpty {
+                let stored: [String: Any] = await script(
+                    "const o = {}; for (const n of names) { const v = localStorage.getItem(n); if (v !== null) o[n] = v; } return o;",
+                    arguments: ["names": names])
+                if !isDone, !stored.isEmpty { found.localStorage = stored.mapValues { "\($0)" } }
+            }
+            if let extractJs: String = step.extractJs {
+                let extracted: [String: Any] = await script("return await (\(extractJs));")
+                if !isDone, !extracted.isEmpty { found.extracted = extracted.mapValues { "\($0)" } }
+            }
+        }
+
         internal func check() async {
             guard !isDone else { return }
             if isChecking {
@@ -83,23 +98,11 @@ internal struct PhoneSignInWebView: UIViewRepresentable {
                 guard !isDone, let view, let url: String = view.url?.absoluteString,
                     PhoneSignInCatch.matches(url, step.waitForUrlPattern)
                 else { continue }
-                found.cookies = await view.configuration.websiteDataStore.httpCookieStore.allCookies()
-                    .map { .init(name: $0.name, domain: $0.domain, value: $0.value) }
-                let names: [String] = step.fields.flatMap(\.sources).filter { $0.type == .localStorage }.map(\.name)
-                if !names.isEmpty {
-                    let stored: [String: Any] = await script(
-                        "const o = {}; for (const n of names) { const v = localStorage.getItem(n); if (v !== null) o[n] = v; } return o;",
-                        arguments: ["names": names])
-                    if !stored.isEmpty {
-                        found.localStorage = stored.mapValues { "\($0)" }
-                    }
-                }
-                if let extractJs: String = step.extractJs {
-                    let extracted: [String: Any] = await script("return await (\(extractJs));")
-                    if !extracted.isEmpty {
-                        found.extracted = extracted.mapValues { "\($0)" }
-                    }
-                }
+                let cookies: [PhoneSignInCatch.Cookie] = await view.configuration.websiteDataStore.httpCookieStore
+                    .allCookies().map { .init(name: $0.name, domain: $0.domain, value: $0.value) }
+                guard !isDone else { return }
+                found.cookies = cookies
+                await readPageValues()
                 guard !isDone, case .ready(let answers) = found.answers(for: step) else { continue }
                 isDone = true
                 found = .init()
