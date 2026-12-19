@@ -1,5 +1,6 @@
 // Privacy: selected Ogg audio and vocabulary go to Microsoft Azure through OpenRouter.
-// Set voice.transcriber to local to disable. Never retry a possibly billed POST.
+// Set voice.transcriber to local to disable; a Hey Life wake clip only, voice.heyLifeTranscriber to local.
+// Never retry a possibly billed POST.
 import type {
   ParsedTranscript,
   TranscriptionSettings,
@@ -7,8 +8,9 @@ import type {
   Word,
 } from "@voice/db/schema";
 import { z } from "zod";
-import type { CloudSpeechScope, TranscriptionConfig } from "./config";
+import type { TranscriptionConfig } from "./config";
 import { MAI_MODEL } from "./mai-pricing";
+import type { MaiUse } from "./speech-service";
 import { maiDisallowed, remoteDictationDisallowed } from "./speech-service";
 
 export const PARSER_VERSION = 3;
@@ -52,7 +54,9 @@ export function submit(
 
 interface SendChecks {
   heldBack?: () => string | null;
-  required: CloudSpeechScope;
+  required: MaiUse | MaiUse[];
+  // Shorter than the quick send's own (a wake clip alone, whose local words are ready).
+  timeoutMs?: number;
 }
 
 const ComposerAnswer = z.object({
@@ -182,7 +186,7 @@ export async function transcribeNow(
 > {
   const answer = await post(config, audio, keyterms, {
     ...checks,
-    timeoutMs: QUICK_TIMEOUT_MS,
+    timeoutMs: checks.timeoutMs ?? QUICK_TIMEOUT_MS,
   });
   return answer.kind === "completed"
     ? {

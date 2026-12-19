@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { sha256Hex } from "@life/server/src/core/hash";
 import { countRows } from "@voice/db";
 import {
+  buttonPresses,
   conversations,
   events,
   macWatch,
@@ -649,6 +650,51 @@ test("wake priority respects held audio, retry deadlines, source and trimmed sil
     expect(
       wakeClipOf(job, { end: 65, sourceId: "other", start: 60 })
     ).toBeNull();
+  } finally {
+    fixture.drop();
+  }
+});
+
+test("every job a pending press waits on is claimed first, past a backlog, even ended before the press; a press on another source changes nothing", () => {
+  const fixture = testDb();
+  try {
+    const queued = (createdAt: number, start: number, sourceId = SOURCE) => {
+      const id = seedTranscript(fixture.db, []);
+      fixture.db
+        .update(transcriptionJobs)
+        .set({
+          captureEnd: new Date(start + 50),
+          captureStart: new Date(start),
+          createdAt: new Date(createdAt),
+          map: { segments: [[start, start + 50]], separatorMs: 400 },
+          nextAttemptAt: null,
+          objectKey: "fixture-audio",
+          sourceId,
+          state: "queued",
+        })
+        .where(eq(transcriptionJobs.id, id))
+        .run();
+      return id;
+    };
+    const backlog = queued(1, 100);
+    // He spoke, paused, then pressed: both jobs end before the press, within its lookback.
+    const earlier = queued(2, 100_000);
+    const pressed = queued(3, 120_000);
+    const press = (sourceId: string) =>
+      fixture.db
+        .insert(buttonPresses)
+        .values({ id: randomUUID(), pressedAt: new Date(121_000), sourceId })
+        .run();
+    const claimed = (room: number) =>
+      claimDueJobs(fixture.db, new Date(200_000), new Date(200_000), room).map(
+        (j) => j.id
+      );
+    expect(claimed(1)).toEqual([backlog]);
+    press("other-source");
+    expect(claimed(1)).toEqual([backlog]);
+    press(SOURCE);
+    expect(claimed(1)).toEqual([earlier]);
+    expect(claimed(3)).toEqual([earlier, pressed, backlog]);
   } finally {
     fixture.drop();
   }
