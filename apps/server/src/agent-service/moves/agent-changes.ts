@@ -23,8 +23,14 @@ import { AGENT_SERVICE_ID } from "../../core/life-names";
 import { log } from "../../core/log";
 import { errorOf } from "../../core/log-line";
 import { selectionKeyOf } from "../../core/model-selection";
-import { requestedWorkSince } from "../../core/settings";
+import { requestedWorkSince, settings } from "../../core/settings";
 import { asksFor } from "../../host/owner-requests/asks";
+import {
+  readScopeOfMatter,
+  scopeRecipientsOf,
+  scopeRefusalOf,
+  scopeSelectionOf,
+} from "../../memory/matters/matter-scope";
 import {
   isAwaitingHisWord,
   matterFinderOf,
@@ -43,7 +49,7 @@ import {
   tellAssignment,
   writeSubject,
 } from "../assignments/assignment-writes";
-import { standingAgentOf } from "../assignments/role-agents";
+import { readWorkerBrief, standingAgentOf } from "../assignments/role-agents";
 import { withdrawOpenRequests } from "../owner-requests/owner-request-asks";
 import {
   blockOf,
@@ -60,6 +66,7 @@ import {
 } from "../store/agent-service-writes";
 import {
   clearQuietLine,
+  insertAgent,
   recordAgentChange,
   resumeAgent,
   stopAgent,
@@ -126,7 +133,8 @@ function rePointRefusal(
 
 /**
  * Starts on his words (`brief`). On a matter: binds `matter_id` + `matter_work` on the capable registered agent
- * (`taker`, selected by step needs or his explicit pick); an agent already holding it answers. Otherwise: registers a
+ * (`taker`, selected by step needs, its scope or his explicit pick; with none its scope takes, a worker registered on
+ * his choice for that scope, `scopeSelectionOf`); an agent already holding it answers. Otherwise: registers a
  * new worker, leaving existing stopped agents stopped.
  */
 export function startOnHisWords(
@@ -156,18 +164,40 @@ export function startOnHisWords(
       }
       return { id: holder };
     }
-    if (!taker) {
+    // No worker its scope takes: one registered on the instance of his choice for that scope, when he made one (its model
+    // and options are the scope's at each turn, `agentSelectionOf`).
+    const scope = taker ? [] : readScopeOfMatter(c.matter);
+    // A choice its own scope's limits leave out registers nothing: its turns would only be refused.
+    const scoped = [scopeSelectionOf(scope)].find(
+      (s) => s && !scopeRefusalOf(scope, s.instanceId)
+    );
+    if (scoped && isFull(agentService.db)) {
+      return { error: "the agent service keeps 50 agents active at most" };
+    }
+    const id =
+      taker ??
+      (scoped &&
+        insertAgent(agentService.db, {
+          brief: readWorkerBrief(),
+          runtime: scoped.instanceId,
+        }).id);
+    if (!id) {
+      const allowed = scopeRecipientsOf(scope);
       return {
-        error: "no agent takes this matter: start a registered agent first",
+        error: `no agent takes this matter: start a registered agent first${
+          allowed
+            ? ` on one of ${allowed.join(", ")}, which its scope allows`
+            : ""
+        }`,
       };
     }
-    openAssignment(agentService, taker, {
+    openAssignment(agentService, id, {
       matter: c.matter,
       openedBy: "owner",
       said: brief,
     });
-    replaceStoppedOnMatter(agentService, c.matter, taker);
-    return { id: taker };
+    replaceStoppedOnMatter(agentService, c.matter, id);
+    return { id };
   }
   const runtime = runtimeOf(c);
   const repeat = activeAgentIdForBrief(agentService.db, brief);
@@ -508,7 +538,13 @@ export async function applyAgentChanges(agentService: AgentService) {
  */
 export async function followRuntimeSettings(agentService: AgentService) {
   const { db } = agentService;
+  const set = settings().agentService;
   for (const role of AgentRole.options) {
+    // Only what he set moves a standing agent: his built-in defaults pick where one starts, never move it after (a
+    // signed-out instance blocks it visibly instead of handing it elsewhere).
+    if (!(set?.roleSelections?.[role] ?? set?.defaultSelection)) {
+      continue;
+    }
     const want = selectionOf({ role });
     const wantKey = want ? selectionKeyOf(want) : "none";
     const seen = db

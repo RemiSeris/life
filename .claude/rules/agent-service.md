@@ -48,6 +48,7 @@ Re-point selects a distinct assignment for each matter. Its history and replies 
 Give unrelated handoffs separate assignments. Resume only the same assignment and matter from this period.
 A worker's result wakes only the assignment that explicitly waits for it on a current request (`isAwaitedResult`).
 Keep automatic work off. Never fall back to another runtime. An agent's own pick of a T3 instance stands, whatever the defaults say; only an instance T3's catalog no longer lists holds its work (its `block`, before any wake; the turn's own check, `requireT3Selection`).
+His agent choices per area or project (`agentService.scopes`, the owner's words of 19 Dec 2026): the order is an agent's own pick, its matter's scope's, its role's, the default, then his built-in defaults T3 lists. A scope's `allowed` instances are authority, held in code: a turn on any other is refused before the prompt (`scopeRefusalOf`), a task it delegates to any other is refused by the send guard (`delegationRefusalOf`); never moved elsewhere.
 
 ## The life of a turn
 
@@ -119,7 +120,7 @@ matter is marked offered for automatic assignment (`pollMatterWakes`).
 
 His yes. The agent service (`apps/server/src/agent-service/`, off until his `agentService` setting) is the only dispatcher.
 
-- It creates an agent only on his word. It wakes a session on its events, his answer or its deadline.
+- It creates an agent only on his word. It wakes a session on its events, his answer or its deadline. His agent choice for a scope (`agentService.scopes` `selection`, his words of 19 Dec 2026: "anything that relates to work, should be through Claude") is that word for its matters: with no worker of that choice active, his Start, an arrival or his card answer on such a matter registers one on it (`claimStandingWorkerForMatter`, `startOnHisWords`), never on an instance its scope leaves out.
 - An agent's quiet line is written only by the agent tool server (`set_assignment_wake_conditions`, `replace_matter_work_notes`).
 - The main session stands from the agent service's start (`standUp`), running no turn until his words.
 - A change of a standing role's runtime setting switches its standing agent as one `hand_over` move

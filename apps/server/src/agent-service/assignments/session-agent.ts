@@ -1,5 +1,8 @@
 import type { AgentRow } from "../../agent-service-reads/agent-service-read";
-import { runSelectionOf } from "../../agent-service-reads/agent-service-read";
+import {
+  assignmentOf,
+  runSelectionOf,
+} from "../../agent-service-reads/agent-service-read";
 import { isRegistrationAssignment } from "../../agent-service-reads/requested-work";
 import type { AgentRole } from "../../core/agent-role";
 import { sliceWellFormedOf } from "../../core/clip-words";
@@ -12,6 +15,10 @@ import {
   readMatterById,
   readMergedInto,
 } from "../../memory/matters/matter-index-reads";
+import {
+  readScopeOfMatter,
+  scopeRecipientsOf,
+} from "../../memory/matters/matter-scope";
 import { titleOfMatter } from "../../records/matter-event";
 import type { AgentPower, Agent as SessionAgent } from "../runtimes/contract";
 import { PrePromptCancelled } from "../runtimes/contract";
@@ -135,7 +142,7 @@ function powerOfSession(
 }
 
 /**
- * Builds the runtime `SessionAgent` for `a`: its agent tool server, working folder, title, selection, standing rules (`rulesOf`, including `main`), `readInForce`, read fresh, and the power its
+ * Builds the runtime `SessionAgent` for `a`: its agent tool server, working folder, title, selection, its matter's scope's recipients (`scopeRecipientsOf`), standing rules (`rulesOf`, including `main`), `readInForce`, read fresh, and the power its
  * turn's credential carries (`AgentPower`).
  */
 export function sessionAgentFor(
@@ -143,7 +150,12 @@ export function sessionAgentFor(
   a: AgentRow,
   start: SessionStart = { session: a.session }
 ): SessionAgent {
-  const selection = runSelectionOf(a);
+  const scope = readScopeOfMatter(
+    start.assignmentId
+      ? assignmentOf(db, start.assignmentId)?.matter_id
+      : undefined
+  );
+  const selection = runSelectionOf(a, scope);
   const since = requestedWorkSince();
   const isOtherWork =
     since !== undefined &&
@@ -152,8 +164,10 @@ export function sessionAgentFor(
       !isRegistrationAssignment(db, a.id, start.assignmentId));
   const profile = isOtherWork ? { ...a, brief: readWorkerBrief() } : a;
   const grant = turnGrantOf(db, a, start);
+  const recipients = scopeRecipientsOf(scope);
   return {
     selection,
+    ...(recipients ? { recipients } : {}),
     ...(a.role === "main"
       ? {
           isMainSession: true,
