@@ -10,8 +10,8 @@ Read the latest Omi firmware release notes first (GitHub releases of BasedHardwa
 check `storage.c`, `custody.h` and `app/lib/services/devices/ring_protocol.dart` at that tag against `Omi.swift`.
 
 Ring custody shipped: BasedHardware/omi#20450 ("reclaim only on app ADVANCE, persist while live") merged on 8 Nov 2026
-and `Omi_CV1_v3.0.24` was released on 9 Nov 2026. `OmiFirmware.custodyFixedIn` is 3.0.24: the Pendant screen asks an
-older Omi's user to update in the Omi app. Checked at that tag (6 Dec 2026):
+and `Omi_CV1_v3.0.24` was released on 9 Nov 2026. `OmiFirmware.custodyFixedIn` is 3.0.24: an older Omi frees on delivery,
+and Life updates it itself where it can ("Vetting a new firmware" below). Checked at that tag (6 Dec 2026):
 
 - **Only ADVANCE frees.** Delivery, the end of a read and a disconnect free nothing; there is no opt-in for that.
 - **INFO is 41 bytes**: the 31 bytes of 3.0.21, then `caps` (u8, `0x0F`: app-ACK reclaim 0x01, live persist 0x02,
@@ -28,8 +28,10 @@ older Omi's user to update in the Omi app. Checked at that tag (6 Dec 2026):
 
 ## Vetting a new firmware
 
-Every Omi CV1 revision gets a path inside Life (planned: decision 1 of `docs/plans/2026-12-19-pendant-firmware-updates.md`;
-the updater and these rows land with its PRs D and F1, and until then the app drains no Omi below 3.0.20).
+Every Omi CV1 revision gets a path inside Life, and no screen sends anyone to Omi's app (the owner, 19 Dec 2026;
+`scripts/gates/ui-copy.test.ts` checks the phone's words). His picks of that day: firmware arrives only with an app
+release; 3.0.20 and 3.0.21 are never updated; what a 3.0.19 or older Omi recorded before Life is lost on its update,
+with no reader for its old storage (`docs/plans/2026-12-19-pendant-firmware-updates.md`).
 A CV1 is Device Information model "Omi CV 1", or an unreadable model with a 3.x revision; DevKits report 1.x or 2.x.
 
 | Revision | What Life does |
