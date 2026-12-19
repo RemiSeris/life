@@ -1,7 +1,11 @@
 import type { Db } from "@voice/db";
 import type { JobMap, Suggestion } from "@voice/db/schema";
 
-import { RECOGNITION, readSpeakerProfiles } from "../speakers/index";
+import {
+  cleanRunOf,
+  RECOGNITION,
+  readSpeakerProfiles,
+} from "../speakers/index";
 import {
   clipTurnRefs,
   conversationsHoldingJob,
@@ -35,6 +39,8 @@ export interface Clip {
 // of the last (never past the cut), so it stops where its voice does. With audio store audio it also
 // stops where its stretch of kept speech does: the audio store audio has the silence after it cut out,
 // so only inside one stretch do capture time and the file's time run together (docs/formats.md).
+// A turn with a stretched word (RECOGNITION.maxWordSeconds) plays its longest clean run, the stretch its voice
+// sample came from, so the card never opens on the speech the word hid.
 export function clipOf(
   conversationId: string,
   turn: LoadedTurn,
@@ -42,14 +48,18 @@ export function clipOf(
   map: JobMap | null,
   before: TurnBefore | null = null
 ): Clip {
-  const at = turn.ref.capturedAt;
-  const from = turn.startSeconds * 1000;
+  const words =
+    cleanRunOf(turn.words, RECOGNITION.maxWordSeconds * 1000) ?? turn.words;
+  const isWhole = words === turn.words;
+  const from = isWhole ? turn.startSeconds * 1000 : words[0]!.start;
+  // Without audio store audio the phone plays the recording from `at`: the clean run's start.
+  const at = isWhole ? turn.ref.capturedAt : new Date(from).toISOString();
   const kept = map && keptAt(map, from);
   const cut = Math.min(
     from + NAMING.clipSeconds * 1000,
     kept?.end ?? Number.POSITIVE_INFINITY
   );
-  const said = turn.words.filter((w) => w.start < cut);
+  const said = words.filter((w) => w.start < cut);
   const end = Math.min(said.at(-1)?.end ?? turn.endSeconds * 1000, cut);
   return {
     at,
