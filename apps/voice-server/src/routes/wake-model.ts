@@ -8,17 +8,37 @@ import { sha256Hex } from "@life/server/src/core/hash";
 import type { Config } from "../services";
 import { router } from "./common";
 
-const DEFAULT_THRESHOLD = 0.9;
+const DEFAULT_THRESHOLD = 0.94;
 const DEFAULT_MODEL_NAME = "lk_priv_all51.onnx";
+
+const stateDirOf = (): string =>
+  process.env.LIFE_STATE_DIR ??
+  join(homedir(), "Library", "Application Support", "Life", "state");
 
 const defaultWakeModelPath = (): string | null => {
   if (process.platform !== "darwin") {
     return null;
   }
-  const stateDir =
-    process.env.LIFE_STATE_DIR ??
-    join(homedir(), "Library", "Application Support", "Life", "state");
-  return join(stateDir, "wake-eval", "models", DEFAULT_MODEL_NAME);
+  return join(stateDirOf(), "wake-eval", "models", DEFAULT_MODEL_NAME);
+};
+
+const settingsThreshold = (): number | null => {
+  const settingsPath = join(stateDirOf(), "settings.json");
+  if (!existsSync(settingsPath)) {
+    return null;
+  }
+  try {
+    const raw = JSON.parse(readFileSync(settingsPath, "utf-8")) as {
+      voice?: { heyLifeThreshold?: unknown };
+    };
+    const v = raw.voice?.heyLifeThreshold;
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0.5 && v <= 0.99) {
+      return v;
+    }
+  } catch {
+    // Unreadable settings falls back to manifest/default threshold.
+  }
+  return null;
 };
 
 const manifestThreshold = (modelPath: string): number | null => {
@@ -47,6 +67,19 @@ const manifestThreshold = (modelPath: string): number | null => {
 
 const stripQuotes = (value: string | undefined): string =>
   (value ?? "").trim().replace(/^W\//, "").replaceAll(/^"|"$/g, "");
+
+export function effectiveWakeThreshold(
+  config: Pick<Config, "WAKE_MODEL_PATH" | "WAKE_MODEL_THRESHOLD">
+): number {
+  const modelPath = config.WAKE_MODEL_PATH ?? defaultWakeModelPath();
+  const manifest =
+    modelPath && existsSync(modelPath) ? manifestThreshold(modelPath) : null;
+  return (
+    config.WAKE_MODEL_THRESHOLD ??
+    settingsThreshold() ??
+    Math.min(manifest ?? DEFAULT_THRESHOLD, DEFAULT_THRESHOLD)
+  );
+}
 
 export function wakeModelRoutes(
   config: Pick<Config, "WAKE_MODEL_PATH" | "WAKE_MODEL_THRESHOLD">
@@ -79,12 +112,7 @@ export function wakeModelRoutes(
       }
       const bytes = readFileSync(modelPath);
       const sha = sha256Hex(bytes);
-      const threshold =
-        config.WAKE_MODEL_THRESHOLD ??
-        Math.min(
-          manifestThreshold(modelPath) ?? DEFAULT_THRESHOLD,
-          DEFAULT_THRESHOLD
-        );
+      const threshold = effectiveWakeThreshold(config);
       // Include threshold in the ETag so lowering the threshold updates cached phones without a new .onnx file.
       const etagValue = `${sha}:${threshold}`;
       const etag = `"${etagValue}"`;
