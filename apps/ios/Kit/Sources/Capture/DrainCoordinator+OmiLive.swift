@@ -281,13 +281,12 @@ extension DrainCoordinator {
         guard !remaining.isEmpty else { return }
         let slot = deviceIDs(.omi)
         let sink = sink
+        let write = current.omiRingID == nil ? (current.codec as? OmiCodec)?.ring?.write : nil
         let rescue = Task {
             let life: FlashLife
             if let existingLiveLife {
                 life = existingLiveLife
-            } else if let created = try? await sink.flashLife(
-                deviceID: slot, evidence: "omi-live-\(UUID().uuidString.lowercased())")
-            {
+            } else if let created = try? await sink.startOmiLive(deviceID: slot, ringWrite: write) {
                 life = created
             } else {
                 return
@@ -359,6 +358,12 @@ extension DrainCoordinator {
 
     private func enqueueDetectorFrames(_ frames: [Data], at: Date, generation: UInt64) {
         guard session?.generation == generation, !frames.isEmpty else { return }
+        // Both live modes reach here with complete frames. Don't let audio hide an unanswered storage query.
+        if session?.queries.isEmpty == true, session?.drain == nil,
+            at.timeIntervalSince(status.lastOmiAudioAt ?? .distantPast) >= Self.omiLiveContactThrottle
+        {
+            status.lastOmiAudioAt = at
+        }
         if session?.omiLiveBatchStartMillis == nil {
             session?.omiLiveBatchStartMillis = Int64(at.timeIntervalSince1970 * 1000)
         }
@@ -438,8 +443,8 @@ extension DrainCoordinator {
             var liveLife = current.omiLiveLife
             if liveLife == nil {
                 do {
-                    let created = try await sink.flashLife(
-                        deviceID: deviceIDs(.omi), evidence: "omi-live-\(UUID().uuidString.lowercased())")
+                    let write = current.omiRingID == nil ? (current.codec as? OmiCodec)?.ring?.write : nil
+                    let created = try await sink.startOmiLive(deviceID: deviceIDs(.omi), ringWrite: write)
                     guard session?.generation == generation,
                         case .live(.legacyPersisted) = session?.omiCustodyState
                     else { return }
