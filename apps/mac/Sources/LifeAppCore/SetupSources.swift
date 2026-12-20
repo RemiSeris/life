@@ -44,6 +44,9 @@ extension Setup {
         sourceProgress = "Enabling WhatsApp…"
         defer { sourceProgress = nil }
         saveWhy = nil
+        let end = host.progress.start(.enable, at: .messaging)
+        var outcome = SetupProgress.Outcome.ok
+        defer { end(outcome) }
         do {
             let changed = try await addSources(["whatsapp"])
             savedSourceIDs.insert("network:whatsapp")
@@ -52,6 +55,7 @@ extension Setup {
             await refresh()
         } catch {
             saveWhy = "Life couldn’t enable WhatsApp. Try again or continue without it."
+            outcome = .failed
         }
     }
 

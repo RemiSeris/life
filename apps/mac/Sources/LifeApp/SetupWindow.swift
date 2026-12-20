@@ -79,7 +79,9 @@ enum SetupWindow {
 extension SetupHost {
     /// This Mac's: the helper, his default browser, the setup window, the app's own defaults.
     static func mac(supervisor: Supervisor) -> SetupHost {
-        SetupHost(
+        let progress = SetupProgress { await Helper.run($0) }
+        return SetupHost(
+            progress: progress,
             run: { await Helper.run($0, input: $1) },
             stream: { await Helper.stream($0, $1) },
             computer: { await Helper.computer() },
@@ -97,7 +99,7 @@ extension SetupHost {
             signIn: { network, title, isDownloadingServer, done in
                 NetworkSignInWindow.show(
                     network: network, title: title, isDownloadingServer: isDownloadingServer, supervisor: supervisor,
-                    onDone: done)
+                    progress: progress, onDone: done)
             },
             qrImage: { QR.image($0) },
             defaults: .standard)

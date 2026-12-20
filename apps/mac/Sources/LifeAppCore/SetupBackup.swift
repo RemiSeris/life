@@ -11,11 +11,13 @@ extension Setup {
     // MARK: - Step 8: the copy
 
     /// The cloud folders this Mac already has (`life backup folders`), the first one picked.
-    public func readFolders() async {
+    public func readFolders(report: Bool = true) async {
         guard !checkingFolders, !startingBackup else { return }
         checkingFolders = true
         defer { checkingFolders = false }
+        let end = report ? host.progress.start(.folders, at: .backup) : nil
         let found = await readAnswer(["backup", "folders"], as: [CloudFolder].self, operation: .backupFolders)
+        end?(found == nil ? .failed : .ok)
         checkedFolders = true
         folders = found ?? []
         folder = folders.first { $0.path == folder?.path } ?? folders.first
@@ -28,7 +30,7 @@ extension Setup {
         await readFolders()
         while folders.isEmpty && step == .backup && !Task.isCancelled {
             do { try await Task.sleep(for: .seconds(5)) } catch { return }
-            await readFolders()
+            await readFolders(report: false)
         }
     }
 
