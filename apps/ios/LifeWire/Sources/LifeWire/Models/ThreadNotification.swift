@@ -46,18 +46,26 @@ public struct ThreadNotification: Sendable, Equatable {
                 read.entries.first { $0.follows == nil } ?? read.entries.first
             }
         guard let entry = matched else { return nil }
+        let sharedReply: ThreadWireEntry? = entry.replyEntry.flatMap { id in read.entries.first { $0.id == id } }
+        let failedTitle: String = "Life couldn’t do what you asked"
 
-        // If an answer or error is already present when a receipt notification is fetched, show the truthful state.
+        // Direct answer or own error always takes precedence over a shared steered reply.
         if let answer = entry.answer?.wordsOrNil {
             let clean: String = plainPreview(of: answer)
             let preview: String =
                 clean.isEmpty ? handedSummary(of: entry) ?? "Tap to read the answer." : clipped(clean, to: previewLimit)
             return Self(kind: "thread.answered", entryId: entry.id, title: "Life", body: preview)
         }
-        let failedTitle: String = "Life couldn’t do what you asked"
         if let error = entry.error?.wordsOrNil {
             return Self(
                 kind: "thread.failed", entryId: entry.id, title: failedTitle, body: clipped(error, to: previewLimit))
+        }
+        if let shared = sharedReply, let answer = shared.answer?.wordsOrNil {
+            let clean: String = plainPreview(of: answer)
+            let preview: String =
+                clean.isEmpty
+                ? handedSummary(of: shared) ?? "Tap to read the answer." : clipped(clean, to: previewLimit)
+            return Self(kind: "thread.answered", entryId: entry.id, title: "Life", body: preview)
         }
         if kind == "thread.failed" {
             return Self(kind: "thread.failed", entryId: entry.id, title: failedTitle, body: "Tap to see why.")
