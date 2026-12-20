@@ -1,0 +1,334 @@
+import { expect, test } from "bun:test";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { delimiter, join } from "node:path";
+
+import { z } from "zod";
+
+import { LIFE_CODE_DIR } from "../../apps/server/src/core/paths";
+import { macLinkRelayModeOf } from "../../apps/server/src/host/http/mac-link";
+import { signInCodex } from "../../apps/server/src/models/providers/codex";
+import { createCleanEnv, installMarkerShim, readMarkerLog } from "./clean-env";
+import {
+  assertNoBundledToolShadow,
+  runPackagedOnboarding,
+} from "./packaged-onboarding";
+import { parseLsofUdpAddresses } from "./pair-fixture";
+
+test("clean-env isolates directories, disables reporting via real settings + fail-closed proxy, and breaks raw git commit", () => {
+  const clean = createCleanEnv({ hostileGit: true });
+  try {
+    const repo = join(clean.root, "raw-repo");
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, "note.txt"), "hello\n");
+
+    const {
+      GIT_DIR: _d,
+      GIT_INDEX_FILE: _i,
+      GIT_WORK_TREE: _w,
+      ...envWithHostileHome
+    } = clean.env;
+
+    const init = Bun.spawnSync(["git", "-C", repo, "init"], {
+      env: envWithHostileHome,
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+    expect(init.exitCode).toBe(0);
+    Bun.spawnSync(["git", "-C", repo, "add", "note.txt"], {
+      env: envWithHostileHome,
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+    const rawCommit = Bun.spawnSync(
+      [
+        "git",
+        "-C",
+        repo,
+        "commit",
+        "-m",
+        "should fail under hostile gitconfig",
+      ],
+      {
+        env: envWithHostileHome,
+        stderr: "pipe",
+        stdout: "pipe",
+      }
+    );
+    expect(rawCommit.exitCode).not.toBe(0);
+
+    // Real outbound reporting opt-out (strict Reporting schema) + fail-closed proxy (loopback allowed).
+    const seeded = z
+      .object({
+        reporting: z.object({
+          analytics: z.boolean(),
+          diagnostics: z.boolean(),
+          setup: z.boolean(),
+        }),
+      })
+      .parse(
+        JSON.parse(readFileSync(join(clean.stateDir, "settings.json"), "utf8"))
+      );
+    expect(seeded.reporting).toStrictEqual({
+      analytics: false,
+      diagnostics: false,
+      setup: false,
+    });
+    expect(clean.env.NODE_ENV).toBeUndefined();
+    expect(clean.env.LIFE_NOW).toBeDefined();
+    expect(clean.env.LIFE_MACHINE_DIR).toBe(clean.machineDir);
+    expect(clean.env.HTTPS_PROXY).toBe("http://127.0.0.1:9");
+    expect(clean.env.NO_PROXY).toBe("127.0.0.1,localhost,::1");
+    expect(clean.env.HOME).toBe(clean.homeDir);
+    expect(clean.env.LIFE_OWNER_DATA_DIR).toBe(clean.dataDir);
+    expect(clean.env.LIFE_STATE_DIR).toBe(clean.stateDir);
+  } finally {
+    clean.cleanup();
+  }
+});
+
+test("macLinkRelayModeOf disables public iroh relay in measured copies (zero UDP/relay egress)", () => {
+  const calls: string[] = [];
+  const fakeRelayMode = {
+    customFromUrls: (urls: string[]) => {
+      calls.push(`custom:${urls.join(",")}`);
+      return "custom";
+    },
+    disabled: () => {
+      calls.push("disabled");
+      return "disabled";
+    },
+  };
+
+  expect(macLinkRelayModeOf(fakeRelayMode, true)).toBe("disabled");
+  expect(macLinkRelayModeOf(fakeRelayMode, false)).toBe("custom");
+  expect(calls[0]).toBe("disabled");
+  expect(calls[1]).toContain("custom:https://");
+});
+
+test("installMarkerShim handles embedded JSON quotes, UTF-8 BOMs, and exposes shadowing across platforms", () => {
+  const clean = createCleanEnv();
+  try {
+    const shimDir = join(clean.root, "shims");
+    const shadowDir = join(clean.root, "bundled-shadow");
+    const markerFile = join(clean.root, "markers.jsonl");
+    const shadowMarkerFile = join(clean.root, "shadow-markers.jsonl");
+
+    installMarkerShim(shimDir, "gog", markerFile, {
+      exitCode: 0,
+      stdout: '{"loggedIn":true,"authMethod":"oauth"}\n',
+    });
+    installMarkerShim(shadowDir, "gog", shadowMarkerFile, {
+      exitCode: 0,
+      stdout: "bundled-gog\n",
+    });
+
+    // When shimDir leads PATH, the synthetic shim marker is recorded with valid JSON array argv & JSON stdout intact.
+    const direct = Bun.spawnSync(["gog", "auth", "status"], {
+      env: { ...clean.env, PATH: `${shimDir}${delimiter}${clean.env.PATH}` },
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+    expect(direct.exitCode).toBe(0);
+    expect(JSON.parse(direct.stdout.toString("utf8"))).toStrictEqual({
+      authMethod: "oauth",
+      loggedIn: true,
+    });
+    expect(readMarkerLog(markerFile)).toMatchObject([
+      { argv: ["auth", "status"], bin: "gog" },
+    ]);
+
+    // BOM-prefixed Windows PowerShell logs parse cleanly too.
+    const bomFile = join(clean.root, "bom-markers.jsonl");
+    writeFileSync(
+      bomFile,
+      `\uFEFF${JSON.stringify({ argv: ["a"], bin: "codex", cwd: "C:\\tmp", pid: 1, ts: "2026-12-20T00:00:00Z" })}\r\n`
+    );
+    expect(readMarkerLog(bomFile)).toMatchObject([
+      { argv: ["a"], bin: "codex" },
+    ]);
+
+    // When a bundled tool precedes shimDir on PATH, marker assertion detects that shimDir was NOT invoked.
+    const shadowed = Bun.spawnSync(["gog", "auth", "status"], {
+      env: {
+        ...clean.env,
+        PATH: `${shadowDir}${delimiter}${shimDir}${delimiter}${clean.env.PATH}`,
+      },
+      stderr: "pipe",
+      stdout: "pipe",
+    });
+    expect(shadowed.exitCode).toBe(0);
+    expect(readMarkerLog(markerFile)).toHaveLength(1);
+    expect(readMarkerLog(shadowMarkerFile)).toHaveLength(1);
+  } finally {
+    clean.cleanup();
+  }
+});
+
+test("signInCodex drives real marker-emitting codex shim through cancel, retry, and no-repeat login", async () => {
+  const clean = createCleanEnv();
+  try {
+    const shimDir = join(clean.root, "shims");
+    const markerFile = join(clean.root, "codex-markers.jsonl");
+    const codexHome = join(clean.root, "codex-home");
+
+    // 1. Blocking login -> cancel mid-login via AbortController.
+    const codexShim = installMarkerShim(shimDir, "codex", markerFile, {
+      exitCode: 0,
+      rules: [
+        { exitCode: 1, matchArgv: ["login", "status"] },
+        { exitCode: 0, matchArgv: ["login"], sleepMs: 30_000 },
+      ],
+    });
+    const fakeResolve = () =>
+      Promise.resolve({
+        binary: {
+          identity: {
+            ctimeMs: 0,
+            dev: 0,
+            ino: 0,
+            mtimeMs: 0,
+            path: codexShim,
+            sha256: "0".repeat(64),
+            size: 0,
+          },
+          sourcePath: codexShim,
+          stagedPath: codexShim,
+        },
+        ok: true as const,
+        rejections: [],
+      });
+    const controller = new AbortController();
+    const cancelRun = signInCodex({
+      codexHome,
+      isOwn: false,
+      resolveBinary: fakeResolve,
+      signal: controller.signal,
+    });
+    const waitDeadline = Date.now() + 10_000;
+    while (
+      !readMarkerLog(markerFile).some(
+        (m) => m.bin === "codex" && m.argv.length === 1 && m.argv[0] === "login"
+      ) &&
+      Date.now() < waitDeadline
+    ) {
+      await Bun.sleep(50);
+    }
+    controller.abort();
+    expect(await cancelRun).toBe(1);
+
+    // 2. Retry when signed in -> succeeds and never re-invokes `codex login`.
+    installMarkerShim(shimDir, "codex", markerFile, {
+      exitCode: 0,
+      rules: [
+        { exitCode: 0, matchArgv: ["login", "status"] },
+        {
+          exitCode: 99,
+          matchArgv: ["login"],
+          stderr: "unexpected repeat login",
+        },
+      ],
+    });
+    expect(
+      await signInCodex({
+        codexHome,
+        isOwn: false,
+        resolveBinary: fakeResolve,
+      })
+    ).toBe(0);
+
+    const markers = readMarkerLog(markerFile).filter((m) => m.bin === "codex");
+    const loginStarts = markers.filter(
+      (m) => m.argv.length === 1 && m.argv[0] === "login"
+    );
+    expect(markers.length).toBeGreaterThanOrEqual(4);
+    expect(loginStarts).toHaveLength(1);
+  } finally {
+    clean.cleanup();
+  }
+}, 30_000);
+
+test("assertNoBundledToolShadow refuses synthetic provider runs against packaged helpers or bundled gog/claude", () => {
+  const clean = createCleanEnv();
+  try {
+    const winApp = join(clean.root, "win-app");
+    const winTools = join(winApp, "tools", "bin");
+    mkdirSync(winTools, { recursive: true });
+    writeFileSync(join(winApp, "life.exe"), "");
+    writeFileSync(join(winTools, "gog.exe"), "");
+    expect(() =>
+      assertNoBundledToolShadow([join(winApp, "life.exe")], ["gog", "claude"])
+    ).toThrow(/shadow synthetic shim/u);
+
+    const macHelpers = join(clean.root, "Life.app", "Contents", "Helpers");
+    mkdirSync(macHelpers, { recursive: true });
+    writeFileSync(join(macHelpers, "life"), "");
+    expect(() =>
+      assertNoBundledToolShadow([join(macHelpers, "life")], ["gog", "claude"])
+    ).toThrow(/compiled helper/u);
+
+    // Checkout bun runtime has no bundled gog/claude beside it and is allowed.
+    expect(() =>
+      assertNoBundledToolShadow(
+        [
+          process.execPath,
+          join(LIFE_CODE_DIR, "apps/server/src/agent-service/life-entry.ts"),
+        ],
+        ["gog", "claude"]
+      )
+    ).not.toThrow();
+  } finally {
+    clean.cleanup();
+  }
+});
+
+test("parseLsofUdpAddresses extracts direct loopback IPv4 and IPv6 addresses on macOS", () => {
+  const sample = [
+    "COMMAND   PID USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME",
+    "life    12345 demo   18u  IPv4 0x1234567890abcdef      0t0  UDP *:54321",
+    "life    12345 demo   19u  IPv6 0x1234567890abcde0      0t0  UDP [::]:54322",
+    "life    12345 demo   20u  IPv4 0x1234567890abcde1      0t0  UDP 127.0.0.1:54323",
+    "life    12345 demo   21u  IPv4 0x1234567890abcde2      0t0  UDP 10.0.0.5:9999",
+  ].join("\n");
+  expect(parseLsofUdpAddresses(sample)).toStrictEqual([
+    "127.0.0.1:54321",
+    "[::1]:54322",
+    "127.0.0.1:54323",
+  ]);
+});
+
+test("genuine onboarding suite runs zero-fake init, loopback pairing, /mcp reads, clean stop, and persisted restart (packaged helper when LIFE_PACKAGED_HELPER is set)", async () => {
+  // Packaged helpers run the genuine zero-fake suite only (never combined with synthetic provider shims).
+  const packaged = process.env.LIFE_PACKAGED_HELPER;
+  const cmd =
+    packaged !== undefined && packaged !== ""
+      ? [packaged]
+      : [
+          process.execPath,
+          join(LIFE_CODE_DIR, "apps/server/src/agent-service/life-entry.ts"),
+        ];
+  const report = await runPackagedOnboarding({
+    cmd,
+    lifeCodeDir: LIFE_CODE_DIR,
+    syntheticProviders: false,
+  });
+  expect(report.genuinePassed).toBe(true);
+  expect(report.dataRepoHasZeroRemotes).toBe(true);
+  expect(report.mcpReadsVerified).toBe(5);
+  expect(report.pairedAndPersisted).toBe(true);
+  expect(report.staleLockFiles).toStrictEqual([]);
+}, 90_000);
+
+test("synthetic provider onboarding drives checkout Life CLI through Claude + Google cancel/retry/no-repeat-consent", async () => {
+  const report = await runPackagedOnboarding({
+    cmd: [
+      process.execPath,
+      join(LIFE_CODE_DIR, "apps/server/src/agent-service/life-entry.ts"),
+    ],
+    lifeCodeDir: LIFE_CODE_DIR,
+    syntheticProviders: true,
+  });
+  expect(report.genuinePassed).toBe(true);
+  expect(report.syntheticClaudeMarkers).toBeGreaterThanOrEqual(3);
+  expect(report.syntheticGogMarkers).toBeGreaterThanOrEqual(6);
+  expect(report.noRepeatConsentVerified).toBe(true);
+}, 90_000);
