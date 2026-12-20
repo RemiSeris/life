@@ -10,6 +10,11 @@ struct ThreadView: View {
     @Binding var isInterviewShown: Bool
     @State private var position = ScrollPosition(idType: UUID.self)
     @State private var isAtBottom = true
+    @State private var isNearTop = false
+    @State private var isDragging = false
+    @State private var hasUserScrolled = false
+    @State private var prependAnchorID: UUID?
+    @State private var scrollOffset = ScrollOffset()
     @Environment(\.designCatalog) private var catalog
     @Environment(\.hasTrailingSideBar) private var hasTrailingSideBar
     @Environment(\.calendar) private var calendar
@@ -24,9 +29,6 @@ struct ThreadView: View {
             return thread.ask(words, screen: screen) != nil
         })
     }
-
-    /// How many of the oldest turns ask for the page before them as they appear: a fling up meets turns, not the edge.
-    private static let earlierAt = 5
 
     /// A quiet line naming a day.
     private func mark(_ mark: ThreadTimeline.Mark) -> some View {
@@ -50,7 +52,7 @@ struct ThreadView: View {
             Date.FormatStyle(calendar: calendar, timeZone: calendar.atZone(zone).timeZone).weekday(.wide).day().month())
     }
 
-    @ViewBuilder private func line(_ line: ThreadTimeline.Line, index: Int, of timeline: ThreadTimeline) -> some View {
+    @ViewBuilder private func line(_ line: ThreadTimeline.Line, of timeline: ThreadTimeline) -> some View {
         switch line {
         case .turn(let turn, let day, let isDayApart, let isApart):
             VStack(alignment: .leading, spacing: catalog.number("thread.itemGap")) {
@@ -61,11 +63,7 @@ struct ThreadView: View {
                 .top,
                 isApart ? catalog.number("thread.turnGap") - catalog.number("thread.itemGap") : Metrics.Spacing.zero
             )
-            .id(turn.id)
-            .onAppear {
-                if index < Self.earlierAt, thread.hasEarlier { Task { await thread.loadEarlier() } }
-            }
-        case .spokenWake(let id):
+        case .spokenWake:
             VStack(alignment: .leading, spacing: catalog.number("thread.speakerGap")) {
                 ThreadTurnQuestion(words: "Hey Life…", state: .waiting)
                 HStack(spacing: Metrics.Spacing.xs) {
@@ -73,7 +71,6 @@ struct ThreadView: View {
                     Text("Listening…").font(.threadCaption).foregroundStyle(Palette.muted)
                 }
             }
-            .id(id)
             .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
     }
@@ -131,32 +128,51 @@ struct ThreadView: View {
         }
     }
 
-    /// Bottom-anchored when at the bottom or when prepending/scrolling history; top-anchored when scrolled up and
-    /// streaming or background arrivals grow at the bottom (even while an earlier-page fetch is in flight).
-    private var keepsBottomOnSizeChange: Bool {
-        isAtBottom || thread.keepsBottomOnGrowth
+    private final class ScrollOffset {
+        var top: CGFloat = 0
+    }
+
+    private struct ScrollEdges: Equatable {
+        let isAtBottom: Bool
+        let isNearTop: Bool
+    }
+
+    private func loadEarlierIfNeeded(firstID: UUID?) {
+        guard isNearTop, hasUserScrolled, !isDragging, thread.hasEarlier, !thread.isLoadingEarlier else { return }
+        if let firstID { prependAnchorID = firstID }
+        Task { await thread.loadEarlier() }
     }
 
     var body: some View {
         let timeline = thread.timeline(calendar: calendar)
+        let anchorID = prependAnchorID ?? timeline.lines.first?.turnID
         return ScrollView {
-            LazyVStack(alignment: .leading, spacing: catalog.number("thread.itemGap")) {
-                // The top of what is held, reached: the page before it, at once, and again while it stays in sight.
+            VStack(alignment: .leading, spacing: catalog.number("thread.itemGap")) {
                 if thread.hasEarlier {
-                    Color.clear.frame(height: Metrics.Spacing.hairlineGap)
-                        // Its own task: scrolling the sentinel away never cancels a read under way.
-                        .task(id: thread.historyCursor) { Task { await thread.loadEarlier() } }
-                }
-                if thread.isLoadingEarlier {
-                    Spinner(size: .small).frame(maxWidth: .infinity).padding(.vertical, Metrics.Spacing.m)
+                    ZStack {
+                        Color.clear.frame(height: Metrics.tapTarget)
+                        if thread.isLoadingEarlier { Spinner(size: .small) }
+                    }
                 }
                 if timeline.lines.isEmpty { empty }
-                ForEach(Array(timeline.lines.enumerated()), id: \.element.id) { index, item in
-                    line(item, index: index, of: timeline)
+                ForEach(timeline.lines, id: \.turnID) { item in
+                    line(item, of: timeline)
+                        .id(item.turnID)
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            item.turnID == anchorID ? proxy.frame(in: .named("threadStack")).minY : 0
+                        } action: { oldY, newY in
+                            guard item.turnID == prependAnchorID, !isAtBottom else { return }
+                            let delta = newY - oldY
+                            guard delta > 0.5 else { return }
+                            let targetY = max(0, scrollOffset.top + delta)
+                            scrollOffset.top = targetY
+                            position.scrollTo(y: targetY)
+                        }
                 }
                 Notices()
             }
             .scrollTargetLayout()
+            .coordinateSpace(name: "threadStack")
             .frame(maxWidth: Metrics.cardReadingWidth, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
             .padding(.leading, catalog.number("thread.gutter"))
@@ -173,22 +189,35 @@ struct ThreadView: View {
         .scrollBounceBehavior(.always, axes: .vertical)
         .scrollDismissesKeyboard(.interactively)
         .scrollPosition($position)
-        // Opened at the newest. Growth keeps the edge it didn't happen at still: an earlier page above never moves what
-        // he reads, at the bottom an answer streaming in keeps it there, and scrolled up nothing below moves him.
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .defaultScrollAnchor(.bottom, for: .alignment)
-        .defaultScrollAnchor(keepsBottomOnSizeChange ? .bottom : .top, for: .sizeChanges)
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            geometry.visibleRect.maxY >= geometry.contentSize.height - Metrics.tapTarget
-        } action: { _, isAtBottom in
-            self.isAtBottom = isAtBottom
-            thread.isAtBottom = isAtBottom
-            if isAtBottom { thread.keepsBottomOnGrowth = true }
+        .defaultScrollAnchor(isAtBottom ? .bottom : .top, for: .sizeChanges)
+        .onScrollGeometryChange(for: ScrollEdges.self) { geometry in
+            scrollOffset.top = geometry.contentOffset.y + geometry.contentInsets.top
+            let atBottom =
+                geometry.visibleRect.maxY - geometry.contentInsets.bottom
+                >= geometry.contentSize.height - Metrics.tapTarget
+            let nearTop = geometry.contentOffset.y <= -geometry.contentInsets.top + geometry.containerSize.height
+            return ScrollEdges(isAtBottom: atBottom, isNearTop: nearTop)
+        } action: { _, edges in
+            isAtBottom = edges.isAtBottom
+            isNearTop = edges.isNearTop
+            thread.isAtBottom = edges.isAtBottom
+            if edges.isAtBottom {
+                prependAnchorID = nil
+                thread.keepsBottomOnGrowth = true
+            }
+            loadEarlierIfNeeded(firstID: timeline.lines.first?.turnID)
         }
-        // His finger on the page: if scrolled up while an answer streams, `keepsBottomOnSizeChange` switches to `.top`
-        // at once; scrolling history at rest keeps `.bottom` so lazy rows and earlier pages above never shift his view.
         .onScrollPhaseChange { _, phase in
-            if phase == .interacting { thread.keepsBottomOnGrowth = isAtBottom || !thread.isWorking }
+            isDragging = phase == .interacting
+            if phase == .interacting {
+                hasUserScrolled = true
+                if !thread.isLoadingEarlier { prependAnchorID = nil }
+                if !isAtBottom { thread.keepsBottomOnGrowth = false }
+            } else {
+                loadEarlierIfNeeded(firstID: timeline.lines.first?.turnID)
+            }
         }
         .onChange(of: thread.scroll.jump, initial: true) { _, jump in
             guard let jump else { return }
