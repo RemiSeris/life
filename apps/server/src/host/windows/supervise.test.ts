@@ -13,6 +13,7 @@ import {
   clearComputerHandoffs,
   putComputerHandoff,
 } from "../setup/computer-handoffs";
+import { removeRunKey } from "./launch-at-login";
 import type { SupervisorAnswer, SupervisorMachine } from "./supervise";
 import {
   answerWithin,
@@ -700,6 +701,77 @@ test("settings-open-at-login-live: every changed known login value is applied on
   await supervisor.reconcile();
   expect(applied).toEqual([true, false, true]);
   await supervisor.stop();
+});
+
+test("settings-open-at-login-retries-on-failure: a failed Run key write retries on the next reconcile", async () => {
+  const answer = answerOf({ openAtLogin: true });
+  const { machine } = fakeMachine(answer);
+  let attempts = 0;
+  machine.applyOpenAtLogin = () => {
+    attempts += 1;
+    return attempts >= 2;
+  };
+  const supervisor = supervisorOf(machine);
+  await supervisor.reconcile();
+  await supervisor.reconcile();
+  await supervisor.reconcile();
+  expect(attempts).toBe(2);
+  await supervisor.stop();
+});
+
+test("removeRunKey treats an already-absent value as removed across Windows locales while preserving genuine errors", () => {
+  // Localized non-English delete failure when the value is genuinely absent from the Run key.
+  const absent = removeRunKey((verb) =>
+    verb === "delete"
+      ? {
+          code: 1,
+          ok: false,
+          stderr:
+            "ERREUR : le système n'a pas trouvé la clé ou la valeur de Registre spécifiée.",
+        }
+      : {
+          code: 0,
+          ok: true,
+          stderr: "",
+          stdout:
+            '\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    OtherApp    REG_SZ    "C:\\Program Files\\Other\\other.exe"\r\n',
+        }
+  );
+  expect(absent).toEqual({ code: 0, ok: true, stderr: "" });
+
+  // Value still present after delete failure must stay an error.
+  const stillPresent = removeRunKey((verb) =>
+    verb === "delete"
+      ? {
+          code: 1,
+          ok: false,
+          stderr: "ERROR: Access is denied.",
+        }
+      : {
+          code: 0,
+          ok: true,
+          stderr: "",
+          stdout:
+            '\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    Life    REG_SZ    "C:\\Users\\demo\\AppData\\Local\\Life\\life.exe"\r\n',
+        }
+  );
+  expect(stillPresent).toEqual({
+    code: 1,
+    ok: false,
+    stderr: "ERROR: Access is denied.",
+  });
+
+  // Unreadable key must stay an error.
+  const accessDenied = removeRunKey(() => ({
+    code: 1,
+    ok: false,
+    stderr: "ERROR: Access is denied.",
+  }));
+  expect(accessDenied).toEqual({
+    code: 1,
+    ok: false,
+    stderr: "ERROR: Access is denied.",
+  });
 });
 
 describe("hygiene regressions", () => {

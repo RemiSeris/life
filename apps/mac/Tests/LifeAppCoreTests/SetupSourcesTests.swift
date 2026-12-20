@@ -1,6 +1,7 @@
 import Foundation
 import LifeAppWire
 import LifeWire
+import os
 import Testing
 
 @testable import LifeAppCore
@@ -128,6 +129,99 @@ import Testing
         #expect(setup.paired && setup.qr == nil && setup.pairingCode.isEmpty)
         try await eventually { setup.step == .address }
         #expect(r.ran.filter { $0.first == "pair" }.count == 1)
+    }
+
+    @Test("Supervisor restart awaits an in-flight refresh and retries unreachable integrations until bound")
+    func restartGatewayRebound() async throws {
+        let info = try answer(started: true, paired: false)
+        let working = try fixtureIntegration("source:notes", ["id": "source:notes", "state": "working"])
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        var infoCalls = 0
+        var integrationCalls = 0
+        let supervisor = Supervisor(
+            readInfo: {
+                infoCalls += 1
+                if infoCalls == 1 {
+                    for await _ in gate { break }
+                }
+                return .success(info)
+            },
+            process: { _ in Process() },
+            refreshVoice: { 0 },
+            readIntegrations: { _ in
+                integrationCalls += 1
+                return integrationCalls == 1 ? .failure(.unreachable) : .success([working])
+            },
+            readHandoffs: { _, _, waitMs in
+                if waitMs > 0 { try? await Task.sleep(for: .milliseconds(waitMs)) }
+                return .success(ComputerHandoffsReply(handoffs: [], version: "0"))
+            },
+            handoffDelay: { _ in
+                // instant in tests
+            },
+            runProcess: { _ in
+                // no real child process spawned
+            })
+        defer { supervisor.stop() }
+        // Start an in-flight refresh (like the 3s setup poll) before calling restart().
+        let firstPoll = Task { await supervisor.refresh() }
+        try await eventually { infoCalls == 1 }
+        let restartTask = Task { await supervisor.restart() }
+        release.finish()
+        await firstPoll.value
+        await restartTask.value
+        #expect(infoCalls == 2)
+        #expect(integrationCalls == 2)
+        #expect(supervisor.integrationsFailure == nil)
+        #expect(supervisor.integrations.first?.state == .working)
+    }
+
+    @Test("Transient webAddress failure after pairing shows retry and recovers into AddressStep")
+    func transientAddressFailureStaysOnPair() async throws {
+        let r = try Replay()
+        let isReachable = OSAllocatedUnfairLock(initialState: false)
+        let gateway = DynamicAddressGateway { isReachable.withLock { $0 } }
+        r.info = try answer(started: true, paired: false, wanted: [])
+        let setup = r.setup(step: .pair, gateway: gateway)
+        defer { r.supervisor.stop(); setup.pause() }
+        r.replies["pair --link"] = (0, "https://example.test/pair?code=ABC123", "")
+        await setup.refresh()
+        setup.enterPair()
+        try await eventually { setup.qr != nil }
+        r.info = try answer(started: true, paired: true, wanted: [])
+        await setup.checkPhone()
+        try await eventually { setup.pairCheckNote?.contains("web address") == true }
+        #expect(setup.step == .pair)
+        #expect(r.closed == 0)
+        #expect(setup.address.lastReadFailed)
+
+        isReachable.withLock { $0 = true }
+        await setup.retryAddressAfterPair()
+        #expect(setup.step == .address)
+        #expect(setup.pairCheckNote == nil)
+        #expect(!setup.address.lastReadFailed)
+    }
+
+    @Test("Local status timeout is bounded well below URLSession default 60s")
+    func boundedLocalStatusTimeout() {
+        #expect(Status.localTimeout == 10)
+    }
+}
+
+private struct DynamicAddressGateway: WebAddressGateway {
+    let isReachable: @Sendable () -> Bool
+
+    func webAddress() async -> WebAddressStatus? {
+        guard isReachable() else { return nil }
+        return try? JSONDecoder().decode(
+            WebAddressStatus.self,
+            from: Data(#"{"address":null,"expires":null,"name":"k3f9q2m7xa.hostedbyme.app"}"#.utf8))
+    }
+
+    func checkWebAddress(_ name: String) async -> WebAddressCheck? { nil }
+    func pickWebAddress(_ name: String?, _ line: @escaping @MainActor (WebAddressPickLine) -> Void) async {
+        // unused in this test
     }
 }
 

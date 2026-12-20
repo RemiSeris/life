@@ -36,6 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Unknown status never opens setup. Apply launch settings after the first successful read, including a retry.
         updates?.supervisor = supervisor
         supervisor.onOpenAtLogin = { [weak self] on in self?.applyLoginSetting(on) }
+        supervisor.onOpenLoginItems = { SMAppService.openSystemSettingsLoginItems() }
         supervisor.onUpdateChecks = { [weak self] on in self?.updates?.apply(automatic: on) }
         let returning = UserDefaults.standard.bool(forKey: Setup.returningFromSettings)
         if returning {
@@ -70,12 +71,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         loginChange = Task {
             await previous?.value
             guard supervisor.info?.openAtLogin == on else { return }
+            let needsApproval = await Self.syncLoginItem(
+                enabled: on,
+                status: { SMAppService.mainApp.status },
+                register: { try SMAppService.mainApp.register() },
+                unregister: { try await SMAppService.mainApp.unregister() })
+            supervisor.loginItemNeedsApproval = needsApproval
+        }
+    }
+
+    /// Registers or unregisters the macOS Login Item and reports whether user approval in Login Items is needed.
+    /// Development/unsigned builds (`.notFound`) log registration failures without showing bogus Login Items approval prompts.
+    internal static func syncLoginItem(
+        enabled: Bool,
+        status: () -> SMAppService.Status,
+        register: () throws -> Void,
+        unregister: () async throws -> Void
+    ) async -> Bool {
+        if enabled {
+            let current = status()
+            if current == .enabled { return false }
+            if current == .requiresApproval { return true }
             do {
-                if on { try SMAppService.mainApp.register() } else { try await SMAppService.mainApp.unregister() }
+                try register()
             } catch {
-                Logger(subsystem: "app.life.mac", category: "login").error("Could not change the login item")
+                Logger(subsystem: "app.life.mac", category: "login").error("Could not register the login item")
+                return status() == .requiresApproval
+            }
+            return status() == .requiresApproval
+        }
+        if status() != .notRegistered {
+            do {
+                try await unregister()
+            } catch {
+                Logger(subsystem: "app.life.mac", category: "login").error("Could not unregister the login item")
             }
         }
+        return false
     }
 
     func applicationWillTerminate(_ notification: Notification) {

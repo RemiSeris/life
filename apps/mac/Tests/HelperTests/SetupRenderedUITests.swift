@@ -1,0 +1,442 @@
+import AppKit
+import LifeAppCore
+import LifeAppWire
+import LifeWire
+import os
+import SwiftUI
+import Testing
+@testable import LifeApp
+
+@MainActor
+@Suite(.serialized)
+internal struct SetupRenderedUITests {
+    @Test("rendered-sources-skip-and-disabled-connect")
+    internal func renderedSourcesStepInvokesRealButtonsAndBlocksDoubleSubmit() async throws {
+        _ = RenderedSetupHarness.launchAppOnce
+        let suiteName: String = "test.rendered.sources.\(UUID().uuidString)"
+        let defaults: UserDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let info: Info = try RenderedSetupHarness.makeInfo(started: true, paired: false)
+        let notes: Integration = try RenderedSetupHarness.makeIntegration(
+            id: "source:notes", name: "Apple Notes", state: "off", overrides: [:])
+        let supervisor: Supervisor = RenderedSetupHarness.makeSupervisor(info: info, integrations: [notes])
+        defer { supervisor.stop() }
+        let (gate, release): (AsyncStream<Void>, AsyncStream<Void>.Continuation) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        var setCalls: Int = 0
+        let host: SetupHost = RenderedSetupHarness.makeHost(defaults: defaults) { args, _ in
+            if args == ["settings"] { return (0, #"{"sources":[]}"#, "") }
+            if args.starts(with: ["settings", "set"]) {
+                setCalls += 1
+                for await _ in gate { break }
+                return (0, "{}", "")
+            }
+            return (0, "{}", "")
+        }
+        let setup: Setup = .init(
+            supervisor: supervisor, host: host, gateway: { RenderedAddressGateway { true } }, pageID: "sources")
+        defer { setup.pause() }
+        await setup.refresh()
+        setup.toggle(notes)
+        #expect(setup.sourcesAnswer == "Connect 1")
+
+        let hosting: NSHostingView<SetupView> = .init(rootView: SetupView(setup: setup))
+        let window: NSWindow = .init(
+            contentRect: NSRect(x: 0, y: 0, width: Brand.Size.setupWidth, height: Brand.Size.setupHeight),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+        window.contentView = hosting
+        window.orderBack(nil)
+        await RenderedSetupHarness.pump(hosting)
+
+        let visible: String = RenderedSetupHarness.allVisibleText(in: hosting).joined(separator: "\n")
+        #expect(visible.contains("Full Disk Access"))
+        let connectButton: AnyObject = try #require(
+            RenderedSetupHarness.findButton(named: "Connect 1", in: hosting))
+        let skipButton: AnyObject = try #require(
+            RenderedSetupHarness.findButton(named: "Skip for now", in: hosting))
+        #expect(connectButton.isAccessibilityEnabled?() == true)
+        #expect(skipButton.isAccessibilityEnabled?() == true)
+
+        #expect(connectButton.accessibilityPerformPress?() == true)
+        await RenderedSetupHarness.pump(hosting)
+        let busyVisible: String = RenderedSetupHarness.allVisibleText(in: hosting).joined(separator: "\n")
+        #expect(busyVisible.contains("Saving your choices"))
+        let busyConnect: AnyObject = try #require(
+            RenderedSetupHarness.findButton(named: "Connect 1", in: hosting))
+        #expect(busyConnect.isAccessibilityEnabled?() == false)
+        #expect(setCalls == 1)
+
+        release.finish()
+        await RenderedSetupHarness.pump(hosting)
+        let continueButton: AnyObject = try #require(
+            RenderedSetupHarness.findButton(named: "Continue", in: hosting))
+        #expect(continueButton.isAccessibilityEnabled?() == true)
+        #expect(continueButton.accessibilityPerformPress?() == true)
+        await RenderedSetupHarness.pump(hosting)
+        #expect(setup.step == .messaging)
+    }
+
+    @Test("rendered-backup-loading-empty-refresh")
+    internal func renderedBackupStepShowsLoadingThenEmptyHintAndClickableRefresh() async throws {
+        _ = RenderedSetupHarness.launchAppOnce
+        let suiteName: String = "test.rendered.backup.\(UUID().uuidString)"
+        let defaults: UserDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let info: Info = try RenderedSetupHarness.makeInfo(started: true, paired: false)
+        let supervisor: Supervisor = RenderedSetupHarness.makeSupervisor(info: info, integrations: [])
+        defer { supervisor.stop() }
+        var folderCalls: Int = 0
+        let host: SetupHost = RenderedSetupHarness.makeHost(defaults: defaults) { args, _ in
+            if args == ["backup", "folders"] {
+                folderCalls += 1
+                if folderCalls == 1 { return (0, "[]", "") }
+                return (0, #"[{"name":"iCloud Drive","path":"/fake/icloud"}]"#, "")
+            }
+            return (0, "{}", "")
+        }
+        let setup: Setup = .init(
+            supervisor: supervisor, host: host, gateway: { RenderedAddressGateway { true } }, pageID: "backup")
+        defer { setup.pause() }
+        await setup.refresh()
+
+        let hosting: NSHostingView<SetupView> = .init(rootView: SetupView(setup: setup))
+        let window: NSWindow = .init(
+            contentRect: NSRect(x: 0, y: 0, width: Brand.Size.setupWidth, height: Brand.Size.setupHeight),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+        window.contentView = hosting
+        window.orderBack(nil)
+        await RenderedSetupHarness.pump(hosting)
+
+        let emptyText: String = RenderedSetupHarness.allVisibleText(in: hosting).joined(separator: "\n")
+        #expect(emptyText.contains("iCloud Drive"))
+        let checkAgain: AnyObject = try #require(
+            RenderedSetupHarness.findButton(named: "Check again", in: hosting))
+        #expect(checkAgain.accessibilityPerformPress?() == true)
+        await RenderedSetupHarness.pump(hosting)
+        let afterRefresh: String = RenderedSetupHarness.allVisibleText(in: hosting).joined(separator: "\n")
+        #expect(afterRefresh.contains("iCloud Drive"))
+        #expect(setup.folder?.name == "iCloud Drive")
+    }
+
+    @Test("rendered-window-dock-policy-and-fda-relaunch-persistence")
+    internal func setupWindowTogglesDockPolicyAndPersistsFdaResumeStep() async throws {
+        _ = RenderedSetupHarness.launchAppOnce
+        SetupWindow.resetForTesting()
+        defer { SetupWindow.resetForTesting() }
+
+        let suiteName: String = "test.rendered.window.\(UUID().uuidString)"
+        let defaults: UserDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        var appliedPolicies: [NSApplication.ActivationPolicy] = []
+        var currentPolicy: NSApplication.ActivationPolicy = .accessory
+        var activationCount: Int = 0
+        SetupWindow.policy = .init(
+            current: { currentPolicy },
+            set: { next in
+                currentPolicy = next
+                appliedPolicies.append(next)
+            },
+            activate: {
+                activationCount += 1
+            })
+
+        let info: Info = try RenderedSetupHarness.makeInfo(started: true, paired: false)
+        let supervisor: Supervisor = RenderedSetupHarness.makeSupervisor(info: info, integrations: [])
+        defer { supervisor.stop() }
+        let host: SetupHost = RenderedSetupHarness.makeHost(defaults: defaults) { _, _ in (0, "{}", "") }
+
+        SetupWindow.show(
+            supervisor: supervisor, step: "sources", host: host, gateway: { RenderedAddressGateway { true } })
+        #expect(appliedPolicies == [.regular])
+        #expect(activationCount == 1)
+        SetupWindow.close()
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(appliedPolicies == [.regular, .accessory])
+
+        let firstSetup: Setup = .init(
+            supervisor: supervisor, host: host, gateway: { RenderedAddressGateway { true } }, pageID: "sources")
+        await firstSetup.refresh()
+        firstSetup.openFullDiskAccess()
+        firstSetup.pause()
+
+        let relaunchedSetup: Setup = .init(
+            supervisor: supervisor, host: host, gateway: { RenderedAddressGateway { true } })
+        defer { relaunchedSetup.pause() }
+        await relaunchedSetup.refresh()
+        #expect(relaunchedSetup.step == .sources)
+        #expect(defaults.bool(forKey: Setup.returningFromSettings))
+    }
+
+    @Test("rendered-ai-init-failure-hides-stack-trace-and-codex-controls")
+    internal func renderedAIStepShowsConciseErrorAndNoPrematureCodexControls() async throws {
+        _ = RenderedSetupHarness.launchAppOnce
+        let suiteName: String = "test.rendered.ai.\(UUID().uuidString)"
+        let defaults: UserDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let info: Info = try RenderedSetupHarness.makeInfo(started: false, paired: false)
+        let supervisor: Supervisor = RenderedSetupHarness.makeSupervisor(info: info, integrations: [])
+        defer { supervisor.stop() }
+        let rawTrace: String =
+            "error: gpg failed to sign the data\nfatal: failed to write commit object\nat init.ts:170"
+        let host: SetupHost = RenderedSetupHarness.makeHost(defaults: defaults) { args, _ in
+            if args.first == "init" { return (1, "", rawTrace) }
+            return (0, "{}", "")
+        }
+        let setup: Setup = .init(
+            supervisor: supervisor, host: host, gateway: { RenderedAddressGateway { true } }, pageID: "ai")
+        defer { setup.pause() }
+        await setup.refresh()
+        setup.name = "Ada Example"
+
+        let hosting: NSHostingView<SetupView> = .init(rootView: SetupView(setup: setup))
+        let window: NSWindow = .init(
+            contentRect: NSRect(x: 0, y: 0, width: Brand.Size.setupWidth, height: Brand.Size.setupHeight),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+        window.contentView = hosting
+        window.orderBack(nil)
+        await RenderedSetupHarness.pump(hosting)
+
+        await setup.pick(.codexCLI)
+        await RenderedSetupHarness.pump(hosting)
+
+        let visible: String = RenderedSetupHarness.allVisibleText(in: hosting).joined(separator: "\n")
+        #expect(visible.contains("local folder"))
+        #expect(!visible.contains("gpg failed to sign"))
+        #expect(!visible.contains("init.ts:170"))
+        #expect(RenderedSetupHarness.findButton(named: "Update Codex", in: hosting) == nil)
+        #expect(RenderedSetupHarness.findButton(named: "Remove Codex", in: hosting) == nil)
+    }
+
+    @Test("rendered-skip-with-google-ticked-and-whatsapp-enable")
+    internal func renderedSkipWithGoogleTickedAdvancesAndWhatsAppEnableShowsProgress() async throws {
+        _ = RenderedSetupHarness.launchAppOnce
+        let suiteName: String = "test.rendered.messaging.\(UUID().uuidString)"
+        let defaults: UserDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let info: Info = try RenderedSetupHarness.makeInfo(started: true, paired: false)
+        let google: Integration = try RenderedSetupHarness.makeIntegration(
+            id: "google", name: "Google", state: "off", overrides: [:])
+        let whatsapp: Integration = try RenderedSetupHarness.makeIntegration(
+            id: "network:whatsapp", name: "WhatsApp", state: "off",
+            overrides: [
+                "group": "messaging",
+                "sourceName": "whatsapp",
+                "requirements": [["check": "full_disk_access", "kind": "permission", "done": true]],
+            ])
+        let supervisor: Supervisor = RenderedSetupHarness.makeSupervisor(info: info, integrations: [google, whatsapp])
+        defer { supervisor.stop() }
+        let (waGate, waRelease): (AsyncStream<Void>, AsyncStream<Void>.Continuation) = AsyncStream<Void>.makeStream()
+        defer { waRelease.finish() }
+        var ranCommands: [[String]] = []
+        let host: SetupHost = RenderedSetupHarness.makeHost(defaults: defaults) { args, _ in
+            ranCommands.append(args)
+            if args == ["settings"] { return (0, #"{"sources":[]}"#, "") }
+            if args.starts(with: ["settings", "set"]) {
+                for await _ in waGate { break }
+                return (0, "{}", "")
+            }
+            return (0, "{}", "")
+        }
+        let setup: Setup = .init(
+            supervisor: supervisor, host: host, gateway: { RenderedAddressGateway { true } }, pageID: "sources")
+        defer { setup.pause() }
+        await setup.refresh()
+        setup.toggle(google)
+
+        let hosting: NSHostingView<SetupView> = .init(rootView: SetupView(setup: setup))
+        let window: NSWindow = .init(
+            contentRect: NSRect(x: 0, y: 0, width: Brand.Size.setupWidth, height: Brand.Size.setupHeight),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+        window.contentView = hosting
+        window.orderBack(nil)
+        await RenderedSetupHarness.pump(hosting)
+
+        let skipButton: AnyObject = try #require(
+            RenderedSetupHarness.findButton(named: "Skip for now", in: hosting))
+        #expect(skipButton.accessibilityPerformPress?() == true)
+        await RenderedSetupHarness.pump(hosting)
+        #expect(setup.step == .messaging)
+        #expect(!ranCommands.contains { $0.first == "connect-google" })
+
+        // On MessagingStep, pressing WhatsApp's Enable button shows progress immediately and saves cleanly.
+        let enableButton: AnyObject = try #require(
+            RenderedSetupHarness.findButton(named: "Enable", in: hosting))
+        #expect(enableButton.accessibilityPerformPress?() == true)
+        await RenderedSetupHarness.pump(hosting)
+        #expect(setup.sourceProgress != nil)
+        waRelease.finish()
+        await RenderedSetupHarness.pump(hosting)
+        #expect(setup.sourceProgress == nil)
+        #expect(setup.whatsAppSaved)
+    }
+
+    @Test("rendered-pair-check-again-confirms-phone")
+    internal func renderedPairStepCheckAgainConfirmsPairing() async throws {
+        _ = RenderedSetupHarness.launchAppOnce
+        let suiteName: String = "test.rendered.pair.\(UUID().uuidString)"
+        let defaults: UserDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let isPaired: OSAllocatedUnfairLock<Bool> = .init(initialState: false)
+        let unpairedInfo: Info = try RenderedSetupHarness.makeInfo(started: true, paired: false)
+        let pairedInfo: Info = try RenderedSetupHarness.makeInfo(started: true, paired: true)
+        let supervisor: Supervisor = .init(
+            readInfo: { .success(isPaired.withLock { $0 } ? pairedInfo : unpairedInfo) },
+            process: { _ in Process() },
+            refreshVoice: { 0 },
+            readIntegrations: { _ in .success([]) },
+            readHandoffs: { _, _, waitMs in
+                if waitMs > 0 { try? await Task.sleep(for: .milliseconds(waitMs)) }
+                return .success(ComputerHandoffsReply(handoffs: [], version: "0"))
+            },
+            handoffDelay: { _ in
+                // instant in tests
+            },
+            runProcess: { _ in
+                // no real child process spawned
+            })
+        defer { supervisor.stop() }
+        let host: SetupHost = RenderedSetupHarness.makeHost(defaults: defaults) { args, _ in
+            if args == ["pair", "--link"] { return (0, "life://pair?code=ABC123", "") }
+            return (0, "{}", "")
+        }
+        let setup: Setup = .init(
+            supervisor: supervisor, host: host, gateway: { RenderedAddressGateway { true } }, pageID: "pair")
+        defer { setup.pause() }
+        await setup.refresh()
+
+        let hosting: NSHostingView<SetupView> = .init(rootView: SetupView(setup: setup))
+        let window: NSWindow = .init(
+            contentRect: NSRect(x: 0, y: 0, width: Brand.Size.setupWidth, height: Brand.Size.setupHeight),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+        window.contentView = hosting
+        window.orderBack(nil)
+        await RenderedSetupHarness.pump(hosting)
+
+        let waitingText: String = RenderedSetupHarness.allVisibleText(in: hosting).joined(separator: "\n")
+        #expect(waitingText.contains("Waiting for your phone"))
+        let checkAgain: AnyObject = try #require(
+            RenderedSetupHarness.findButton(named: "Check again", in: hosting))
+        #expect(checkAgain.accessibilityPerformPress?() == true)
+        await RenderedSetupHarness.pump(hosting)
+        #expect(!setup.paired)
+        #expect(setup.pairCheckNote?.contains("hasn’t confirmed pairing") == true)
+
+        isPaired.withLock { $0 = true }
+        let secondCheck: AnyObject = try #require(
+            RenderedSetupHarness.findButton(named: "Check again", in: hosting))
+        #expect(secondCheck.accessibilityPerformPress?() == true)
+        await RenderedSetupHarness.pump(hosting)
+        #expect(setup.paired)
+        #expect(setup.pairCheckNote == nil)
+        let pairedText: String = RenderedSetupHarness.allVisibleText(in: hosting).joined(separator: "\n")
+        #expect(pairedText.contains("Paired"))
+        #expect(!pairedText.contains("hasn’t confirmed pairing"))
+        #expect(RenderedSetupHarness.findButton(named: "Continue", in: hosting) == nil)
+    }
+
+    @Test("rendered-pair-address-failure-recovers-via-try-again")
+    internal func renderedPairStepAddressFailureRecoversViaTryAgain() async throws {
+        _ = RenderedSetupHarness.launchAppOnce
+        let suiteName: String = "test.rendered.pair.retry.\(UUID().uuidString)"
+        let defaults: UserDefaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let isPaired: OSAllocatedUnfairLock<Bool> = .init(initialState: false)
+        let isAddressReachable: OSAllocatedUnfairLock<Bool> = .init(initialState: false)
+        let unpairedInfo: Info = try RenderedSetupHarness.makeInfo(started: true, paired: false)
+        let pairedInfo: Info = try RenderedSetupHarness.makeInfo(started: true, paired: true)
+        let supervisor: Supervisor = .init(
+            readInfo: { .success(isPaired.withLock { $0 } ? pairedInfo : unpairedInfo) },
+            process: { _ in Process() },
+            refreshVoice: { 0 },
+            readIntegrations: { _ in .success([]) },
+            readHandoffs: { _, _, waitMs in
+                if waitMs > 0 { try? await Task.sleep(for: .milliseconds(waitMs)) }
+                return .success(ComputerHandoffsReply(handoffs: [], version: "0"))
+            },
+            handoffDelay: { _ in
+                // instant in tests
+            },
+            runProcess: { _ in
+                // no real child process spawned
+            })
+        defer { supervisor.stop() }
+        let host: SetupHost = RenderedSetupHarness.makeHost(
+            defaults: defaults,
+            sleep: { duration in
+                if duration >= .seconds(60) {
+                    try await Task.sleep(for: duration)
+                } else {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+            }
+        ) { args, _ in
+            if args == ["pair", "--link"] { return (0, "life://pair?code=ABC123", "") }
+            return (0, "{}", "")
+        }
+        let gateway: RenderedAddressGateway = .init { isAddressReachable.withLock { $0 } }
+        let setup: Setup = .init(supervisor: supervisor, host: host, gateway: { gateway }, pageID: "pair")
+        defer { setup.pause() }
+        await setup.refresh()
+
+        let hosting: NSHostingView<SetupView> = .init(rootView: SetupView(setup: setup))
+        let window: NSWindow = .init(
+            contentRect: NSRect(x: 0, y: 0, width: Brand.Size.setupWidth, height: Brand.Size.setupHeight),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+        window.contentView = hosting
+        window.orderBack(nil)
+        await RenderedSetupHarness.pump(hosting)
+
+        isPaired.withLock { $0 = true }
+        let checkAgain: AnyObject = try #require(
+            RenderedSetupHarness.findButton(named: "Check again", in: hosting))
+        #expect(checkAgain.accessibilityPerformPress?() == true)
+        for _ in 0..<20 {
+            await RenderedSetupHarness.pump(hosting)
+            if setup.pairCheckNote != nil { break }
+        }
+        #expect(setup.paired)
+        #expect(setup.step == .pair)
+        let failedText: String = RenderedSetupHarness.allVisibleText(in: hosting).joined(separator: "\n")
+        #expect(failedText.contains("web address"))
+
+        isAddressReachable.withLock { $0 = true }
+        let tryAgain: AnyObject = try #require(
+            RenderedSetupHarness.findButton(named: "Try again", in: hosting))
+        #expect(tryAgain.accessibilityPerformPress?() == true)
+        for _ in 0..<20 {
+            await RenderedSetupHarness.pump(hosting)
+            if setup.step == .address { break }
+        }
+        #expect(setup.step == .address)
+        #expect(setup.pairCheckNote == nil)
+    }
+}
+
+private struct RenderedAddressGateway: WebAddressGateway {
+    let isReachable: @Sendable () -> Bool
+
+    func webAddress() async -> WebAddressStatus? {
+        guard isReachable() else { return nil }
+        return try? JSONDecoder().decode(
+            WebAddressStatus.self,
+            from: Data(#"{"address":null,"expires":null,"name":"k3f9q2m7xa.hostedbyme.app"}"#.utf8))
+    }
+
+    func checkWebAddress(_ name: String) async -> WebAddressCheck? { nil }
+    func pickWebAddress(_ name: String?, _ line: @escaping @MainActor (WebAddressPickLine) -> Void) async {
+        // unused in this test
+    }
+}

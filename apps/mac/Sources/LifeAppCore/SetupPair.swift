@@ -66,12 +66,25 @@ extension Setup {
             return
         }
         paired = true
+        pairCheckNote = nil
         hideCode()
         Task {
             do { try await host.sleep(.seconds(3)) } catch { return }
             guard step == .pair, paired else { return }
-            await address.read()
+            var loaded = await address.read()
+            if !loaded {
+                for _ in 0..<2 {
+                    do { try await host.sleep(.seconds(1)) } catch { return }
+                    guard step == .pair, paired else { return }
+                    loaded = await address.read()
+                    if loaded { break }
+                }
+            }
             guard step == .pair, paired else { return }
+            if !loaded {
+                pairCheckNote = "Your phone is paired, but this Mac couldn’t load your web address yet."
+                return
+            }
             if live.contains(.address) { keep(.address) } else { finish() }
         }
     }
@@ -86,6 +99,21 @@ extension Setup {
         if !paired {
             pairCheckNote = "This Mac hasn’t confirmed pairing yet. Keep Life open on your phone and check again."
         }
+    }
+
+    /// Retries loading the web address after pairing succeeded but the gateway was transiently unreachable.
+    public func retryAddressAfterPair() async {
+        guard step == .pair, paired, !checkingPair else { return }
+        checkingPair = true
+        defer { checkingPair = false }
+        let loaded = await address.read()
+        guard step == .pair, paired else { return }
+        if !loaded {
+            pairCheckNote = "Your phone is paired, but this Mac couldn’t load your web address yet."
+            return
+        }
+        pairCheckNote = nil
+        if live.contains(.address) { keep(.address) } else { finish() }
     }
 
     /// Setup's end: its kept place cleared, the window closed.

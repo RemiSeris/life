@@ -81,11 +81,14 @@ public final class Supervisor {
     private var readRetrySeconds = 1
     private var isReading = false
     private var hasPendingRefresh = false
+    private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var isStopped = false
     private var generation = 0
     private var integrationRead = 0
     private var voiceRefresh: Task<Void, Never>?
+    public var loginItemNeedsApproval = false
     public var onOpenAtLogin: ((Bool) -> Void)?
+    public var onOpenLoginItems: (() -> Void)?
     public var onUpdateChecks: ((Bool) -> Void)?
     public var onFirstInfo: ((Info) -> Void)?
 
@@ -122,7 +125,8 @@ public final class Supervisor {
     }
 
     public var isBroken: Bool {
-        !failures.isEmpty || !handoffs.isEmpty || integrations.contains { $0.state == .broken }
+        !failures.isEmpty || !handoffs.isEmpty || loginItemNeedsApproval
+            || integrations.contains { $0.state == .broken }
     }
 
     public init(
@@ -162,49 +166,67 @@ public final class Supervisor {
 
     public func refresh() async {
         guard !isStopped, !isAsleep else { return }
-        if isReading { hasPendingRefresh = true; return }
-        isReading = true
-        let current = generation
-        let result = await readInfo()
-        isReading = false
-        guard !isStopped, !isAsleep else { return }
-        if hasPendingRefresh {
-            hasPendingRefresh = false
-            await refresh()
+        if isReading {
+            hasPendingRefresh = true
+            await withCheckedContinuation { continuation in
+                refreshWaiters.append(continuation)
+            }
             return
         }
-        guard generation == current else { return }
-        switch result {
-        case .success(let loaded):
-            helperFailure = nil
-            let previous = info
-            let first = previous == nil
-            info = loaded
-            if first || previous?.openAtLogin != loaded.openAtLogin { onOpenAtLogin?(loaded.openAtLogin) }
-            if first || previous?.updateChecks != loaded.updateChecks { onUpdateChecks?(loaded.updateChecks) }
-            let changed = startHelpers(previous: previous)
-            if first || changed || previous?.settingsFingerprint != loaded.settingsFingerprint {
-                let previousRefresh = voiceRefresh
-                let voiceGeneration = generation
-                voiceRefresh = Task { [weak self] in
-                    await previousRefresh?.value
-                    guard !Task.isCancelled, let self, !self.isStopped, !self.isAsleep else { return }
-                    let code = await self.refreshVoice()
-                    guard !Task.isCancelled, !self.isStopped, self.generation == voiceGeneration else { return }
-                    self.report(HelperRead.failure(code: code), for: .voiceRefresh)
+        isReading = true
+        await runRefreshLoop()
+        isReading = false
+        let waiters = refreshWaiters
+        refreshWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func runRefreshLoop() async {
+        while true {
+            hasPendingRefresh = false
+            guard !isStopped, !isAsleep else { return }
+            let current = generation
+            let result = await readInfo()
+            guard !isStopped, !isAsleep else { return }
+            if hasPendingRefresh { continue }
+            guard generation == current else { return }
+            switch result {
+            case .success(let loaded):
+                helperFailure = nil
+                let previous = info
+                let first = previous == nil
+                info = loaded
+                if first || previous?.openAtLogin != loaded.openAtLogin
+                    || (loaded.openAtLogin && loginItemNeedsApproval)
+                {
+                    onOpenAtLogin?(loaded.openAtLogin)
                 }
+                if first || previous?.updateChecks != loaded.updateChecks { onUpdateChecks?(loaded.updateChecks) }
+                let changed = startHelpers(previous: previous)
+                if first || changed || previous?.settingsFingerprint != loaded.settingsFingerprint {
+                    let previousRefresh = voiceRefresh
+                    let voiceGeneration = generation
+                    voiceRefresh = Task { [weak self] in
+                        await previousRefresh?.value
+                        guard !Task.isCancelled, let self, !self.isStopped, !self.isAsleep else { return }
+                        let code = await self.refreshVoice()
+                        guard !Task.isCancelled, !self.isStopped, self.generation == voiceGeneration else { return }
+                        self.report(HelperRead.failure(code: code), for: .voiceRefresh)
+                    }
+                }
+                if first { let hook = onFirstInfo; onFirstInfo = nil; hook?(loaded) }
+                readRetrySeconds = 1
+                scheduleRecovery(after: 60)
+            case .failure(let failure):
+                helperFailure = failure
+                scheduleRecovery(after: readRetrySeconds)
+                readRetrySeconds = min(readRetrySeconds * 2, 60)
             }
-            if first { let hook = onFirstInfo; onFirstInfo = nil; hook?(loaded) }
-            readRetrySeconds = 1
-            scheduleRecovery(after: 60)
-        case .failure(let failure):
-            helperFailure = failure
-            scheduleRecovery(after: readRetrySeconds)
-            readRetrySeconds = min(readRetrySeconds * 2, 60)
+            await refreshIntegrations()
+            await refreshHandoffs()
+            startHandoffsWatcher()
+            if !hasPendingRefresh { return }
         }
-        await refreshIntegrations()
-        await refreshHandoffs()
-        startHandoffsWatcher()
     }
 
     private func scheduleRecovery(after seconds: Int) {
@@ -395,10 +417,20 @@ public final class Supervisor {
         nightly = nil
     }
 
+    /// Bounded retries after `restart()` so the newly spawned gateway can finish binding before setup reads stale `.off` rows.
+    private static let restartReboundAttempts = 4
+
     public func restart() async {
         generation += 1
+        let restartGeneration = generation
         endServices()
         await start()
+        guard !isStopped, !isAsleep, generation == restartGeneration, info?.started == true else { return }
+        for _ in 0..<Self.restartReboundAttempts where integrationsFailure == .unreachable {
+            do { try await handoffDelay(1) } catch { return }
+            guard !isStopped, !isAsleep, generation == restartGeneration, info?.started == true else { return }
+            await refreshIntegrations()
+        }
     }
 
     public func willSleep() {
