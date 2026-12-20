@@ -1,0 +1,7 @@
+# Host promotion and the Hey Life choice
+
+Land the smallest repair on main before the v0.15.0 promotion. The behaviour check failed on five keys. Keep the 40,000 ms speaker deadline as a literal, scope the DMG check's local usage name to that command, and keep the original model digest and URL together with the byte limit on the download specification. Record the owner's explicit ruling that setup reporting is an owner write barred to registered agents. Change no other approval or gate. Check the baseline, the unchanged DMG usage error, model verification, speaker and owner guard tests.
+
+Restore the phone detector default to off for a fresh host. Keep all stored switches, normal requests via later transcription, local speech defaults and cloud grants unchanged. Use the shared flow that landed in #4118. Choosing Set up instant feedback and saving the voice profile with a paired pendant enables phone detection. People with a voice profile can choose Enable instant feedback directly. A separate practice recording stays optional. Skipping leaves the setting alone. Check the default, stored settings and the narrowly scoped setting write. Android explains delayed replies until phone detection is available.
+
+Use the normal promoter and independent release audit. Only publish the approved v0.15.0 from verified production, then check both feeds. No data migration. The installed phone's pending audio needs a fresh speech check independent of publication.

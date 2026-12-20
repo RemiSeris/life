@@ -4,7 +4,7 @@ import { log } from "../../core/log";
 import { lastSeen } from "../../sources/voice-server/voice-server-feed";
 import type { Store } from "../../sources/voice-server/voice-store";
 
-export const NAMING_MS = 40 * SECOND;
+export const NAMING_MS = 40_000;
 export const WAIT_S = 60;
 
 const SPEECH_WAIT_MS = { accelerated: 0, complete: 5000, open: MIN };
@@ -42,7 +42,7 @@ export const fold = (
     const p = pending.get(t.conversation);
     pending.set(t.conversation, {
       ...p,
-      ...(t.unnamed && {
+      ...(t.unnamed === true && {
         retryAt: Math.min(p?.retryAt ?? Infinity, now + NAMING_MS),
       }),
       ...(p?.retryAt !== undefined && t.unnamed === false && { retryAt: now }),
