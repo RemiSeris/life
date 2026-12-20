@@ -393,7 +393,7 @@ try {
   await settle(tab, "4-langs");
   await tab.click("[data-skip]");
 
-  // Google with no client in this build: its row says so. Google is the one source Windows offers, so "How far back"
+  // Google with no client in this build: its row says so. "How far back"
   // gets its choices from a planted Gmail source (setup's own `settings set sources`): Google on, no account signed in.
   await heading(tab, "What should Life read?");
   await settle(tab, "5-sources");
@@ -419,7 +419,7 @@ try {
   if (!/exit: 0\s*$/u.test(planted)) {
     throw new Error(`planting the Gmail source failed: ${planted}`);
   }
-  await answer(tab, /^Continue/u);
+  await answer(tab, /^(Continue|Skip for now)/u);
 
   await heading(tab, "How far back should Life read?");
   await tab.waitForFunction(
@@ -436,6 +436,22 @@ try {
   await heading(tab, "Where should Life keep a copy?");
   await settle(tab, "7-backup");
   await answer(tab, "Skip for now");
+
+  await heading(tab, "Your web address");
+  await tab
+    .getByRole("button", { name: "Keep random address" })
+    .waitFor({ timeout: STEP_MS });
+  await settle(tab, "7-address");
+  // Stay offline. Save a local choice before proof, then return and switch back to random.
+  await tab.locator("#web-name").fill("garden-path");
+  await tab.getByRole("button", { name: "Save for pairing" }).click();
+  await heading(tab, "Now your iPhone");
+  await tab.locator("#back").click();
+  await heading(tab, "Your web address");
+  await tab
+    .getByText("garden-path.hostedbyme.app", { exact: true })
+    .waitFor({ timeout: STEP_MS });
+  await tab.getByRole("button", { name: "Use a random name" }).click();
 
   await heading(tab, "Now your iPhone");
   await settle(tab, "8-pair");

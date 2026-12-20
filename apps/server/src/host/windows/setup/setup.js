@@ -49,19 +49,25 @@ import {
   pageNow,
   parsedOf,
   progressOf,
+  speechStatusOf,
   runFlowSteps,
   stepAnswerOf,
 } from "./setup-steps.js";
+import { whatsappPanel, whatsappSetup } from "./setup-whatsapp.js";
 
 /**
  * @typedef {{ path: string, name?: string }} SetupFolder
  * @typedef {{ abort: AbortController | null, label: string, since: number }} SetupBusy
  * @typedef {{ running?: boolean, at?: number, lines?: { controller?: AbortController }[], cancellable?: boolean, done?: boolean, why?: string }} SetupFlow
- * @typedef {{ owner?: { name?: string, email?: string, phone?: string }, phonePaired?: boolean, phonePairProblem?: string, started?: boolean, setup?: { aiPicks?: { id: string }[] } }} SetupApp
+ * @typedef {{ speechJob?: {id:string, model:string, state:string, since:number, line:string}, owner?: { name?: string, email?: string, phone?: string }, phonePaired?: boolean, phonePairProblem?: string, started?: boolean, setup?: { aiPicks?: { id: string }[] } }} SetupApp
  * @typedef {{ speech?: boolean | { model?: string, recheck?: string }, model?: string, recheck?: string }} SetupComputer
  * @typedef {{ id: string, state?: string, group?: string, isHiddenInSetup?: boolean }} SetupIntegration
  * @typedef {{ sources?: string[], backup?: unknown, voice?: { transcriber?: string }, connector?: { origin?: string } }} SetupSettings
  * @typedef {Object} SetupPageState
+ * @property {any} web
+ * @property {string} webName
+ * @property {string} checkedName
+ * @property {string} webMessage
  * @property {string | null} ai
  * @property {SetupApp | null} app
  * @property {string | null} backupKey
@@ -99,8 +105,6 @@ import {
  * @property {SetupSettings} settings
  * @property {string} speechChoice
  * @property {string} speechProgress
- * @property {AbortController | null} speechAbort
- * @property {number} speechSince
  * @property {boolean} voiceKeySet
  * @property {boolean} lost
  * @property {SetupBusy | null} busy
@@ -153,7 +157,7 @@ addEventListener("pagehide", () => abortStreamsOutside(""));
 const codex = createCodexActions({ command, draw, json, readState, state: S });
 /** The whole state a fresh look gives: what `life app` and `life settings` answer (`/app`, `/settings`: read in the page's
  * own process), and the integrations. */
-async function readState() {
+async function readState(quick = false) {
   // Each read lands on its own (each with its own timeout): a slow one never holds the others, and `/app` alone
   // decides whether Life answers and whether his phone paired.
   await Promise.all([
@@ -164,11 +168,12 @@ async function readState() {
         S.hasBackup = S.settings.backup !== undefined;
       }
     }),
-    readJson("/integrations", SLOW_READ_TIMEOUT_MS).then((integrations) => {
-      if (integrations) {
-        S.ints = integrations;
-      }
-    }),
+    !quick &&
+      readJson("/integrations", SLOW_READ_TIMEOUT_MS).then((integrations) => {
+        if (integrations) {
+          S.ints = integrations;
+        }
+      }),
   ]);
 }
 /** `/app`'s answer, or null when Life didn't answer in time: then the page says Life stopped answering. */
@@ -176,6 +181,14 @@ function takeApp(app) {
   S.lost = app === null;
   if (app) {
     S.app = app;
+    const job = app.speechJob;
+    S.speechProgress = job?.state === "running" ? job.line : "";
+    if (job?.state === "installed" && S.computer?.speech) {
+      Object.assign(S.computer.speech, {
+        model: job.model,
+        recheck: undefined,
+      });
+    }
     if (app.owner) {
       if (!S.name && app.owner.name) {
         S.name = app.owner.name;
@@ -226,6 +239,7 @@ const stepContext = {
   sources,
 };
 const STEPS_UI = createStepsUI(stepContext);
+const whatsapp = whatsappSetup(draw, () => shownStep() === "sources");
 /** The one cream answer at the foot, or none while the step has nothing to answer. */
 const answer = () => stepAnswerOf(shownStep(), stepContext);
 /** The page shown: the closing screen once setup is done, else the step he is on. */
@@ -242,7 +256,24 @@ function draw() {
   const step = shownStep();
   const entering = step !== drawnStep;
   drawnStep = step;
-  patch(body, STEPS_UI[step](), entering);
+  if (entering && step === "address") {
+    S.web = null;
+    S.webName = S.webMessage = S.checkedName = "";
+    readWebStatus()
+      .then(draw)
+      .catch(() => {
+        S.webMessage = "Life couldn’t read the address.";
+        draw();
+      });
+  }
+  if (entering && step === "sources") whatsapp.poll();
+  const chat = step === "sources" ? whatsappPanel(whatsapp.view) : "";
+  patch(
+    body,
+    STEPS_UI[step]() + chat + speechStatusOf(S.app?.speechJob),
+    entering
+  );
+  if (chat) whatsapp.wire(body);
   fillProgress();
   tick();
   const dots = document.getElementById("dots");
@@ -258,12 +289,11 @@ function draw() {
   const back = document.getElementById("back");
   back.hidden =
     stepAt() <= 0 ||
-    Boolean(S.speechProgress) ||
     (stepNow() === "ai" &&
       S.ai === "claude" &&
       S.flows.ai !== undefined &&
       S.flows.ai.running === true);
-  back.hidden ||= Boolean(S.busy) || S.done;
+  back.hidden ||= (Boolean(S.busy) && !canLeaveSources()) || S.done;
   /** @type {HTMLButtonElement} */
   const goButton = document.getElementById("go");
   const label = answer();
@@ -372,20 +402,23 @@ async function busy(label, run, cancellable = false) {
     return;
   }
   const abort = cancellable ? new AbortController() : null;
-  S.busy = { abort, label, since: pageNow() };
+  const operation = { abort, label, since: pageNow() };
+  S.busy = operation;
   draw();
   try {
     await run(abort?.signal);
   } finally {
-    S.busy = null;
-    draw();
+    if (S.busy === operation) {
+      S.busy = null;
+      draw();
+    }
   }
 }
 
 /** The state as one string: what a redraw depends on (the page's and the agents page's), so a poll that changed
  * nothing keeps his focus and his scroll. */
 function snapshot() {
-  return JSON.stringify([S, AGENTS], (key, value) =>
+  return JSON.stringify([S, AGENTS, whatsapp.view], (key, value) =>
     key === "drawn" ||
     typeof value === "function" ||
     value instanceof AbortController
@@ -398,10 +431,21 @@ function wire() {
   const body = document.getElementById("body");
   /** @type {NodeListOf<HTMLElement>} */
   const all = body.querySelectorAll(
-    "[data-agent-add-account],[data-agent-cancel],[data-agent-drop],[data-agent-finish],[data-agent-install],[data-agent-keep],[data-agent-off],[data-agent-leave],[data-agent-remove],[data-agent-stay],[data-agent-on],[data-agent-sign-in],[data-agent-sign-out],[data-agent-update],[data-add-google],[data-pair-later],[data-review],[data-ai],[data-bk],[data-cancel],[data-code],[data-codex-cancel],[data-codex-model],[data-codex-models],[data-codex-remove],[data-codex-retry],[data-codex-update],[data-copy],[data-far],[data-lang],[data-speech],[data-retry],[data-save-origin],[data-skip],[data-src],[data-voice-openrouter]"
+    "[data-web],[data-agent-add-account],[data-agent-cancel],[data-agent-drop],[data-agent-finish],[data-agent-install],[data-agent-keep],[data-agent-off],[data-agent-leave],[data-agent-remove],[data-agent-stay],[data-agent-on],[data-agent-sign-in],[data-agent-sign-out],[data-agent-update],[data-add-google],[data-pair-later],[data-review],[data-ai],[data-bk],[data-cancel],[data-code],[data-codex-cancel],[data-codex-model],[data-codex-models],[data-codex-remove],[data-codex-retry],[data-codex-update],[data-copy],[data-far],[data-lang],[data-speech],[data-retry],[data-save-origin],[data-skip],[data-src],[data-voice-openrouter]"
   );
   for (const el of all) {
     el.onclick = () => tap(el);
+  }
+  const webInput = body.querySelector("#web-name");
+  if (webInput instanceof HTMLInputElement) {
+    webInput.oninput = () => {
+      S.webName = webInput.value;
+      S.webMessage = S.checkedName = "";
+      const use = body.querySelector('[data-web="use"]');
+      use?.remove();
+      const status = body.querySelector('[role="status"]');
+      if (status) status.textContent = "";
+    };
   }
   const syncGo = () => {
     /** @type {HTMLButtonElement | null} */
@@ -458,13 +502,86 @@ function wire() {
   }
 }
 
+async function readWebStatus() {
+  const result = await command(["web-address", "status"]);
+  S.web = result.code === 0 ? json(result.out) : null;
+  if (!S.web)
+    S.webMessage = "Life couldn’t read the address. Reopen setup to try again.";
+}
+
+function leaveAddress() {
+  if (S.explicitStep === "address" && isFinished(S.app)) finish();
+  else go(1);
+}
+async function webAction(action) {
+  const name = S.webName;
+  const random = action === "random";
+  if (
+    !random &&
+    (!/^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$/.test(name) || name.includes("--"))
+  ) {
+    S.webMessage =
+      "Use 3 to 30 lowercase letters or digits, with single hyphens between them.";
+    return;
+  }
+  if (action === "use" && S.checkedName !== name) return;
+  if (action === "save" && S.web?.address) return;
+  const checking = action === "check";
+  const op = checking ? "check" : S.web?.address ? "change" : "pick";
+  const result = await command(["web-address", op, ...(random ? [] : [name])]);
+  const reply = json(result.out.trim().split("\n").at(-1) ?? "");
+  S.checkedName = "";
+  if (checking && reply?.status) {
+    if (reply.status === "free" && S.webName === name) S.checkedName = name;
+    S.webMessage = S.checkedName
+      ? "Available. Confirm to use this name."
+      : `Name unavailable (${reply.status}). ${reply.suggestions?.join(", ") ?? ""}`;
+    return;
+  }
+  if (!checking) await readWebStatus();
+  if (reply?.done || reply?.waiting) {
+    S.webMessage = "";
+    if (stepNow() === "address") leaveAddress();
+    return;
+  }
+  S.webMessage =
+    reply?.refused ||
+    reply?.error ||
+    "Life couldn’t confirm this name. Try again later.";
+}
+
 function tap(el) {
+  if (canLeaveSources()) {
+    return;
+  }
+  if (el.dataset.web === "open") {
+    S.done = false;
+    reportStep("address");
+    sessionStorage.removeItem("done");
+    S.current = S.explicitStep = "address";
+    sessionStorage.setItem("step", "address");
+    sessionStorage.setItem("explicitStep", "address");
+    draw();
+    return;
+  }
+  if (el.dataset.web) {
+    busy("Checking the address…", () => webAction(el.dataset.web));
+    return;
+  }
   if (agentTap(/** @type {HTMLElement} */ (el))) {
     return;
   }
-  if (el.dataset.cancel === "speech") {
-    if (S.speechAbort !== null) {
-      S.speechAbort.abort();
+  if (el.dataset.cancel === "speech" || el.dataset.cancel === "retry-speech") {
+    const job = S.app?.speechJob;
+    if (job) {
+      busy("Updating speech…", async () => {
+        await command(
+          el.dataset.cancel === "speech"
+            ? ["cancel-speech", job.id]
+            : ["retry-speech", job.id]
+        );
+        takeApp(await readJson("/app"));
+      });
     }
     return;
   }
@@ -542,20 +659,33 @@ function tap(el) {
 
 // MARK: - The steps' answers
 
+const canLeaveSources = () => stepNow() === "sources" && Boolean(S.busy?.abort);
+
+function cancelAnswer() {
+  S.busy?.abort?.abort();
+  if (canLeaveSources()) {
+    S.busy = null;
+    S.picked.google = false;
+    S.rowWhy.google = "Sign-in stopped. You can connect Google later.";
+    draw();
+  }
+}
+
 document.addEventListener("click", (event) => {
-  const el = event.target;
-  if (!(el instanceof HTMLElement)) {
+  const button =
+    event.target instanceof Element && event.target.closest("button");
+  if (!button || button.hidden || button.disabled) {
     return;
   }
-  if (el.id === "go" || el.closest?.("#go")) {
-    event.preventDefault();
+  if (button.id === "go") {
     answered();
-  } else if (el.id === "back") {
-    event.preventDefault();
+  } else if (button.id === "back") {
+    if (canLeaveSources()) {
+      cancelAnswer();
+    }
     go(-1);
-  } else if (el.id === "cancel") {
-    event.preventDefault();
-    S.busy?.abort?.abort();
+  } else if (button.id === "cancel") {
+    cancelAnswer();
   }
 });
 /** The foot's one answer, by the step it is on. */
@@ -569,6 +699,11 @@ async function answered() {
   }
   const id = stepNow();
   switch (id) {
+    case "address":
+      if (S.web && !S.web.address && !S.web.customPick) {
+        await busy("Saving the address…", () => webAction("random"));
+      } else leaveAddress();
+      return;
     case "agents":
       if (S.app?.started === false) {
         go(-stepAt());
@@ -598,12 +733,7 @@ async function answered() {
       await busy("Saving…", readFrom);
       return;
     case "langs":
-      // Local speech shows its own progress block; the cloud save is one quick command behind the busy foot.
-      if (S.computer?.speech && S.speechChoice !== "mai") {
-        await startVoice();
-      } else {
-        await busy("Saving…", startVoice);
-      }
+      await busy("Saving…", startVoice);
       return;
     case "pair":
       go(-stepAt());
@@ -637,6 +767,7 @@ function toggleSource(id) {
   if (x?.state !== "off") {
     return;
   }
+  S.rowWhy[id] = undefined;
   S.picked[id] = !S.picked[id];
   draw();
 }
@@ -649,7 +780,7 @@ async function connectAll(signal) {
       const email = S.email.trim();
       if (!email) {
         S.rowWhy.google = "Life needs your email address to sign in to Google.";
-        continue;
+        return;
       }
       const signedIn = await command(
         ["connect-google", email],
@@ -657,11 +788,15 @@ async function connectAll(signal) {
         undefined,
         signal
       );
+      if (signal.aborted) {
+        return;
+      }
+      S.picked.google = false;
       if (signedIn.code !== 0) {
-        S.rowWhy.google = signal?.aborted
-          ? "Cancelled. Tick Google and connect again when you’re ready."
-          : signedIn.error || "Google sign-in didn’t finish.";
-        continue;
+        S.rowWhy.google =
+          signedIn.error ||
+          "Google sign-in didn’t finish. You can try again later.";
+        return;
       }
       S.rowWhy.google = undefined;
       // `connect-google` already enabled gmail, appointmentsCalendar and todoList.
@@ -675,8 +810,7 @@ async function connectAll(signal) {
       ...added.filter((a) => !(S.settings.sources ?? []).includes(a)),
     ]);
   }
-  await readState();
-  draw();
+  readState().then(draw);
 }
 /** Signs in one more Google account after the first is connected. */
 async function connectAnotherGoogle(signal) {
@@ -692,17 +826,17 @@ async function connectAnotherGoogle(signal) {
     undefined,
     signal
   );
+  if (signal.aborted) {
+    return;
+  }
   if (signedIn.code !== 0) {
-    S.rowWhy.google = signal?.aborted
-      ? "Cancelled."
-      : signedIn.error || "Google sign-in didn't finish.";
+    S.rowWhy.google = signedIn.error || "Google sign-in didn't finish.";
     draw();
     return;
   }
   S.rowWhy.google = undefined;
   S.extraGoogle = "";
-  await readState();
-  draw();
+  readState().then(draw);
 }
 /** One setting changed through the helper's gate, which keeps its defaults; what it said when it refused is kept for the step that asked. */
 async function writeSetting(key, value) {
@@ -713,7 +847,7 @@ async function writeSetting(key, value) {
     JSON.stringify(value),
     "--setup",
   ]);
-  await readState();
+  await readState(true);
   if (wrote.code !== 0) {
     S.saveWhy = wrote.error
       ? `Life couldn't save that: ${wrote.error}`
@@ -738,62 +872,16 @@ async function readFrom() {
 
 async function startVoice() {
   S.saveWhy = "";
-  // A press while the install runs does nothing (`speechProgress` is set below and cleared when it ends).
-  if (S.speechProgress) {
-    return;
-  }
   const local = S.computer?.speech && S.speechChoice !== "mai";
   const model = String(S.speechChoice) || "ultra";
   const names = JSON.stringify(
     Object.keys(S.langs).filter((name) => S.langs[name])
   );
-  let saved;
-  if (local) {
-    S.speechAbort = new AbortController();
-    S.speechSince = 0; // the first drawing of its progress starts the clock (`setup-steps.js`)
-    const signal = S.speechAbort.signal;
-    S.speechProgress = "Choosing local transcription…";
-    draw();
-    try {
-      saved = await command(
-        ["setup-languages", names, "local"],
-        undefined,
-        undefined,
-        signal
-      );
-      if (saved.code === 0 && !signal.aborted) {
-        saved = await command(
-          ["install-speech", model],
-          undefined,
-          (line) => {
-            if (!line.trim() || /^(open|exit|error): /.test(line)) {
-              return;
-            }
-            S.speechProgress = line;
-            draw();
-          },
-          signal
-        );
-        if (saved.code === 0) {
-          Object.assign(S.computer.speech, { model, recheck: undefined });
-        }
-      }
-      if (signal.aborted) {
-        saved = {
-          code: 1,
-          error: "Cancelled. You can try again or skip this step.",
-        };
-      }
-    } finally {
-      Object.assign(S, {
-        speechAbort: null,
-        speechProgress: "",
-        speechSince: 0,
-      });
-    }
-  } else {
-    saved = await command(["setup-languages", names, "mai"]);
-  }
+  const saved = await command([
+    "setup-languages",
+    names,
+    local ? "local" : "mai",
+  ]);
   if (saved.code !== 0) {
     S.saveWhy = saved.error || "Life could not save that.";
     draw();
@@ -808,6 +896,14 @@ async function startVoice() {
   ) {
     draw();
     return;
+  }
+  if (local) {
+    const started = await command(["install-speech", model]);
+    if (started.code !== 0) {
+      S.saveWhy = started.error || "Life could not start speech setup.";
+      draw();
+      return;
+    }
   }
   go(1);
 }
@@ -1322,6 +1418,14 @@ function closePage() {
 // MARK: - Reading again, and starting
 /** The window opened: what this PC is, drawn at once, then the helper's answers, and a read every 3 seconds after. */
 async function start() {
+  // Pairing from the tray needs only the local app and settings. The other checks can take a minute.
+  const pairing = S.explicitStep === "pair";
+  if (pairing) {
+    await readState(true);
+    enterPair(S.app);
+    S.started = true;
+    draw();
+  }
   const [computer, drawnMark] = await Promise.all([
     command(
       ["computer"],
@@ -1337,12 +1441,19 @@ async function start() {
   S.computer = computer.code === 0 ? (json(computer.out) ?? false) : false;
   draw();
   reportStep(stepNow());
-  await Promise.all([readState(), readVoiceKey()]);
+  if (!pairing) {
+    await Promise.all([readState(), readVoiceKey()]);
+  } else {
+    readVoiceKey().then(draw);
+  }
   if (S.computer?.speech && !S.speechChoice) {
     S.speechChoice =
       S.settings.voice?.transcriber === "mai"
         ? "mai"
-        : (S.computer.speech.model ?? S.computer.speech.recheck ?? "ultra");
+        : (S.app?.speechJob?.model ??
+          S.computer.speech.model ??
+          S.computer.speech.recheck ??
+          "ultra");
   }
   if (stepNow() === "backup") {
     await readFolders();
@@ -1350,11 +1461,15 @@ async function start() {
   if (stepNow() === "agents") {
     await readAgents();
   }
-  if (stepNow() === "pair") {
+  if (!pairing && stepNow() === "pair") {
     enterPair(S.app);
   }
   // A finished install (the tray's "Set up Life…") opens on the closing screen; "Pair an app…" names its step.
-  if (!sessionStorage.getItem("explicitStep") && isFinished(S.app)) {
+  if (
+    !pairing &&
+    !sessionStorage.getItem("explicitStep") &&
+    isFinished(S.app)
+  ) {
     S.done = true;
   }
   S.started = true;
@@ -1364,7 +1479,7 @@ async function start() {
 }
 /** The state again, one read after another, so a slow read never stacks up behind another. */
 async function poll() {
-  await readState();
+  await readState(stepNow() === "pair" && !S.done);
   const isDone = /** @type {{ done?: unknown }} */ (S).done === true;
   if (stepNow() === "agents" && !isDone) {
     await readAgentSignIn();
@@ -1385,6 +1500,8 @@ function takeAddress() {
     sessionStorage.setItem("key", key);
   }
   if (step && STEPS.includes(step)) {
+    S.done = false;
+    sessionStorage.removeItem("done");
     sessionStorage.setItem("explicitStep", step);
     sessionStorage.setItem("step", step);
   }
@@ -1393,6 +1510,13 @@ function takeAddress() {
   }
 }
 
+// A browser can reuse this tab for a link whose fragment alone changed.
+addEventListener("hashchange", () => {
+  if (location.hash) {
+    takeAddress();
+    location.reload();
+  }
+});
 takeAddress();
 S.key = sessionStorage.getItem("key") ?? "";
 S.current = savedStepOf(sessionStorage.getItem("step")) ?? "computer";

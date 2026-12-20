@@ -48,6 +48,7 @@ import {
   createStepsUI,
   elapsedOf,
   progressOf,
+  speechStatusOf,
   runFlowSteps,
   stepAnswerOf,
 } from "./setup/setup-steps.js";
@@ -147,7 +148,7 @@ const sourceOf = (start: string, fn: string) => {
 test("a change on the agents page alone redraws it (its state is in the snapshot)", () => {
   const snapshot = vmValueOf(
     `(function () { ${sourceOf("function snapshot() {", "function snapshot")} return snapshot; })()`,
-    { AGENTS, S },
+    { AGENTS, S, whatsapp: { view: {} } },
     (v): v is () => string => typeof v === "function"
   );
   const now = snapshot();
@@ -681,12 +682,14 @@ test("windows-answered-page: a refresh dropping the current step still advances 
   expect(live()).not.toContain("far");
   expect(nextStep()).toBe("backup");
   S.hasBackup = true;
-  expect(nextStep()).toBe("pair");
+  expect(nextStep()).toBe("address");
   S.current = "backup";
   S.backupKey = "sample";
-  expect(nextStep()).toBe("pair");
+  expect(nextStep()).toBe("address");
   S.backupKey = null;
   expect(live()).not.toContain("backup");
+  expect(nextStep()).toBe("address");
+  S.current = "address";
   expect(nextStep()).toBe("pair");
 });
 
@@ -727,7 +730,8 @@ test("choosing local stops cloud first and stays local if activation fails", asy
   expect(state.computer.speech.model).toBe("ultra");
   expect(advanced).toBe(0);
   await start(false);
-  expect(state.computer.speech.model).toBe("v3");
+  // Acceptance advances immediately. Only the supervisor can confirm installation.
+  expect(state.computer.speech.model).toBe("ultra");
   expect(advanced).toBe(1);
   state.speechChoice = "mai";
   await start(false);
@@ -742,8 +746,8 @@ describe("windows-setup-progress", () => {
       label: "Downloading speech models… 1.2 of 2.6 GB",
       pct: 46,
     });
-    expect(progressOf("Testing speech offline… 1:20")).toEqual({
-      label: "Testing speech offline… 1:20",
+    expect(progressOf("Checking speech files and software…")).toEqual({
+      label: "Checking speech files and software…",
       pct: null,
     });
     expect(progressOf("Almost there (120%)").pct).toBe(100);
@@ -773,10 +777,17 @@ describe("windows-setup-progress", () => {
     });
 
   test("the speech install shows a fixed progress frame with its clock and Cancel", () => {
-    const html = ui({
-      speechProgress: "Downloading… (3%)",
-      speechSince: 1000,
-    }).langs();
+    const html = speechStatusOf({
+      state: "running",
+      line: "Downloading… (3%)",
+      since: 1000,
+    });
+    expect(speechStatusOf({ state: "failed", line: "Disk full" })).toContain(
+      "Retry speech setup"
+    );
+    expect(
+      speechStatusOf({ state: "installed", line: "Installed" })
+    ).not.toContain("Retry");
     expect(html).toContain('id="progress"');
     expect(html).toContain('data-since="1000"');
     expect(html).toContain('data-cancel="speech"');
@@ -814,7 +825,6 @@ describe("windows-setup-progress", () => {
     expect(js).toContain(
       'setTimeout(() => body.classList.remove("enter"), 700)'
     );
-    expect(js).toMatch(/\^\(open\|exit\|error\): /);
   });
 });
 
@@ -1041,4 +1051,19 @@ test('windows-pair-entry (#3742): "Pair an app…" on a paired install stays on 
     false
   );
   expect(notePhoneOnPairStep({ phonePaired: true, started: true })).toBe(true);
+});
+
+test("Windows shows public visibility and a separate confirmation for changing a random address", () => {
+  const ui = createStepsUI({ S });
+  S.web = { name: "abcdef2345.hostedbyme.app" };
+  expect(stepAnswerOf("address", { S })).toBe("Keep random address");
+  expect(ui.address()).toContain("public certificate logs");
+  expect(ui.address()).toContain("Save for pairing");
+  S.web = { address: "https://abcdef2345.hostedbyme.app", canChange: true };
+  expect(ui.address()).toContain("sign in again");
+  expect(ui.address()).not.toContain('data-web="use"');
+  S.checkedName = S.webName = "garden";
+  expect(ui.address()).toContain("Change address once");
+  S.web = { address: "https://garden.hostedbyme.app", canChange: false };
+  expect(ui.address()).not.toContain("Check availability");
 });

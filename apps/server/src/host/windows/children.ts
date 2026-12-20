@@ -7,6 +7,7 @@ import { selfCommandOf } from "../../core/paths";
 import { LOGS, WINDOWS } from "../../core/platform";
 import type { Containment } from "./job-object";
 import { supervisorJob } from "./job-object";
+import type { whatsappLive } from "./whatsapp-live";
 
 // The Windows host's processes: its children started, stopped and read, and a page opened in his browser. Nothing of
 // setup's page here (`setup-server.ts` serves it, `supervise.ts` runs the supervisor).
@@ -25,15 +26,53 @@ export type SetupRunner = (
   signal?: AbortSignal
 ) => Promise<{ code: number; error?: string }>;
 
-/**
- * Opens `url` in his browser: `explorer.exe` hands it to the default one and leaves, so a start that leaves at once
- * (`superviseCommand`) waits until the browser has been told.
- */
-export const openInBrowser = (
+// Use the registered URL handler. Keep the fragment key out of PowerShell source, argv and diagnostics.
+const OPEN_PAGE = `
+$ErrorActionPreference = 'Stop'
+try {
+  $info = New-Object System.Diagnostics.ProcessStartInfo
+  $info.FileName = [Console]::In.ReadToEnd()
+  $info.UseShellExecute = $true
+  [void][System.Diagnostics.Process]::Start($info)
+} catch {
+  Add-Type -AssemblyName System.Windows.Forms
+  [void][System.Windows.Forms.MessageBox]::Show("Life couldn't open your browser. Choose a default browser in Windows Settings, then try again.", "Life")
+  exit 1
+}`;
+
+export async function openInBrowser(
   url: string,
-  spawn: (args: string[]) => { exited: Promise<unknown> } = (args) =>
-    Bun.spawn(args, { windowsHide: true })
-) => spawn(["explorer.exe", url]).exited;
+  launch = (args: string[], input: string) =>
+    Bun.spawn(args, {
+      stdin: Buffer.from(input),
+      stderr: "ignore",
+      stdout: "ignore",
+      windowsHide: true,
+    }).exited
+) {
+  if (!/^https:\/\/|^http:\/\/127\.0\.0\.1:\d+\//u.test(url)) {
+    return;
+  }
+  try {
+    await launch(
+      [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        OPEN_PAGE,
+      ],
+      url
+    );
+  } catch {
+    // No interpreter on this PC. Never log the exception, which can include the URL.
+    try {
+      await Bun.spawn(["explorer.exe", url], { windowsHide: true }).exited;
+    } catch {
+      console.error("Life couldn't open the default browser.");
+    }
+  }
+}
 
 /** Lines of a stream, each handed to `onLine` as it comes: a command's output, the tray's clicks. A web stream, as
  * `Bun.spawn` gives one. */
@@ -166,7 +205,11 @@ export const containmentLineOf = (containment: Containment, at: string) =>
 /** Starts a child of this supervisor with `args`, its output appended to its own log, in the supervisor's job: it ends
  * with the supervisor, however that ends (`containOrEnd`). One the job refused ends at once, said in its log, and the
  * supervisor starts it again after its delay. */
-export function startChild(name: string, args: string[]): Child {
+export function startChild(
+  name: string,
+  args: string[],
+  whatsapp?: ReturnType<typeof whatsappLive>
+): Child {
   mkdirSync(LOGS, { recursive: true });
   const log = openSync(
     join(LOGS, `life-${name.replaceAll(" ", "-")}.log`),
@@ -174,11 +217,13 @@ export function startChild(name: string, args: string[]): Child {
   );
   const child = Bun.spawn(selfCommandOf(args), {
     env: process.env,
+    ...(whatsapp && { ipc: whatsapp.receive }),
     stderr: log,
     stdin: "ignore",
     stdout: log,
     windowsHide: true,
   });
+  if (whatsapp) child.exited.then(() => whatsapp.detached(child));
   const line = containmentLineOf(
     containOrEnd(child.pid),
     clock().toISOString()

@@ -126,8 +126,8 @@ export function sourcesAnswerOf(list, picked) {
   if (
     ticked.some(
       (x) =>
-        x.state === "connecting" ||
-        (x.id !== "google" && x.state === "waiting_on_user")
+        x.id !== "google" &&
+        (x.state === "connecting" || x.state === "waiting_on_user")
     )
   ) {
     return null;
@@ -157,6 +157,10 @@ export function stepAnswerOf(id, ctx) {
     return "Set up Life…";
   }
   switch (id) {
+    case "address":
+      return S.web && !S.web.address && !S.web.customPick
+        ? "Keep random address"
+        : "Continue";
     case "ai":
       return S.flows.ai?.done === true ? "Continue" : null;
     case "agents":
@@ -173,9 +177,6 @@ export function stepAnswerOf(id, ctx) {
     case "far":
       return farAnswerOf(ctx);
     case "langs":
-      if (S.speechProgress) {
-        return null;
-      }
       if (S.computer?.speech && S.speechChoice !== "mai") {
         if (S.saveWhy) {
           return "Try again";
@@ -189,7 +190,11 @@ export function stepAnswerOf(id, ctx) {
       }
       return S.voiceKeySet ? "Use cloud transcription" : null;
     case "sources":
-      return sourcesAnswerOf(sources(), S.picked);
+      const label = sourcesAnswerOf(sources(), S.picked);
+      return label === "Skip for now" &&
+        S.settings?.sources?.includes("whatsapp")
+        ? "Continue"
+        : label;
     case "you":
       return S.name.trim() && !invalidPhone(S.phone) ? "That’s me" : null;
     default:
@@ -241,6 +246,14 @@ export const clock = (since) =>
  * line in place, so a new line never redraws the block or restarts its bar. */
 export const progressBlock = (since) =>
   `<div class="tile progress" id="progress" role="status" aria-live="polite"><div class="plabel"></div><div class="bar indet"><i></i></div><div class="pmeta"><span class="ppct"></span>${clock(since)}</div></div>`;
+
+export function speechStatusOf(job) {
+  if (!job) return "";
+  if (job.state === "running") {
+    return `${progressBlock(job.since)}<div class="chips"><button class="chip" type="button" data-cancel="speech">Cancel speech setup</button></div>`;
+  }
+  return `<div class="say">${esc(job.line)}</div>${job.state === "installed" ? "" : '<button type="button" class="chip" data-cancel="retry-speech">Retry speech setup</button>'}`;
+}
 
 /** A step's failure, in the helper's own words. */
 export const whyLine = (why) =>
@@ -910,10 +923,6 @@ export function createStepsUI(ctx) {
       return `${mark()}<h2 class="q">How far back should Life read?</h2><p class="lead">Life reads in the background, newest first. You can use it from tonight.</p>${holding}<div class="opts">${cards}</div><div class="priv">Read by ${esc(aiIntegration()?.name ?? "the AI you chose")}, on your own account. Your pick is your OK: Life never asks again for this.</div>${whyLine(S.saveWhy)}`;
     },
     langs() {
-      if (S.speechProgress) {
-        S.speechSince ||= pageNow();
-        return `${mark()}<h2 class="q">Setting up speech on this PC</h2><p class="lead">This can take a while on a slow connection. You can keep this page open in the background.</p>${progressBlock(S.speechSince)}<div class="chips"><button class="chip" type="button" data-cancel="speech">Cancel</button></div>`;
-      }
       const pills = LANGS.map(
         (l) =>
           `<button type="button" class="val" data-lang="${l}" aria-pressed="${Boolean(S.langs[l])}">${l}</button>`
@@ -939,11 +948,42 @@ export function createStepsUI(ctx) {
           selected === S.computer.speech.recheck
             ? '<div class="say">Transcription is paused. Life needs to check your saved model again. If files are missing, Life will download them.</div>'
             : "";
-        const local = `${notice}<div class="say">Transcribe on this PC in ${esc(S.computer.localLanguages.join(", "))}. Other languages stay on this PC too.</div><div class="priv">${selected === S.computer.speech.model ? "Installed. Life will check it offline." : "Keep 12 GB free for setup. Life downloads the speech software and your chosen model once, then works offline."}</div><div class="chips"><button type="button" class="chip" data-skip>Skip for now</button></div>`;
+        const local = `${notice}<div class="say">Transcribe on this PC in ${esc(S.computer.localLanguages.join(", "))}. Other languages stay on this PC too.</div><div class="priv">${selected === S.computer.speech.model ? "Installed on this PC." : "Keep 12 GB free for setup. Life installs speech in the background. You can continue or close setup."}</div><div class="chips"><button type="button" class="chip" data-skip>Skip for now</button></div>`;
         const cloud = `<div class="say">Life sends whole recordings to Microsoft Azure via OpenRouter.</div><div class="priv">Zero retention required. Charged by use. Vocabulary hints may include names.</div>${key}`;
         return `${mark()}<h2 class="q">Which languages are spoken around you?</h2><div class="vals">${pills}</div><p class="lead">Choose how Life transcribes recordings.</p><div class="vals">${options}</div><div class="tile">${selected === "mai" ? cloud : local}</div>${whyLine(S.saveWhy)}`;
       }
       return `${mark()}<h2 class="q">Which languages are spoken around you?</h2><p class="lead">So Life hears your day right. Tick every one, even the occasional.</p><div class="vals">${pills}</div><div class="tile"><div class="say">This build offers cloud transcription only. If you choose it, Life sends whole recordings.</div>${key}<div class="priv">Sent to Microsoft Azure via OpenRouter with zero retention required, charged by use. Vocabulary hints may include names.</div></div>${whyLine(S.saveWhy)}`;
+    },
+    address() {
+      const web = S.web;
+      const title = mark() + '<h2 class="q">Your web address</h2>';
+      if (!web)
+        return (
+          title +
+          '<p class="lead">You can continue and choose an address later from setup.</p>' +
+          whyLine(S.webMessage)
+        );
+      const current = web.address || web.name || "A random name";
+      const details = web.address
+        ? web.canChange
+          ? "You can change this random address once. The old address stays active. Changing the sign-in address may require connected apps to sign in again."
+          : "This address is reserved for this PC."
+        : "Life checks availability and reserves your choice after your iPhone proves this installation. If the name is taken, return to Web address in setup.";
+      const notice = web.pendingName
+        ? "Finishing " +
+          web.pendingName +
+          ".hostedbyme.app. Life will retry automatically."
+        : web.refused;
+      const checked = S.checkedName && S.checkedName === S.webName;
+      const choose = (!web.address || web.canChange) && !web.pendingName;
+      const action =
+        !web.address && !S.app?.phonePaired
+          ? '<button type="button" class="chip" data-web="save">Save for pairing</button>'
+          : '<button type="button" class="chip" data-web="check">Check availability</button>';
+      const field = choose
+        ? `<div class="field"><label for="web-name">Choose a name before .hostedbyme.app</label><input id="web-name" maxlength="30" autocomplete="off" spellcheck="false" value="${esc(S.webName)}"></div><div class="chips">${action}${checked ? `<button type="button" class="chip" data-web="use">${web.address ? "Change address once" : "Use this name"}</button>` : ""}${web.customPick ? '<button type="button" class="chip" data-web="random">Use a random name</button>' : ""}</div>`
+        : "";
+      return `${title}<p class="lead">${esc(current)}</p><div class="tile"><div class="say">${details}</div><div class="priv">Names appear in public certificate logs. Checking sends the name to Life’s relay. A separate connector address stays unchanged.</div>${field}<div role="status" class="say">${esc(S.webMessage || notice || web.renewFailed || "")}</div></div>`;
     },
     pair() {
       if (S.app?.started !== true) {
@@ -992,7 +1032,7 @@ export function createStepsUI(ctx) {
         S.app?.phonePaired === true
           ? "<li>Record a voice note, or ask Life a question.</li><li>Your requests and answers show up there.</li>"
           : "<li>Pair your iPhone when you’re ready: right-click the Life icon, then <b>Pair an app…</b></li>";
-      return `${mark()}<h2 class="q">Life is set up</h2><p class="lead">You can close this page. Life keeps running in the background.</p><div class="tile"><h3 class="grp">Now, on this PC</h3><ul class="checks"><li>${reading}</li>${voiceLine}<li>First results take a while, often a few hours. They grow overnight.</li></ul></div><div class="tile"><h3 class="grp">Where Life lives</h3><ul class="checks"><li>The <b>L</b> icon in the taskbar, by the clock (it may be under the ^ arrow).</li><li>Right-click it for <b>Set up Life…</b>, <b>Pair an app…</b> and <b>Quit Life</b>.</li></ul></div><div class="tile"><h3 class="grp">Next, on your iPhone</h3><ul class="checks">${phone}</ul></div><div class="chips"><button type="button" class="chip" data-review>Review setup</button></div><div class="say closed" hidden id="closed">Your browser kept this tab open. You can close it now.</div>`;
+      return `${mark()}<h2 class="q">Life is set up</h2><p class="lead">You can close this page. Life keeps running in the background.</p><div class="tile"><h3 class="grp">Now, on this PC</h3><ul class="checks"><li>${reading}</li>${voiceLine}<li>First results take a while, often a few hours. They grow overnight.</li></ul></div><div class="tile"><h3 class="grp">Where Life lives</h3><ul class="checks"><li>The <b>L</b> icon in the taskbar, by the clock (it may be under the ^ arrow).</li><li>Right-click it for <b>Set up Life…</b>, <b>Pair an app…</b> and <b>Quit Life</b>.</li></ul></div><div class="tile"><h3 class="grp">Next, on your iPhone</h3><ul class="checks">${phone}</ul></div><div class="chips"><button type="button" class="chip" data-web="open">Web address</button><button type="button" class="chip" data-review>Review setup</button></div><div class="say closed" hidden id="closed">Your browser kept this tab open. You can close it now.</div>`;
     },
     sources() {
       const list = sources();

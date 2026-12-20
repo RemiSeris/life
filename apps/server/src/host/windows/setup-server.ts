@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 
+import { AddressLabel } from "@life/web-relay/wire";
 import { Hono } from "hono";
 import { renderSVG } from "uqr";
 
@@ -26,8 +27,12 @@ import setupHtml from "./setup/index.html" with { type: "file" };
 import setupRunJs from "./setup/setup-run.js" with { type: "file" };
 import setupStateJs from "./setup/setup-state.js" with { type: "file" };
 import setupStepsJs from "./setup/setup-steps.js" with { type: "file" };
+import setupWhatsappJs from "./setup/setup-whatsapp.js" with { type: "file" };
 import setupJs from "./setup/setup.js" with { type: "file" };
+import { speechInstallation } from "./speech-installation";
 import { hasSpeechBundle, isSpeechModel } from "./speech-windows";
+import { importWhatsappUpload } from "./whatsapp-import";
+import type { whatsappLive } from "./whatsapp-live";
 
 import tokensCss from "../../../../../assets/brand/tokens.css" with { type: "file" };
 import setupCss from "./setup/setup.css" with { type: "file" };
@@ -47,6 +52,10 @@ const PAGE = setupHtml as unknown as string;
 const STATIC: Record<string, { file: string; type: string }> = {
   "/": { file: PAGE, type: "text/html; charset=utf-8" },
   "/DMSans.ttf": { file: dmSans, type: "font/ttf" },
+  "/setup-whatsapp.js": {
+    file: setupWhatsappJs,
+    type: "text/javascript; charset=utf-8",
+  },
   "/setup-run.js": { file: setupRunJs, type: "text/javascript; charset=utf-8" },
   "/setup-state.js": {
     file: setupStateJs,
@@ -166,12 +175,28 @@ export function isSetupCommand(
   bundled = hasSpeechBundle
 ): boolean {
   const [command = "", ...rest] = args;
+  if (command === "web-address") {
+    const [op, name] = rest;
+    return (
+      (rest.length === 1 && (op === "status" || op === "pick")) ||
+      (rest.length === 2 &&
+        (op === "pick" || op === "check" || op === "change") &&
+        AddressLabel.safeParse(name).success)
+    );
+  }
   const words = args.join(" ");
   if (
     WHOLE_COMMANDS.has(words) ||
     (rest.length === 0 && NO_ARGUMENT_COMMANDS.has(command))
   ) {
     return true;
+  }
+  if (command === "cancel-speech" || command === "retry-speech") {
+    return (
+      rest.length === 1 &&
+      typeof rest[0] === "string" &&
+      /^[a-f0-9-]{36}$/.test(rest[0])
+    );
   }
   if (command === "install-speech") {
     return rest.length === 1 && isSpeechModel(rest[0]) && bundled();
@@ -271,7 +296,10 @@ async function runStreamedCommand(opts: {
   signal: AbortSignal;
 }): Promise<void> {
   const reported = opts.reporter.command(opts.args);
-  const isReadOnly = READ_ONLY_COMMANDS.has(opts.args.join(" "));
+  const isReadOnly =
+    READ_ONLY_COMMANDS.has(opts.args.join(" ")) ||
+    (opts.args[0] === "web-address" &&
+      (opts.args[1] === "status" || opts.args[1] === "check"));
   let ended: Awaited<ReturnType<SetupRunner>> = { code: -1 };
   try {
     ended = await opts.run(
@@ -338,6 +366,7 @@ async function runSetupCommand(
   req: Request,
   run: SetupRunner,
   port: number,
+  speech: ReturnType<typeof speechInstallation>,
   reporter: SetupReporter,
   onMutate?: () => void
 ): Promise<Response> {
@@ -351,6 +380,17 @@ async function runSetupCommand(
   const args = Array.isArray(asked.args) ? (asked.args as string[]) : [];
   if (!isSetupCommand(args)) {
     return text("not a setup command", 403);
+  }
+  if (
+    args[0] === "install-speech" ||
+    args[0] === "cancel-speech" ||
+    args[0] === "retry-speech"
+  ) {
+    const error = speech.command(args[0], args[1]!);
+    return text(error ? `error: ${error}\nexit: 1\n` : "exit: 0\n", 200);
+  }
+  if (args[0] === "setup-languages" && args[2] === "mai") {
+    speech.cancel();
   }
   const input = typeof asked.input === "string" ? asked.input : undefined;
   const stream = createCommandStream({
@@ -380,9 +420,11 @@ async function runSetupCommand(
 export function serveSetup(
   run: SetupRunner = runHelper,
   onMutate?: () => void,
-  reporter: SetupReporter = createSetupReporter()
+  reporter: SetupReporter = createSetupReporter(),
+  whatsapp?: ReturnType<typeof whatsappLive>
 ): SetupServer {
   const key = keyRefusal();
+  const speech = speechInstallation(run, reporter, onMutate);
   // The port the system chose, known once the listener has it: every request comes after that.
   let port = 0;
   const app = new Hono()
@@ -401,11 +443,38 @@ export function serveSetup(
       await next();
       return undefined;
     })
+    .get("/whatsapp", () => {
+      const { state, qr } = whatsapp?.status() ?? { state: "idle", qr: "" };
+      return Response.json(
+        { state, ...(qr && { image: renderSVG(qr) }) },
+        { headers: { "cache-control": "no-store" } }
+      );
+    })
+    .post("/whatsapp/:action", async (c) => {
+      if (!isOwnOrigin(c.req.header("origin") ?? null, port))
+        return text("not this page", 403);
+      if (!whatsapp) return text("unavailable", 503);
+      const action = c.req.param("action");
+      try {
+        if (action === "import") {
+          const result = await importWhatsappUpload(c.req.raw);
+          if (result.ok) onMutate?.();
+          return result;
+        }
+        if (!(await whatsapp.command(action)))
+          return text("not available", 409);
+        onMutate?.();
+        return new Response(null, { status: 204 });
+      } catch {
+        return text("Could not change WhatsApp settings.", 500);
+      }
+    })
     .get("/app", async () => {
       const answer = appAnswer();
       reporter.progress();
       return Response.json({
         ...answer,
+        speechJob: speech.status(),
         phonePairProblem: phonePairProblemOf(connectorOrigin(), {
           hasMacLink: await hasPhoneLink(),
           windows: true,
@@ -426,7 +495,7 @@ export function serveSetup(
       );
     })
     .post("/run", (c) =>
-      runSetupCommand(c.req.raw, run, port, reporter, onMutate)
+      runSetupCommand(c.req.raw, run, port, speech, reporter, onMutate)
     )
     // The page reached a step: reported while setup is unfinished and `reporting.setup` is on (`setup-reporting.ts`).
     .post("/event", async (c) => {
@@ -451,7 +520,10 @@ export function serveSetup(
   port = server.port ?? 0;
   const url = `http://127.0.0.1:${port}/#${localKey()}`;
   return {
-    close: () => server.stop(true),
+    close: () => {
+      speech.cancel();
+      return server.stop(true);
+    },
     open: (step) => openInBrowser(setupPageUrlOf(url, step)),
     url,
   };

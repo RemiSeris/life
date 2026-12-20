@@ -30,15 +30,39 @@ If sign-in stalls, choose **Cancel** and **Try again**. After a failed attempt y
 scan the QR with Life on your phone. The code expires after five minutes. Choose **Pair an app…** for
 a new one. A build without the encrypted link needs a reachable HTTPS connector address.
 
-Google sign-in requires the desktop registration in your build or [your own client](google.md).
-Apple desktop sources and live messaging bridges are unavailable on Windows.
+## Choose what Life reads
+
+Google is optional. If you change your mind, go back to Life and choose **Cancel** or the back arrow.
+Choose **Skip for now** to continue. Cancelling a second sign-in keeps your existing account.
+Google requires the desktop registration in your build or [your own client](google.md).
+
+Under **WhatsApp**, choose either or both options.
+
+* **Link WhatsApp** reads new text messages. On your phone, open WhatsApp, choose **Linked devices**,
+  then **Link a device**, and scan the WhatsApp code on this PC. Use **Pause** to stop reading or
+  **Unlink** to remove the device. If removal fails, remove it in WhatsApp on your phone.
+* **Import chat** saves an exported conversation without linking. In WhatsApp, export the chat without
+  media. Unzip it and select the .txt file (up to 8 MiB). Reimporting the same file is safe.
+  Use the same name in Life and WhatsApp so Life recognizes your messages in the export.
+  A live message can also appear in an export when Life cannot reliably match the two.
+
+The Windows link doesn't send messages or mark them read. It doesn't load old conversations, attachments
+or calls. Pausing or unlinking keeps the archive. To revisit these options, choose **Set up Life…**
+in the tray and **Review setup**. Apple desktop sources and live messaging bridges are unavailable on Windows.
+
+## Choose a web address
+
+Keep the random address or save a name before pairing. Life checks availability after phone verification.
+To replace a random address once, open **Web address** in setup. The original address stays active.
+Names appear in public certificate logs. Connected apps may need to sign in again.
 
 ## Transcription
 
 Release builds include local speech. Open **Languages** and select **Parakeet Ultra** or **Parakeet v3**.
-Choose **Install on this PC** with an internet connection and 12 GB free. Life downloads the software and
-the model, then tests a sample recording offline. Leave setup open until it finishes. You can cancel or retry.
-Reopen Languages to switch. Life checks a saved model offline before using it again. A failed switch
+Choose **Install on this PC** with an internet connection and 12 GB free. Keep going or close the page.
+Life downloads the software and model in the background, then checks the files and runtime offline.
+Reopen setup from the tray to see progress, cancel or retry. Reopen Languages to switch.
+Life reuses a verified installation when its files and build still match. A failed switch
 keeps the previous working local model and never selects cloud transcription for you.
 If an update requires a new check, Life opens Languages with your model selected. Choose **Check this model**
 to resume transcription. Life reuses the saved files and downloads any missing software or weights.

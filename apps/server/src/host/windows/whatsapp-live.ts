@@ -1,0 +1,301 @@
+import { dirname, join } from "node:path";
+
+import { MIN, SECOND } from "../../core/clock";
+import { readJson, writeJson } from "../../core/files";
+import { linesFrom } from "../../core/line-stream";
+import { MACHINE_DIR } from "../../core/platform";
+import { isObject, settings } from "../../core/settings";
+import { appendLinkedWhatsapp } from "../../sources/whatsapp/whatsapp-linked";
+import { enableWhatsapp } from "../setup/connect-whatsapp";
+
+// The supervisor holds the QR only in memory. The archive owns the device and is the only writer.
+// Privacy: the helper talks only to WhatsApp, as a linked device. Pause stops it. Unlink logs out.
+const session = join(MACHINE_DIR, "whatsapp-link");
+const choice = join(session, "live.json");
+const enabled = () => settings().sources.includes("whatsapp");
+type Mode = "sync" | "link" | "unlink" | "pause";
+type State =
+  | "idle"
+  | "starting"
+  | "connected"
+  | "retrying"
+  | "failed"
+  | "paused"
+  | "unlinking"
+  | "unlink-failed"
+  | "qr";
+type Request = { mode: Mode; id: number };
+type Peer = { send: (msg: Request) => void };
+
+export function whatsappLive(
+  file = choice,
+  on = enabled,
+  enable = enableWhatsapp
+) {
+  let peer: Peer | undefined;
+  let id = 0;
+  let busy = false;
+  let qr = "";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const saved = readJson<string>(file);
+  let mode: Mode = saved === "sync" && on() ? "sync" : "pause";
+  let state: State =
+    mode === "sync"
+      ? "starting"
+      : saved === "paused" || saved === "sync"
+        ? "paused"
+        : "idle";
+  function send() {
+    try {
+      peer?.send({ id: ++id, mode });
+    } catch {
+      peer = undefined;
+    }
+  }
+  function stop(next: State) {
+    clearTimeout(timer);
+    mode = "pause";
+    qr = "";
+    state = next;
+    send();
+  }
+  function start(next: Mode) {
+    clearTimeout(timer);
+    mode = next;
+    qr = "";
+    state = next === "unlink" ? "unlinking" : "starting";
+    timer = setTimeout(
+      () => stop(next === "unlink" ? "unlink-failed" : "failed"),
+      next === "link" ? 3 * MIN : MIN
+    );
+    timer.unref();
+    send();
+  }
+  function receive(value: unknown, child: Peer) {
+    try {
+      handle(value, child);
+    } catch {
+      stop("failed");
+    }
+  }
+  function handle(value: unknown, child: Peer) {
+    if (!isObject(value)) return;
+    if (value.type === "ready") {
+      peer = child;
+      if (mode !== "pause" && mode !== "unlink" && !on()) {
+        writeJson(file, "paused");
+        stop("paused");
+      } else {
+        send();
+      }
+      return;
+    }
+    if (child !== peer || value.id !== id || mode === "pause") return;
+    qr = "";
+    if (
+      value.type === "qr" &&
+      mode === "link" &&
+      typeof value.code === "string" &&
+      value.code.length <= 2048
+    ) {
+      state = "qr";
+      qr = value.code;
+    } else if (value.type === "connected" && mode !== "unlink" && on()) {
+      clearTimeout(timer);
+      mode = "sync";
+      writeJson(file, "sync");
+      state = "connected";
+    } else if (value.type === "unlinked") {
+      writeJson(file, "off");
+      stop(mode === "unlink" ? "idle" : "failed");
+    } else if (value.type === "error") {
+      if (mode === "sync") {
+        clearTimeout(timer);
+        state = "retrying";
+      } else if (mode === "link" && value.reason === "already-linked") {
+        start("sync");
+      } else {
+        stop(mode === "unlink" ? "unlink-failed" : "failed");
+      }
+    }
+  }
+  return {
+    receive,
+    detached(child: Peer) {
+      if (peer !== child) return;
+      peer = undefined;
+      qr = "";
+      if (mode === "sync") state = "retrying";
+      if (mode === "link") state = "starting";
+    },
+    status: () => ({ state, qr }),
+    async command(action: string) {
+      if (busy) return false;
+      busy = true;
+      try {
+        if (action === "link" || action === "sync") {
+          if (
+            !["idle", "failed", "paused", "retrying", "unlink-failed"].includes(
+              state
+            )
+          )
+            return false;
+          await enable();
+          start(action);
+        } else if (action === "pause" || action === "cancel") {
+          if (action === "cancel" && mode !== "link") return false;
+          writeJson(file, action === "cancel" ? "off" : "paused");
+          stop(action === "cancel" ? "idle" : "paused");
+        } else if (action === "unlink") {
+          writeJson(file, "paused");
+          start("unlink");
+        } else return false;
+        return true;
+      } finally {
+        busy = false;
+      }
+    },
+  };
+}
+
+type Reader = (
+  mode: Exclude<Mode, "pause">,
+  signal: AbortSignal,
+  emit: (value: unknown) => Promise<boolean | undefined>
+) => Promise<void>;
+const readDevice: Reader = async (mode, signal, emit) => {
+  const child = Bun.spawn(
+    [join(dirname(process.execPath), "whatsapp-link.exe"), mode, session],
+    {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "ignore",
+      windowsHide: true,
+    }
+  );
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    child.stdin.end();
+  };
+  signal.addEventListener("abort", stop, { once: true });
+  try {
+    for await (const line of linesFrom(child.stdout)) {
+      // Drain buffered messages even after stop. The helper confirms delivery only after our reply.
+      if (line.length > 1024 * 1024) throw new Error("Invalid device event");
+      const saved = await emit(JSON.parse(line));
+      if (!stopped && saved !== undefined) {
+        child.stdin.write(saved ? "1" : "0");
+        await child.stdin.flush();
+        if (!saved) stop();
+      }
+    }
+  } finally {
+    signal.removeEventListener("abort", stop);
+    stop();
+    await child.exited;
+  }
+};
+
+// Serial handoff: the next helper cannot open the device store until the previous one has exited.
+export function whatsappReader(
+  reply: (message: object) => void,
+  arrived: () => void,
+  read = readDevice,
+  on = enabled,
+  append = appendLinkedWhatsapp
+) {
+  let active: AbortController | undefined;
+  let previous = Promise.resolve();
+  let retry: ReturnType<typeof setTimeout> | undefined;
+  function run(request: Request, delay = 5 * SECOND) {
+    clearTimeout(retry);
+    active?.abort();
+    const { id, mode } = request;
+    if (mode === "pause") return;
+    const controller = new AbortController();
+    active = controller;
+    const { signal } = controller;
+    previous = previous.then(async () => {
+      if (signal.aborted || (mode !== "unlink" && !on())) return;
+      let reason = "";
+      let connected = mode === "sync";
+      let loggedOut = false;
+      try {
+        await read(mode, signal, async (value) => {
+          if (!isObject(value)) return;
+          if (value.type === "message") {
+            if (mode === "unlink" || !on()) return false;
+            for (const delay of [0, 50, 250]) {
+              if (delay) await Bun.sleep(delay);
+              try {
+                if (append(value)) arrived();
+                return true; // also a replay of an already stored ID
+              } catch {
+                // Retry a busy archive without logging private text or acknowledging the line.
+              }
+            }
+            return false;
+          }
+          if (signal.aborted) return;
+          if (value.type === "unlinked") {
+            loggedOut = true;
+            reply({ id, type: "unlinked" });
+          } else if (value.type === "connected" && mode !== "unlink") {
+            connected = true;
+            delay = 5 * SECOND;
+            reply({ id, type: "connected" });
+          } else if (value.type === "qr" && mode === "link") {
+            reply({ id, type: "qr", code: value.code });
+          } else if (
+            value.type === "error" &&
+            value.reason === "already-linked"
+          ) {
+            reason = "already-linked";
+          }
+          return undefined;
+        });
+      } catch {
+        // Never forward helper output, device details or private text as an error.
+      }
+      if (signal.aborted || loggedOut) return;
+      reply({ id, type: "error", reason });
+      if (connected && on()) {
+        retry = setTimeout(
+          () => run({ id, mode: "sync" }, Math.min(2 * delay, MIN)),
+          delay
+        );
+      }
+    });
+  }
+  return {
+    request(value: unknown) {
+      if (!isObject(value) || typeof value.id !== "number") return;
+      const { id, mode } = value;
+      if (
+        mode === "sync" ||
+        mode === "unlink" ||
+        mode === "link" ||
+        mode === "pause"
+      )
+        run({ id, mode });
+    },
+    close() {
+      clearTimeout(retry);
+      active?.abort();
+      return previous;
+    },
+  };
+}
+
+export function listenForWhatsapp(arrived: () => void) {
+  if (!process.send) return;
+  const reader = whatsappReader((msg) => process.send?.(msg), arrived);
+  process.on("message", reader.request);
+  process.send({ type: "ready" });
+  return () => {
+    process.off("message", reader.request);
+    return reader.close();
+  };
+}
