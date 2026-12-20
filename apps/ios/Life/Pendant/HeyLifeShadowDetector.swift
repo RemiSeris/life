@@ -1,6 +1,7 @@
 import AudioPipeline
 import Capture
 import CaptureTypes
+import CryptoKit
 import Darwin
 import Foundation
 import LiveKitWakeWord
@@ -17,6 +18,7 @@ nonisolated private struct GateState: Sendable {
     var droppedPages = 0
     var pairingGeneration: UInt64 = 0
     var syncedThreshold: Float?
+    var loadedModelSha: String?
     var onWakeCandidate: (@Sendable (_ start: Date, _ end: Date) -> Void)?
     var active: Bool { isEnabled && isConnected }
 }
@@ -25,6 +27,7 @@ nonisolated private struct CachedMeta: Codable, Sendable {
     var sha256: String
     var threshold: Float
     var name: String
+    var file: String?
 }
 
 /// I03 shadow-mode wake-word detector on live Limitless Pendant pages.
@@ -46,19 +49,32 @@ final class HeyLifeShadowDetector {
         worker.gate.withLock { $0.onWakeCandidate = handler }
     }
 
-    /// Updates the `voice.heyLife` switch state, optional synced threshold, and server client. Must be called on MainActor.
-    func setEnabled(_ enabled: Bool, threshold: Float? = nil, client: ServerClient?) {
+    /// Updates the `voice.heyLife` switch state, optional synced threshold, optional active model SHA, and server client.
+    /// Must be called on MainActor.
+    func setEnabled(
+        _ enabled: Bool, threshold: Float? = nil, modelSha: String? = nil, client: ServerClient?
+    ) {
         let validThreshold = threshold.flatMap { $0.isFinite && (0.5...0.99).contains($0) ? $0 : nil }
-        let transition = worker.gate.withLock { state -> (wasActive: Bool, nowActive: Bool, isLoaded: Bool) in
+        let normalizedSha = modelSha?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetSha = (normalizedSha?.isEmpty == false) ? normalizedSha : nil
+        let transition = worker.gate.withLock {
+            state -> (wasActive: Bool, nowActive: Bool, isLoaded: Bool, loadedSha: String?) in
             let was = state.active
             state.isEnabled = enabled
             if let validThreshold {
                 state.syncedThreshold = validThreshold
             }
-            return (was, state.active, state.isLoaded)
+            return (was, state.active, state.isLoaded, state.loadedModelSha)
         }
         if transition.nowActive, transition.wasActive, transition.isLoaded {
-            if let validThreshold {
+            if let targetSha, targetSha != transition.loadedSha, syncTask == nil, client != nil {
+                syncTask = Task { [weak self] in
+                    await self?.prepareAndLoad(client: client, isHotSwap: true, expectedTargetSha: targetSha)
+                    if !Task.isCancelled {
+                        self?.syncTask = nil
+                    }
+                }
+            } else if let validThreshold {
                 Task(priority: .utility) { [weak worker] in
                     await worker?.updateThreshold(validThreshold)
                 }
@@ -106,6 +122,7 @@ final class HeyLifeShadowDetector {
             $0.isEnabled = false
             $0.isLoaded = false
             $0.syncedThreshold = nil
+            $0.loadedModelSha = nil
             $0.pairingGeneration &+= 1
         }
         Task(priority: .utility) { [weak worker] in
@@ -126,14 +143,19 @@ final class HeyLifeShadowDetector {
         } else if !nowActive && wasActive {
             syncTask?.cancel()
             syncTask = nil
-            worker.gate.withLock { $0.isLoaded = false }
+            worker.gate.withLock {
+                $0.isLoaded = false
+                $0.loadedModelSha = nil
+            }
             Task(priority: .utility) { [weak worker] in
                 await worker?.unload(reason: reason)
             }
         }
     }
 
-    private func prepareAndLoad(client: ServerClient?) async {
+    private func prepareAndLoad(
+        client: ServerClient?, isHotSwap: Bool = false, expectedTargetSha: String? = nil
+    ) async {
         let generation = worker.gate.withLock { $0.pairingGeneration }
         let existing = await worker.readCachedMeta()
         var downloaded: (data: Data, meta: CachedMeta)?
@@ -141,7 +163,7 @@ final class HeyLifeShadowDetector {
             do {
                 switch try await client.downloadWakeModel(ifNoneMatch: existing?.sha256) {
                 case .downloaded(let data, let sha256, let threshold, let name):
-                    downloaded = (data, CachedMeta(sha256: sha256, threshold: threshold, name: name))
+                    downloaded = (data, CachedMeta(sha256: sha256, threshold: threshold, name: name, file: nil))
                 case .notModified, .notFound:
                     break
                 }
@@ -153,7 +175,11 @@ final class HeyLifeShadowDetector {
         }
         guard !Task.isCancelled else { return }
         guard worker.gate.withLock({ $0.active && $0.pairingGeneration == generation }) else { return }
-        await worker.commitAndLoad(downloaded: downloaded, generation: generation)
+        await worker.commitAndLoad(
+            downloaded: downloaded,
+            generation: generation,
+            isHotSwap: isHotSwap,
+            expectedTargetSha: expectedTargetSha)
     }
 
     nonisolated private static func defaultCacheDirectory() -> URL {
@@ -178,10 +204,13 @@ private actor ShadowWorker {
 
     private var model: WakeWordModel?
     private var decoder: LiveOpusDecoder?
-    private var threshold: Float = 0.90
+    private var threshold: Float = 0.94
     private var modelName = "none"
+    private var loadedSha = ""
     private var lastPageIndex: UInt64?
     private var lastCandidateMillis: Int64?
+    private var windowStartMillis: Int64?
+    private var windowEndMillis: Int64?
     private var pagesProcessed = 0
     private var candidatesFound = 0
     private var totalWorkMillis: Double = 0
@@ -202,22 +231,79 @@ private actor ShadowWorker {
         }
     }
 
-    func commitAndLoad(downloaded: (data: Data, meta: CachedMeta)?, generation: UInt64) {
+    func commitAndLoad(
+        downloaded: (data: Data, meta: CachedMeta)?,
+        generation: UInt64,
+        isHotSwap: Bool = false,
+        expectedTargetSha: String? = nil
+    ) {
         guard !Task.isCancelled else { return }
         guard gate.withLock({ $0.active && $0.pairingGeneration == generation }) else { return }
         if let downloaded {
-            do {
-                try saveCachedModel(data: downloaded.data, meta: downloaded.meta)
-            } catch {
-                appEvent("hey_life.shadow.sync_failed", ["error": String(describing: error)])
+            let actualSha = Self.sha256Hex(downloaded.data)
+            let expectedSha = Self.shaPrefix(of: downloaded.meta.sha256)
+            guard expectedSha.count == 64, actualSha == expectedSha else {
+                appEvent(
+                    "hey_life.shadow.hot_swap_failed",
+                    ["reason": "sha_mismatch", "expected": expectedSha, "actual": actualSha])
                 return
             }
+            if let expectedTargetSha, actualSha != expectedTargetSha {
+                appEvent(
+                    "hey_life.shadow.hot_swap_failed",
+                    ["reason": "target_sha_mismatch", "expected": expectedTargetSha, "actual": actualSha])
+                return
+            }
+            // Write content-addressed candidate file, load + smoke-test it, then atomically flip meta.json.
+            let candidateFile = "model-\(actualSha).onnx"
+            let candidateURL = cacheDirectory.appendingPathComponent(candidateFile)
+            var committed = false
+            defer {
+                if !committed, candidateURL != currentModelFileURL(for: readCachedMeta()) {
+                    try? FileManager.default.removeItem(at: candidateURL)
+                }
+            }
+            do {
+                try ensureCacheDirectory()
+                try downloaded.data.write(to: candidateURL, options: .atomic)
+                let loaded = try loadAndSmokeTest(url: candidateURL)
+                let opus = try LiveOpusDecoder()
+                guard !Task.isCancelled, gate.withLock({ $0.active && $0.pairingGeneration == generation }) else {
+                    return
+                }
+                if pagesProcessed > 0 { emitHealth() }
+                var nextMeta = downloaded.meta
+                nextMeta.file = candidateFile
+                try saveMeta(nextMeta)
+                committed = true
+                pruneUnusedModelFiles(keeping: candidateFile)
+                installLoaded(loaded, opus: opus, meta: nextMeta, sha: actualSha)
+            } catch {
+                appEvent(
+                    isHotSwap ? "hey_life.shadow.hot_swap_failed" : "hey_life.shadow.load_failed",
+                    ["error": String(describing: error)])
+                if !isHotSwap, model == nil {
+                    gate.withLock {
+                        $0.isLoaded = false
+                        $0.loadedModelSha = nil
+                    }
+                }
+            }
+            return
         }
-        guard let meta = readCachedMeta(), FileManager.default.fileExists(atPath: modelFileURL.path) else {
+        if isHotSwap, model != nil {
+            return
+        }
+        guard let meta = readCachedMeta() else {
             appEvent("hey_life.shadow.no_model")
             return
         }
-        load(url: modelFileURL, meta: meta)
+        let activeURL = currentModelFileURL(for: meta)
+        guard FileManager.default.fileExists(atPath: activeURL.path) else {
+            appEvent("hey_life.shadow.no_model")
+            return
+        }
+        load(url: activeURL, meta: meta)
     }
 
     func unload(reason: String) {
@@ -225,7 +311,10 @@ private actor ShadowWorker {
         let wasLoaded = model != nil
         model = nil
         decoder = nil
+        loadedSha = ""
         lastPageIndex = nil
+        windowStartMillis = nil
+        windowEndMillis = nil
         if wasLoaded {
             appEvent(
                 "hey_life.shadow.unloaded",
@@ -236,12 +325,12 @@ private actor ShadowWorker {
     func updateThreshold(_ next: Float) {
         guard gate.withLock({ $0.active && $0.isLoaded }) else { return }
         guard abs(next - threshold) > 0.0005 else { return }
+        // Flush the current coverage window under the old threshold before switching.
+        if pagesProcessed > 0 { emitHealth() }
         threshold = next
         if var meta = readCachedMeta() {
             meta.threshold = next
-            if let encoded = try? JSONEncoder().encode(meta) {
-                try? encoded.write(to: metaFileURL, options: .atomic)
-            }
+            try? saveMeta(meta)
         }
         appEvent(
             "hey_life.shadow.threshold_updated",
@@ -258,23 +347,35 @@ private actor ShadowWorker {
         guard let model, decoder != nil else { return }
         let started = ContinuousClock.now
         if let prev = lastPageIndex, page.pageIndex != prev + 1 {
+            // Close the prior coverage window before a discontinuity so outages never appear covered.
+            if pagesProcessed > 0 { emitHealth() }
             model.reset()
             do {
                 decoder = try LiveOpusDecoder()
             } catch {
+                gate.withLock { $0.droppedPages += 1 }
                 appEvent("hey_life.shadow.decoder_reset_failed", ["error": String(describing: error)])
             }
         }
         lastPageIndex = page.pageIndex
 
-        guard let activeDecoder = decoder else { return }
+        guard let activeDecoder = decoder else {
+            gate.withLock { $0.droppedPages += 1 }
+            return
+        }
         let pcm = activeDecoder.decodeInt16(page.packets)
-        guard !pcm.isEmpty else { return }
+        guard !pcm.isEmpty else {
+            if pagesProcessed > 0 { emitHealth() }
+            gate.withLock { $0.droppedPages += 1 }
+            return
+        }
         let score: Float
         do {
             let scores = try model.predict(pcm)
             score = scores[Self.modelKey] ?? 0
         } catch {
+            if pagesProcessed > 0 { emitHealth() }
+            gate.withLock { $0.droppedPages += 1 }
             appEvent("hey_life.shadow.predict_failed", ["error": String(describing: error)])
             return
         }
@@ -284,30 +385,40 @@ private actor ShadowWorker {
         totalWorkMillis += ms
         if ms > maxWorkMillis { maxWorkMillis = ms }
 
+        let (durationMs, mulOverflow) = Int64(page.packets.count).multipliedReportingOverflow(
+            by: DeviceKind.packetMillis)
+        let (pageEndMs, addOverflow) = page.deviceTimeMillis.addingReportingOverflow(durationMs)
+        let hasValidDeviceClock =
+            page.deviceTimeMillis > ClockModel.earliestPlausibleMillis && !mulOverflow && !addOverflow
+        if hasValidDeviceClock {
+            if windowStartMillis == nil { windowStartMillis = page.deviceTimeMillis }
+            windowEndMillis = pageEndMs
+        }
+
         let refractoryClear = lastCandidateMillis.map { page.deviceTimeMillis - $0 >= Self.refractoryMillis } ?? true
         if score >= threshold, refractoryClear {
             lastCandidateMillis = page.deviceTimeMillis
             candidatesFound += 1
+            let endDate: Date =
+                hasValidDeviceClock
+                ? Date(timeIntervalSince1970: Double(pageEndMs) / 1000.0)
+                : page.receivedAt
+            let startDate = endDate.addingTimeInterval(-Double(Self.wakeSpanMillis) / 1000.0)
+            let startMs = Int64(startDate.timeIntervalSince1970 * 1000.0)
+            let endMs = Int64(endDate.timeIntervalSince1970 * 1000.0)
             appEvent(
                 "hey_life.shadow.candidate",
                 [
                     "page": "\(page.pageIndex)",
                     "device_ms": "\(page.deviceTimeMillis)",
+                    "start_ms": "\(startMs)",
+                    "end_ms": "\(endMs)",
+                    "sha": loadedSha,
                     "score": String(format: "%.4f", score),
                     "threshold": String(format: "%.3f", threshold),
                     "ms": String(format: "%.1f", ms),
                     "rss_mb": String(format: "%.1f", Self.footprintMB()),
                 ])
-            let endDate: Date
-            let (durationMs, mulOverflow) = Int64(page.packets.count).multipliedReportingOverflow(
-                by: DeviceKind.packetMillis)
-            let (endMs, addOverflow) = page.deviceTimeMillis.addingReportingOverflow(durationMs)
-            if page.deviceTimeMillis > ClockModel.earliestPlausibleMillis, !mulOverflow, !addOverflow {
-                endDate = Date(timeIntervalSince1970: Double(endMs) / 1000.0)
-            } else {
-                endDate = page.receivedAt
-            }
-            let startDate = endDate.addingTimeInterval(-Double(Self.wakeSpanMillis) / 1000.0)
             let notify = gate.withLock { $0.active ? $0.onWakeCandidate : nil }
             notify?(startDate, endDate)
         }
@@ -316,66 +427,124 @@ private actor ShadowWorker {
         }
     }
 
+    private func loadAndSmokeTest(url: URL) throws -> WakeWordModel {
+        // CPU only: iOS forbids background GPU/ANE work and kills processes that attempt it.
+        let loaded = try WakeWordModel(
+            models: [], sampleRate: UInt32(PendantAudio.sampleRate), executionProvider: .cpu)
+        try loaded.loadModel(url: url, name: Self.modelKey)
+        // Smoke-test one 80 ms zero-PCM frame before swapping the live detector.
+        _ = try loaded.predict([Int16](repeating: 0, count: 1_280))
+        loaded.reset()
+        return loaded
+    }
+
+    private func installLoaded(_ loaded: WakeWordModel, opus: LiveOpusDecoder, meta: CachedMeta, sha: String) {
+        let beforeMB = Self.footprintMB()
+        let effectiveThreshold = gate.withLock { $0.syncedThreshold } ?? meta.threshold
+        model = loaded
+        decoder = opus
+        threshold = effectiveThreshold
+        modelName = meta.name
+        loadedSha = sha
+        lastPageIndex = nil
+        lastCandidateMillis = nil
+        windowStartMillis = nil
+        windowEndMillis = nil
+        pagesProcessed = 0
+        candidatesFound = 0
+        totalWorkMillis = 0
+        maxWorkMillis = 0
+        gate.withLock {
+            $0.isLoaded = true
+            $0.loadedModelSha = sha
+            $0.droppedPages = 0
+        }
+        let afterMB = Self.footprintMB()
+        appEvent(
+            "hey_life.shadow.loaded",
+            [
+                "model": meta.name,
+                "sha": sha,
+                "threshold": String(format: "%.3f", effectiveThreshold),
+                "rss_before_mb": String(format: "%.1f", beforeMB),
+                "rss_after_mb": String(format: "%.1f", afterMB),
+            ])
+    }
+
     private func load(url: URL, meta: CachedMeta) {
         guard gate.withLock({ $0.active }) else { return }
-        let beforeMB = Self.footprintMB()
         do {
-            // CPU only: iOS forbids background GPU/ANE work and kills processes that attempt it.
-            let loaded = try WakeWordModel(
-                models: [], sampleRate: UInt32(PendantAudio.sampleRate), executionProvider: .cpu)
-            try loaded.loadModel(url: url, name: Self.modelKey)
+            let loaded = try loadAndSmokeTest(url: url)
             let opus = try LiveOpusDecoder()
-            let effectiveThreshold = gate.withLock { $0.syncedThreshold } ?? meta.threshold
-            model = loaded
-            decoder = opus
-            threshold = effectiveThreshold
-            modelName = meta.name
-            lastPageIndex = nil
-            lastCandidateMillis = nil
-            pagesProcessed = 0
-            candidatesFound = 0
-            totalWorkMillis = 0
-            maxWorkMillis = 0
-            gate.withLock {
-                $0.isLoaded = true
-                $0.droppedPages = 0
-            }
-            let afterMB = Self.footprintMB()
-            appEvent(
-                "hey_life.shadow.loaded",
-                [
-                    "model": meta.name,
-                    "threshold": String(format: "%.3f", effectiveThreshold),
-                    "rss_before_mb": String(format: "%.1f", beforeMB),
-                    "rss_after_mb": String(format: "%.1f", afterMB),
-                ])
+            let sha = Self.shaPrefix(of: meta.sha256)
+            installLoaded(loaded, opus: opus, meta: meta, sha: sha)
         } catch {
-            gate.withLock { $0.isLoaded = false }
+            gate.withLock {
+                $0.isLoaded = false
+                $0.loadedModelSha = nil
+            }
             appEvent("hey_life.shadow.load_failed", ["error": String(describing: error)])
         }
     }
 
     private func emitHealth() {
-        let dropped = gate.withLock { $0.droppedPages }
+        let dropped = gate.withLock { state -> Int in
+            let count = state.droppedPages
+            state.droppedPages = 0
+            return count
+        }
         let avg = pagesProcessed > 0 ? totalWorkMillis / Double(pagesProcessed) : 0
         let info = ProcessInfo.processInfo
-        appEvent(
-            "hey_life.shadow.health",
-            [
-                "model": modelName,
-                "pages": "\(pagesProcessed)",
-                "dropped": "\(dropped)",
-                "candidates": "\(candidatesFound)",
-                "avg_ms": String(format: "%.1f", avg),
-                "max_ms": String(format: "%.1f", maxWorkMillis),
-                "rss_mb": String(format: "%.1f", Self.footprintMB()),
-                "thermal": "\(info.thermalState.rawValue)",
-                "low_power": info.isLowPowerModeEnabled ? "1" : "0",
-            ])
+        var fields: [String: String] = [
+            "model": modelName,
+            "sha": loadedSha,
+            "threshold": String(format: "%.3f", threshold),
+            "pages": "\(pagesProcessed)",
+            "dropped": "\(dropped)",
+            "candidates": "\(candidatesFound)",
+            "avg_ms": String(format: "%.1f", avg),
+            "max_ms": String(format: "%.1f", maxWorkMillis),
+            "rss_mb": String(format: "%.1f", Self.footprintMB()),
+            "thermal": "\(info.thermalState.rawValue)",
+            "low_power": info.isLowPowerModeEnabled ? "1" : "0",
+        ]
+        if let startMs = windowStartMillis, let endMs = windowEndMillis, endMs > startMs {
+            fields["start_ms"] = "\(startMs)"
+            fields["end_ms"] = "\(endMs)"
+        }
+        appEvent("hey_life.shadow.health", fields)
+        windowStartMillis = nil
+        windowEndMillis = nil
+        pagesProcessed = 0
+        candidatesFound = 0
+        totalWorkMillis = 0
+        maxWorkMillis = 0
     }
 
-    private var modelFileURL: URL { cacheDirectory.appendingPathComponent("model.onnx") }
+    private var legacyModelFileURL: URL { cacheDirectory.appendingPathComponent("model.onnx") }
     private var metaFileURL: URL { cacheDirectory.appendingPathComponent("meta.json") }
+
+    private func currentModelFileURL(for meta: CachedMeta?) -> URL {
+        if let file = meta?.file, !file.isEmpty {
+            return cacheDirectory.appendingPathComponent(file)
+        }
+        return legacyModelFileURL
+    }
+
+    private func saveMeta(_ meta: CachedMeta) throws {
+        try ensureCacheDirectory()
+        let encoded = try JSONEncoder().encode(meta)
+        try encoded.write(to: metaFileURL, options: .atomic)
+    }
+
+    private func pruneUnusedModelFiles(keeping activeFile: String) {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: cacheDirectory.path) else {
+            return
+        }
+        for name in entries where name.hasSuffix(".onnx") && name != activeFile {
+            try? FileManager.default.removeItem(at: cacheDirectory.appendingPathComponent(name))
+        }
+    }
 
     private func clearCache() {
         guard FileManager.default.fileExists(atPath: cacheDirectory.path) else { return }
@@ -386,7 +555,7 @@ private actor ShadowWorker {
         }
     }
 
-    private func saveCachedModel(data: Data, meta: CachedMeta) throws {
+    private func ensureCacheDirectory() throws {
         let fm = FileManager.default
         try fm.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
         var dir = cacheDirectory
@@ -397,9 +566,14 @@ private actor ShadowWorker {
         } catch {
             appEvent("hey_life.shadow.backup_exclude_failed", ["error": String(describing: error)])
         }
-        try data.write(to: modelFileURL, options: .atomic)
-        let encoded = try JSONEncoder().encode(meta)
-        try encoded.write(to: metaFileURL, options: .atomic)
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func shaPrefix(of etag: String) -> String {
+        etag.split(separator: ":", maxSplits: 1).first.map(String.init) ?? ""
     }
 
     /// Physical memory footprint in MB (the same metric iOS Jetsam enforces).
