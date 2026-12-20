@@ -5,7 +5,7 @@ import type { AgentStatus } from "../core/agent-lifecycle";
 import type { AgentRole } from "../core/agent-role";
 import { clock, DAY } from "../core/clock";
 import type { SelectionOption } from "../core/model-selection";
-import { optionsOf } from "../core/model-selection";
+import { optionsOf, selectionKeyOf } from "../core/model-selection";
 import { off } from "../core/outputs";
 import { pathInside } from "../core/path-inside";
 import { AGENT_SERVICE_STORE } from "../core/paths";
@@ -555,6 +555,8 @@ export function readStartFacts(
 
 /** What an agent runs on before T3 confirms it (`requireT3Selection`): an instance, a model (null: the instance's default), its options. */
 export interface AgentSelection {
+  /** A setup default must prove subscription access again before each turn. */
+  setupProvider?: "codex" | "claudeAgent" | "none";
   instanceId: string;
   model: string | null;
   options?: SelectionOption[];
@@ -620,11 +622,24 @@ export function builtInOf(instanceId?: string, choices = readAgentChoices()) {
 const selectionOfBuiltIn = (b: ReturnType<typeof builtInOf>) =>
   b && { instanceId: b.instanceId, model: b.modelId, options: b.options };
 
-/** His setting for role `role` (`roleSelections`), else his default (`defaultSelection`), else his built-in one T3 lists; none when none is. */
-const settingOf = (role?: AgentRole | null) =>
-  (role ? settings().agentService?.roleSelections?.[role] : undefined) ??
-  settings().agentService?.defaultSelection ??
-  selectionOfBuiltIn(builtInOf());
+/** A setup tap binds only T3's primary instance (its driver id). Never search across providers after that tap. */
+function settingOf(role?: AgentRole | null) {
+  const service = settings().agentService;
+  const explicit =
+    (role ? service?.roleSelections?.[role] : undefined) ??
+    service?.defaultSelection;
+  if (explicit) return explicit;
+  const provider = service?.setupProvider;
+  if (!provider) return selectionOfBuiltIn(builtInOf());
+  return provider === "none"
+    ? undefined
+    : {
+        instanceId: provider,
+        setupProvider: provider,
+        model: undefined,
+        options: undefined,
+      };
+}
 
 /**
  * What a start or a turn runs on: the instance it names (`runtime`), else its matter's scope's choice
@@ -658,6 +673,12 @@ export function selectionOf(
     builtIn?.options;
   return {
     instanceId,
+    ...(set &&
+    "setupProvider" in set &&
+    !scoped &&
+    set.instanceId === instanceId
+      ? { setupProvider: set.setupProvider }
+      : {}),
     model: model ?? builtIn?.modelId ?? null,
     ...(options ? { options } : {}),
   };
@@ -691,10 +712,39 @@ const MAIN_REASONING = "medium";
  */
 export function runSelectionOf(
   a: Pick<AgentRow, "model" | "options" | "role" | "runtime">,
-  scope?: readonly string[]
+  scope?: readonly string[],
+  standing?: { db: Database; id: string }
 ): AgentSelection {
   const own = agentSelectionOf(a, scope);
-  return a.role === "main" ? withReasoningOf(own, MAIN_REASONING) : own;
+  if (a.role !== "main") return own;
+  // A previous main session may still stand while a setup change waits for sign-in.
+  const service = settings().agentService;
+  if (
+    service?.setupProvider &&
+    !service.defaultSelection &&
+    !service.roleSelections?.main
+  ) {
+    // An explicit switch after this setting took effect wins. Never mistake the previous
+    // session, a pending switch or a rolled-back move for a new account choice.
+    const desired = selectionOf({ role: "main" });
+    const switched =
+      standing &&
+      a.runtime !== service.setupProvider &&
+      standing.db
+        .query(
+          `select 1 from move m join role_runtime_seen r on r.role = 'main'
+       where m.agent_id = ? and m.assignment_id is null and m.to_runtime = ?
+       and r.runtime = ? and m.asked_at >= r.seen_at and m.ask not like 'setting:%'
+       and m.moved_at is not null and m.failed is null limit 1`
+        )
+        .get(
+          standing.id,
+          a.runtime,
+          desired ? selectionKeyOf(desired) : "none"
+        );
+    if (!switched) own.setupProvider = service.setupProvider;
+  }
+  return withReasoningOf(own, MAIN_REASONING);
 }
 
 /** What a turn of agent `a` on work in `scope` runs on, as the price table names it (`core/prices.ts`): `<instance>:<model>`, `default` for the instance's own. */
