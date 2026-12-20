@@ -1,5 +1,7 @@
+import Darwin
 import Foundation
 import LifeAppWire
+import os
 import Testing
 @testable import LifeApp
 
@@ -58,5 +60,209 @@ internal struct HelperTests {
         #expect(closedStdinSleep.code == -1)
         #expect(!closedStdinSleep.err.isEmpty)
         #expect(elapsed < .seconds(10))
+    }
+
+    @Test("helper-stream-large-stderr")
+    internal func streamCapturesLargeStderrWithoutDeadlock() async {
+        let directory: URL = .temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let collected: OSAllocatedUnfairLock<[String]> = .init(initialState: [])
+        let started: ContinuousClock.Instant = .now
+        // Emit 256 KiB on stderr (4x macOS 64 KiB pipe buffer) interleaved with stdout lines.
+        let script: String = """
+            printf 'line-one\\n'
+            dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'e' >&2
+            printf 'line-two\\n'
+            exit 3
+            """
+        let result: HelperStream.StreamResult = await HelperStream.run(
+            executable: URL(filePath: "/bin/sh"), ["-c", script],
+            environment: ["PATH": "/usr/bin:/bin"], directory: directory
+        ) { line in
+            collected.withLock { $0.append(line) }
+        }
+        let elapsed: Duration = .now - started
+        let lines: [String] = collected.withLock { $0 }
+        #expect(elapsed < .seconds(10))
+        #expect(result.code == 3)
+        #expect(lines == ["line-one", "line-two"])
+        #expect(result.err.utf8.count == 64 * 1024)
+    }
+
+    @Test("helper-stream-early-cancel")
+    internal func streamEarlyCancellationLeavesNoChild() async {
+        let directory: URL = .temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let marker: URL = directory.appending(path: "ran.txt")
+        let task: Task<HelperStream.StreamResult, Never> = Task {
+            await withTaskCancellationHandler {
+                await HelperStream.run(
+                    executable: URL(filePath: "/bin/sh"), ["-c", "touch '\(marker.path)'; sleep 60"],
+                    environment: ["PATH": "/usr/bin:/bin"], directory: directory
+                ) { _ in
+                    // ignored
+                }
+            } onCancel: {
+                // cancellation propagates into HelperStream.run
+            }
+        }
+        task.cancel()
+        let started: ContinuousClock.Instant = .now
+        let result: HelperStream.StreamResult = await task.value
+        let elapsed: Duration = .now - started
+        #expect(elapsed < .seconds(5))
+        #expect(result.code != 0)
+    }
+
+    @Test("helper-stream-cancel-descendant")
+    internal func streamCancelKillsLeaderAndDescendantHoldingPipes() async {
+        let directory: URL = .temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pidFile: URL = directory.appending(path: "pids.txt")
+        let ready: OSAllocatedUnfairLock<Bool> = .init(initialState: false)
+        let script: String = """
+            trap '' TERM
+            sleep 60 &
+            child=$!
+            printf '%s %s\\n' "$$" "$child" > '\(pidFile.path)'
+            printf 'ready\\n'
+            wait "$child"
+            """
+        let task: Task<HelperStream.StreamResult, Never> = Task {
+            await HelperStream.run(
+                executable: URL(filePath: "/bin/sh"), ["-c", script],
+                environment: ["PATH": "/usr/bin:/bin"], directory: directory
+            ) { line in
+                if line == "ready" { ready.withLock { $0 = true } }
+            }
+        }
+        let waitStart: ContinuousClock.Instant = .now
+        while !ready.withLock({ $0 }), (ContinuousClock.now - waitStart) < .seconds(5) {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(ready.withLock { $0 })
+
+        let cancelStart: ContinuousClock.Instant = .now
+        task.cancel()
+        let result: HelperStream.StreamResult = await task.value
+        let elapsed: Duration = .now - cancelStart
+        #expect(elapsed < .seconds(5))
+        #expect(result.code != 0)
+
+        let text: String = (try? String(contentsOf: pidFile, encoding: .utf8)) ?? ""
+        let pids: [pid_t] = text.split(whereSeparator: \.isWhitespace).compactMap { pid_t($0) }
+        #expect(pids.count == 2)
+        for pid in pids {
+            let alive: Bool = kill(pid, 0) == 0
+            #expect(!alive)
+        }
+    }
+
+    @Test("helper-stream-cancel-stderr-descendant-after-leader-exit")
+    internal func streamCancelKillsStderrOnlyDescendantAfterLeaderExits() async {
+        let directory: URL = .temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pidFile: URL = directory.appending(path: "stderr-child.txt")
+        let ready: OSAllocatedUnfairLock<Bool> = .init(initialState: false)
+        // Descendant closes stdout, inherits stderr alone, and outlives the leader so HelperStream blocks on stderr EOF.
+        let script: String = """
+            (exec >/dev/null; sleep 60) &
+            child=$!
+            printf '%s\\n' "$child" > '\(pidFile.path)'
+            printf 'leader-done\\n'
+            exit 0
+            """
+        let task: Task<HelperStream.StreamResult, Never> = Task {
+            await HelperStream.run(
+                executable: URL(filePath: "/bin/sh"), ["-c", script],
+                environment: ["PATH": "/usr/bin:/bin"], directory: directory
+            ) { line in
+                if line == "leader-done" { ready.withLock { $0 = true } }
+            }
+        }
+        let waitStart: ContinuousClock.Instant = .now
+        while !ready.withLock({ $0 }), (ContinuousClock.now - waitStart) < .seconds(5) {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(ready.withLock { $0 })
+        // Give the leader a moment to finish exiting so cancellation arrives while awaiting stderr EOF.
+        try? await Task.sleep(for: .milliseconds(100))
+
+        let cancelStart: ContinuousClock.Instant = .now
+        task.cancel()
+        _ = await task.value
+        let elapsed: Duration = .now - cancelStart
+        #expect(elapsed < .seconds(5))
+
+        let text: String = (try? String(contentsOf: pidFile, encoding: .utf8)) ?? ""
+        let childPid: pid_t? = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        #expect(childPid != nil)
+        if let childPid {
+            #expect(kill(childPid, 0) != 0)
+        }
+    }
+
+    @Test("helper-stream-nested-detached-cancel")
+    internal func streamCancelAllowsHelperToEscalateDetachedGrandchildBeforeKill() async {
+        let directory: URL = .temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let pidFile: URL = directory.appending(path: "nested-pids.txt")
+        let ready: OSAllocatedUnfairLock<Bool> = .init(initialState: false)
+        // Simulates `life sign-in codex`: parent runs in HelperStream's pgroup, spawns a TERM-ignoring detached
+        // grandchild in its own session, handles SIGTERM by escalating SIGKILL to the grandchild after 250 ms, then exits.
+        let pythonScript: String = """
+            import os, signal, subprocess, sys, time
+            child = subprocess.Popen(
+                ["/bin/sh", "-c", "trap '' TERM; sleep 60"],
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            def on_term(_sig, _frame):
+                try:
+                    os.killpg(child.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                time.sleep(0.25)
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+                sys.exit(1)
+            signal.signal(signal.SIGTERM, on_term)
+            with open(sys.argv[1], "w") as handle:
+                handle.write(f"{os.getpid()} {child.pid}\\n")
+            print("ready", flush=True)
+            time.sleep(60)
+            """
+        let task: Task<HelperStream.StreamResult, Never> = Task {
+            await HelperStream.run(
+                executable: URL(filePath: "/usr/bin/python3"), ["-c", pythonScript, pidFile.path],
+                environment: ["PATH": "/usr/bin:/bin"], directory: directory
+            ) { line in
+                if line == "ready" { ready.withLock { $0 = true } }
+            }
+        }
+        let waitStart: ContinuousClock.Instant = .now
+        while !ready.withLock({ $0 }), (ContinuousClock.now - waitStart) < .seconds(5) {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(ready.withLock { $0 })
+
+        let cancelStart: ContinuousClock.Instant = .now
+        task.cancel()
+        let result: HelperStream.StreamResult = await task.value
+        let elapsed: Duration = .now - cancelStart
+        #expect(elapsed < .seconds(5))
+        #expect(result.code == 1)
+
+        let text: String = (try? String(contentsOf: pidFile, encoding: .utf8)) ?? ""
+        let pids: [pid_t] = text.split(whereSeparator: \.isWhitespace).compactMap { pid_t($0) }
+        #expect(pids.count == 2)
+        for pid in pids {
+            let alive: Bool = kill(pid, 0) == 0
+            #expect(!alive)
+        }
     }
 }
