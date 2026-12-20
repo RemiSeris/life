@@ -524,6 +524,21 @@ first.
 
 ## Setup progress
 
+In PostHog EU, group `onboarding_step_shown` by step and count distinct usage IDs. Compare the last step
+seen with `all_set`. A missing finish can also mean an offline phone, opt-out or an older build.
+Count pairing attempts separately. For computer setup use the separate setup events and ID.
+Never join the IDs of different switches.
+
+Group `voice_setup_state` by phoneBuild, step and state to separate a saved profile from enabling feedback.
+For `pendant_sync_state`, group by phoneBuild, state, audioClock and words.
+An `ahead` audioClock means the phone placed audio over one minute in the future. This can delay display
+because the computer only returns turns that have started. Even recent words can belong to older audio. The newest passage start is old after five
+minutes and ahead beyond one minute in the future. A failed read reports unavailable. An empty queue
+with old words can mean silence. Each combination is sent at most once per screen visit, even on repeated
+polls. A retry means at least one retry, and only `practice_saved` confirms a saved practice sample.
+These observations cannot prove what was said or received. Feature reports require a paired phone
+and a reachable updated host. Use the separate error fingerprints by host version for failures.
+
 For a phone with audio waiting, check the last paired heartbeat locally. Five minutes of **queued speech**
 is an amount, not the age of a stall. With Share error reports on, a fresh heartbeat crossing that threshold
 produces one PostHog EU `$exception_fingerprint` per observed backlog. `speech_upload_failing` means the phone
