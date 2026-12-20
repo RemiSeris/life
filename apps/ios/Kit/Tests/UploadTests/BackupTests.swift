@@ -145,3 +145,28 @@ private func ackState(_ fixture: ScannerFixture) async throws -> [String] {
     #expect(try await uploader.backupStatus().packs == 0)
     #expect(puts(host, "/backup/packs/").count == 3)
 }
+
+@Test func aFailedSnapshotLeavesTheNextRoundForPacksAndRemainsDue() async throws {
+    let host = "snapshot-\(UUID().uuidString).test"
+    let fixture = try ScannerFixture()
+    try await fixture.store(0..<5)
+    try Data("open".utf8).write(to: fixture.directory.appending(path: "source/packs/2.pack"))
+    let path = "/backup/source-db/pendant-1"
+    RebuildServer.hosts.withLock { $0[host, default: .init()].failures[path] = [503, 400] }
+    let uploader = try backupUploader(fixture, host: host)
+    try await uploader.backUp()
+    try await uploader.backUp()
+    #expect(puts(host, path).count == 1)
+    let pack = try #require(puts(host, "/backup/packs/").first)
+    RebuildServer.hosts.withLock { servers in
+        servers[host]?.backup = """
+            {"packs":[{"name":"1","sha256":"\(hex(pack.body))","bytes":\(pack.body.count)}]}
+            """
+    }
+    #expect(try await uploader.backupStatus().packs == 0)
+    #expect(try await uploader.backUp().count == 1)
+    #expect(try await uploader.backupStatus().snapshot == nil)
+    try await uploader.backUp()
+    #expect(puts(host, path).count == 3)
+    #expect(try await uploader.backupStatus().snapshot != nil)
+}

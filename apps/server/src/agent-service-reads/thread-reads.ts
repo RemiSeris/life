@@ -12,6 +12,23 @@ import { isAskSqlOf } from "./ask-files";
 // the agents' quiet lines. Raw rows only; the thread's shaping, its joins with memory and its wakes stay with their
 // callers (`host/owner-requests/life-thread.ts`).
 
+export const SPOKEN_KEY = /^entry_[a-f0-9]{12}$/u;
+
+/** Include entries hidden before the next cleanup tick, even outside the current page. */
+export const deletedThreadEntriesOf = (
+  db: Database,
+  gone: ReadonlySet<string>
+) =>
+  db
+    .query<{ id: number; key: string | null }, [string]>(
+      `with gone as (select value from json_each(?))
+         select id, ask_key as key from thread_entry
+         where deleted_at is not null or 'thread:' || id in gone
+           or (refs != '[]' and exists (select 1 from json_each(refs) where value in gone))
+         order by id`
+    )
+    .all(JSON.stringify([...gone]));
+
 interface OwnerAskRow {
   id: number;
   screen: string | null;
