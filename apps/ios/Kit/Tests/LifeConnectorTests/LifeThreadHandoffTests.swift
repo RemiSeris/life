@@ -72,11 +72,33 @@ private func decodeWireEntry(_ json: String) throws -> ThreadWireEntry {
     #expect(thread.hasPendingSpokenWake)
     #expect(clearedCount == 0)
 
-    // A newly arrived spoken ask clears both in-memory wake and triggers persistence cleanup.
+    // A newly arrived spoken ask clears both in-memory wake and triggers persistence cleanup,
+    // and exposes `activityID` immediately so the normal thinking indicator renders while in-flight.
     let newSpoken = try decodeWireEntry(
         #"{"id":2,"at":787924902,"askKey":"entry_abc","words":"Hey Life, weather?","handed":[],"reactions":[],"refs":[]}"#
     )
     thread.adopt([oldEntry, newSpoken])
     #expect(!thread.hasPendingSpokenWake)
     #expect(clearedCount == 1)
+    let spokenRow = try #require(thread.entries.first { $0.entry == 2 })
+    #expect(thread.activityID == spokenRow.id)
+
+    let answeredSpoken = try decodeWireEntry(
+        #"{"id":2,"at":787924902,"askKey":"entry_abc","words":"Hey Life, weather?","answer":"Sunny.","answeredAt":787924908,"handed":[],"reactions":[],"refs":[]}"#
+    )
+    thread.adopt([oldEntry, answeredSpoken])
+    #expect(thread.activityID == nil)
+
+    // An old omitted unanswered entry (> 3 days old) never shows stuck thinking or steals activityID from a fresh ask.
+    let staleOmitted = try decodeWireEntry(
+        #"{"id":90,"at":787500000,"askKey":"entry_old","words":"Stale ask","handed":[],"reactions":[],"refs":[]}"#
+    )
+    thread.adopt([staleOmitted])
+    #expect(thread.activityID == nil)
+    let freshSpoken = try decodeWireEntry(
+        #"{"id":91,"at":787924905,"askKey":"entry_fresh","words":"Fresh ask","handed":[],"reactions":[],"refs":[]}"#
+    )
+    thread.adopt([freshSpoken])
+    let freshRow = try #require(thread.entries.first { $0.entry == 91 })
+    #expect(thread.activityID == freshRow.id)
 }
