@@ -27,10 +27,10 @@ public enum Composer {
         isDictating || (isFocused && !text.isEmpty)
     }
 
-    /// Whether the words take their own full-width row over the + and the keys: once he is in the field, holds words, or
-    /// dictates (the sound meter then takes the foot row's middle).
-    public static func isStacked(isDictating: Bool, isFocused: Bool, text: String) -> Bool {
-        isDictating || isFocused || !text.isEmpty
+    /// Whether the words take their own full-width row over the + and the keys: once he is in the field, holds words,
+    /// or dictates with live preview (without preview, an empty composer stays folded in one row for the sound meter).
+    public static func isStacked(showsDictationPreview: Bool, isFocused: Bool, text: String) -> Bool {
+        showsDictationPreview || isFocused || !text.isEmpty
     }
 
     /// The predicted follow-up to offer in an empty composer when no overlay, draft edit, or dictation owns it.
