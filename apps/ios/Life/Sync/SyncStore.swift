@@ -1,6 +1,7 @@
 import AudioPipeline
 import BackgroundTasks
 import Capture
+import CaptureTypes
 import FieldDictation
 import Foundation
 import Health
@@ -59,6 +60,7 @@ final class SyncStore {
     private(set) var tokenRefused = false
     /// The server this phone is paired with (`DeviceToken.app.paired`); nil until it is.
     private(set) var server: URL?
+    var voiceChecks = VoiceProfileChecks()
     var isPaired: Bool { server != nil }
 
     @ObservationIgnored private let capture: CaptureStore
@@ -370,6 +372,7 @@ final class SyncStore {
     }
 
     private func resetPairingRead() {
+        voiceChecks.reset()
         driver = nil
         driverDeviceID = nil
         driverServerID = nil
@@ -510,7 +513,7 @@ final class SyncStore {
                         unsentSeconds: uploads.unsent / .seconds(1), failing: uploads.lastError != nil,
                         lastErrorStatus: uploads.lastErrorStatus, heardThrough: uploads.heardThrough,
                         storedThrough: uploads.storedThrough, failedJobs: failedJobs,
-                        heavyWorkAllowed: DerivedAudioWorker.deviceAllowsHeavyWork())
+                        heavyWorkAllowed: DerivedAudioWorker.allowsSpeech())
                 }
             }
         }
@@ -590,7 +593,7 @@ final class SyncStore {
             let worker = DerivedAudioWorker(
                 store: source, output: derived,
                 // Low Power Mode doesn't stop decoding the owner's audio; only real thermal pressure does.
-                canRunHeavyWork: { ![.serious, .critical].contains(ProcessInfo.processInfo.thermalState) },
+                canRunHeavyWork: DerivedAudioWorker.allowsSpeech,
                 event: appEvent)
             self.worker = worker
             driver = Driver(

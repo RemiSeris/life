@@ -44,6 +44,7 @@ struct OnboardingFlowView: View {
     @State private var pairingSince: Date?
     @State private var hasGivenUp = false
     @State private var deferredPendant: DeviceKind?
+    @State private var attemptedKind: DeviceKind?
     /// Per-step option picks (`Notifications` Focus mode, `Pendant` model).
     @State private var picks: [PhoneAccess: Int] = [:]
     /// Whether optional details are expanded on Notifications or Pendant.
@@ -78,15 +79,11 @@ struct OnboardingFlowView: View {
         // An Omi updating first is found and connected, not paired yet: pairing goes on once it is done.
         if capture.omiUpdate.holdsPairing { return .pairing }
         // A missed scan has no discovered model. Use the one selected on this screen.
-        if let help = pairingFailure?.setupHelp(for: pendantKind) { return .failed(help) }
+        if let pendantKind, let help = pairingFailure?.setupHelp(for: pendantKind) { return .failed(help) }
         return .of(
             connection: capture.shown.connection, hasCaughtUp: true, hasGivenUp: hasGivenUp,
             kind: capture.shown.deviceKind, firmwareRevision: capture.shown.firmwareRevision,
             modelNumber: capture.shown.modelNumber)
-    }
-
-    private var hasActiveOmiUpdate: Bool {
-        capture.omiUpdate.holdsPairing || capture.omiUpdate.state != .idle
     }
 
     private var pendantSetupDisplay: PendantPairing.SetupDisplay {
@@ -95,7 +92,7 @@ struct OnboardingFlowView: View {
             isAllowed: onboarding.status(.pendant) == .allowed,
             hasFailure: pairingFailure != nil,
             holdsPairing: capture.omiUpdate.holdsPairing,
-            hasActiveUpdate: hasActiveOmiUpdate)
+            hasActiveUpdate: capture.omiUpdate.isActiveAtSetup)
     }
 
     private var totalSteps: Int {
@@ -117,7 +114,7 @@ struct OnboardingFlowView: View {
         guard case .access(let access) = currentStage, let idx = permissionSteps.firstIndex(of: access) else {
             return false
         }
-        return idx > 0
+        return idx > 0 && !capture.omiUpdate.state.isRunning
     }
 
     var body: some View {
@@ -180,8 +177,12 @@ struct OnboardingFlowView: View {
             }
         }
         // Not while its firmware updates: the update bounds its own waits (`OmiUpdateRun`).
+        .onChange(of: PendantPairing.waitsForBluetooth(capture.shown.connection)) {
+            if PendantPairing.waitsForBluetooth(capture.shown.connection) { hasGivenUp = false }
+        }
         .givesUpPairing(
-            since: capture.omiUpdate.holdsPairing ? nil : pairingSince, phase: { pendantPairing },
+            since: capture.omiUpdate.holdsPairing || PendantPairing.waitsForBluetooth(capture.shown.connection)
+                ? nil : pairingSince, phase: { pendantPairing },
             hasGivenUp: $hasGivenUp
         )
         .onChange(of: currentStage, initial: true) { old, new in
@@ -189,7 +190,7 @@ struct OnboardingFlowView: View {
             onboarding.reporter.shown(new)
         }
         .onDisappear {
-            capture.omiUpdate.leaveSetup()
+            capture.leavePairing()
             flow.cancel()
             flow.cancel(.pairAdvance)
             flow.cancel(.advance)
@@ -295,15 +296,16 @@ struct OnboardingFlowView: View {
         VStack(alignment: .center, spacing: Metrics.Spacing.l) {
             if access == .pendant {
                 let display = pendantSetupDisplay
-                pendantOptionsList
+                pendantOptionsList.disabled(capture.omiUpdate.holdsPairing || inFlightAccesses.contains(.pendant))
                 pendantConfirmation
-                if display.showsPairingBox {
+                if display.showsPairingBox, let pendantKind {
                     let name = PhoneAccess.pendant.choices?.options[pick(.pendant)].title ?? "pendant"
                     PendantPairingBox(
                         name: "Your \(name)", pairing: pendantPairing, battery: nil,
                         waitsForApproval: {
                             if case .pairingPending = capture.shown.connection { true } else { false }
                         }(),
+                        checkingBluetooth: capture.shown.connection == .idle,
                         kind: pendantKind,
                         choose: choosePendant,
                         rescan: { Task { await pairPendant(skippingTried: false) } },
@@ -315,13 +317,9 @@ struct OnboardingFlowView: View {
                 if display.showsUpdateSection {
                     OmiUpdateSection(isPairing: true).appears(Motion.arrives)
                 }
-                if pick(.pendant) != PhoneAccess.noPendantIndex, pendantPairing != .paired {
-                    if pendantKind == .omi && display.showsPairingBox && pairingFailure != .firmwareTooOld {
-                        Text(
-                            "Blue doesn’t tell you which phone is connected. Try turning off Bluetooth on your old phone, then check Pendant in Life on this iPhone."
-                        )
-                        .font(.line).foregroundStyle(Palette.muted)
-                    }
+                if let pendantKind, pendantPairing != .paired,
+                    !PendantPairing.waitsForBluetooth(capture.shown.connection)
+                {
                     QuietChip(title: isExpanded ? "Hide light guide" : "Show light guide") {
                         Motion.animate(Motion.onboardingStep) {
                             if isExpanded { detailsOpen.remove(access) } else { detailsOpen.insert(access) }
@@ -409,8 +407,10 @@ struct OnboardingFlowView: View {
                 // Always a way out, even with Bluetooth refused or a scan under way.
                 ActionPill(isCompact: false, title: "Continue without pendant", state: .idle) { skipAccess(access) }
             } else if access == .pendant && !pendantSetupDisplay.showsPrimaryAction {
-                // The OmiUpdateCard above owns the primary action ("Update now" / "Check again" / "Not now").
+                // The OmiUpdateCard above owns the primary action ("Update now" / "Check again").
                 EmptyView()
+            } else if access == .pendant && pairingFailure == .bluetoothOff {
+                Text("Turn on Bluetooth in Settings › Bluetooth, then return to Life.").font(.line)
             } else if needsSettings, state == .idle {
                 ActionPill(isCompact: false, title: GlanceCopy.openSettings, action: openAppSettings)
             } else {
@@ -426,11 +426,14 @@ struct OnboardingFlowView: View {
                 }
             }
 
-            if access == .pendant && !isNoPendantSelected && !hasActiveOmiUpdate && state != .approved {
+            if access == .pendant && !isNoPendantSelected && !capture.omiUpdate.state.isRunning && state != .approved {
                 // Leaving pairing for later is different from saying there is no pendant.
-                QuietChip(title: "Continue for now", isDisabled: isTransitioning) {
+                QuietChip(
+                    title: "Cancel pairing and finish later",
+                    isDisabled: isTransitioning
+                ) {
                     deferredPendant = pendantKind
-                    capture.omiUpdate.leaveSetup()
+                    capture.leavePairing()
                     onboarding.reporter.left(.access(.pendant), isSkipped: true)
                     advance(after: .pendant)
                 }
@@ -448,7 +451,7 @@ struct OnboardingFlowView: View {
     // MARK: - Final Step: Bespoke Animated "You're all set" Finale
 
     @ViewBuilder private var pendantConfirmation: some View {
-        if !hasActiveOmiUpdate, capture.hasKnownPendant,
+        if !capture.omiUpdate.isActiveAtSetup, capture.hasKnownPendant,
             let line = PendantPairing.setupStatus(
                 capture.shown, paired: capture.knownPeripheral, kind: CaptureStore.pairedKind)
         {
@@ -577,6 +580,12 @@ struct OnboardingFlowView: View {
             return
         }
         flow.cancel(.advance)
+        if access == .pendant {
+            capture.leavePairing()
+            pairingSince = nil
+            inFlightAccesses.remove(.pendant)
+            stepStates[.pendant] = .idle
+        }
         let previous = permissionSteps[idx - 1]
         transition(to: .access(previous), direction: -1) {
             // Reset button state on the previous step so the user can freely change their choice.
@@ -605,7 +614,7 @@ struct OnboardingFlowView: View {
         // Going on without a pendant ends an Omi update's setup step and its hold, unless it runs.
         if access == .pendant {
             deferredPendant = nil
-            capture.omiUpdate.leaveSetup()
+            capture.leavePairing()
         }
         onboarding.reporter.left(.access(access), isSkipped: true)
         advance(after: access)
@@ -625,9 +634,7 @@ struct OnboardingFlowView: View {
             await onboarding.allow(access, pick: pick(access))
             if access == .pendant {
                 if onboarding.permissions.bluetooth != .off {
-                    // After a failed try, the pendant it took is skipped: with several nearby (someone else's Omi), the
-                    // next try takes another one.
-                    await pairPendant(skippingTried: hasGivenUp)
+                    await pairPendant(skippingTried: false)
                     // If Bluetooth is off/unsupported, `pendantPairing` was already `.failed` so `.onChange` won't
                     // fire; release the loading pill immediately so the user can retry or open Settings.
                     if case .failed = pendantPairing {
@@ -658,13 +665,19 @@ struct OnboardingFlowView: View {
     }
 
     /// The model he picked.
-    private var pendantKind: DeviceKind { PhoneAccess.pendantPick(pick(.pendant)) == .omi ? .omi : .limitless }
+    private var pendantKind: DeviceKind? {
+        PhoneAccess.pendantPick(pick(.pendant)).map { $0 == .omi ? .omi : .limitless }
+    }
 
     /// Looks for the model he picked, alone: an Omi and a Limitless nearby never make him choose.
     private func pairPendant(skippingTried: Bool) async {
-        let kind = pendantKind
+        guard let kind = pendantKind else { return }
+        let changed = attemptedKind != nil && kind != attemptedKind && !capture.hasKnownPendant
+        let retry =
+            !changed && !skippingTried && pairingFailure == .didNotPair ? capture.shown.connection.peripheral : nil
+        attemptedKind = kind
         hasGivenUp = false
-        await capture.discoverPendant(kind: kind, skippingTried: skippingTried, updatesFirst: true) {
+        await capture.discoverPendant(kind: kind, skippingTried: skippingTried || changed, retrying: retry) {
             pairingSince = .now
             onboarding.reporter.pairingBegan(kind)
         }
