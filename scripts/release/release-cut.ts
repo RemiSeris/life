@@ -33,6 +33,11 @@ import {
   releaseRange,
   verifiedNotes,
 } from "./release-notes";
+import {
+  enqueueTestFlightOnPublication,
+  realDeliveryIo,
+} from "./testflight-delivery";
+import { claimTestFlight } from "./testflight-state";
 
 const JSON_INDENT = 2;
 const INLINE_CHANGES_LIMIT = 40_000;
@@ -43,6 +48,7 @@ const RELEASE_PAUSE_MARKER = "paused-promotion";
 const PROMOTION_STATE_FILE = "life-promotion.json";
 
 const PendingReleaseSchema = z.strictObject({
+  awaitingTestFlight: z.boolean().optional(),
   changesFile: z.string().min(1),
   commit: z.string().min(1),
   completedAt: z.string().min(1).optional(),
@@ -82,6 +88,12 @@ interface ReleaseIo {
   launchAgent: (brief: string, title: string, role: "changelog") => string;
   mail: (subject: string, text: string) => boolean;
   now: () => string;
+  onPublished?: (published: {
+    commit: string;
+    previous: string | undefined;
+    published: string[];
+    version: string;
+  }) => Promise<void | "pending">;
   pushTag: (version: string) => {
     code: number;
     stderr: string;
@@ -170,10 +182,47 @@ const writePending = async (
   state: PendingRelease
 ): Promise<void> => {
   await mkdir(releaseDirOf(common), { recursive: true });
+  const path = pendingPathOf(common);
   await writeFile(
-    pendingPathOf(common),
+    `${path}.tmp`,
     `${JSON.stringify(state, undefined, JSON_INDENT)}\n`
   );
+  await rename(`${path}.tmp`, path);
+};
+
+const clearAwaitingTestFlight = async (
+  common: string,
+  pending: PendingRelease
+): Promise<void> => {
+  const { awaitingTestFlight: _cleared, ...rest } = pending;
+  await writePending(common, rest);
+};
+
+const triggerPublishedTestFlight = async (
+  io: Pick<ReleaseIo, "common" | "mail" | "onPublished">,
+  pending: PendingRelease,
+  published: string[]
+): Promise<void> => {
+  try {
+    if (io.onPublished !== undefined) {
+      const outcome = await io.onPublished({
+        commit: pending.commit,
+        previous: pending.previous,
+        published,
+        version: pending.version,
+      });
+      if (outcome === "pending") return;
+    }
+  } catch (error: unknown) {
+    const detail = maskCredentials(
+      error instanceof Error ? error.message : String(error)
+    );
+    io.mail(
+      `Life ${pending.version} TestFlight enqueue failed`,
+      `Release ${pending.version} published, but enqueueing TestFlight delivery failed: ${detail}`
+    );
+  }
+  await clearAwaitingTestFlight(io.common, pending);
 };
 
 const readReleasePauseMarker = async (
@@ -246,40 +295,19 @@ const assertNoOutstandingRelease = async (
   }
 };
 
-/** Only a published release or a confirmed failed job ends a release-owned pause automatically. */
-const resumePromotionIfPublished = async (
-  io: Pick<
-    ReleaseIo,
-    "common" | "mail" | "now" | "readPublished" | "readReleaseRun"
-  >
+const handleUnpublishedRun = async (
+  io: Pick<ReleaseIo, "common" | "mail" | "now">,
+  args: {
+    activeMarker: z.infer<typeof ReleasePauseMarkerSchema> | undefined;
+    run: ReleaseWorkflowRun;
+    version: string;
+  }
 ): Promise<ResumeResult | undefined> => {
-  const marker = await readReleasePauseMarker(io.common);
-  if (marker === undefined) {
-    return undefined;
-  }
-  if (!(await Bun.file(promotionPausedPathOf(io.common)).exists())) {
-    await rm(releasePauseMarkerPathOf(io.common), { force: true });
-    return undefined;
-  }
-  const { version } = marker;
-  let run: ReleaseWorkflowRun | undefined;
-  let isPublished: boolean;
-  try {
-    isPublished = io.readPublished().includes(version);
-    run = isPublished ? undefined : io.readReleaseRun(version);
-  } catch {
-    return undefined;
-  }
-  if (isPublished) {
-    await clearReleasePause(io.common);
-    return { outcome: "published", version };
-  }
-  if (!run) {
-    return undefined;
-  }
+  const { activeMarker, run, version } = args;
   if (!run.isFailed) {
     if (
-      marker.notifiedAttempt !== run.attempt &&
+      activeMarker !== undefined &&
+      activeMarker.notifiedAttempt !== run.attempt &&
       Date.parse(io.now()) - Date.parse(run.updatedAt) >= RERUN_GRACE_MS &&
       io.mail(
         `Life ${version} is still paused`,
@@ -287,10 +315,14 @@ const resumePromotionIfPublished = async (
       )
     ) {
       await writeReleasePauseMarker(io.common, {
-        version,
         notifiedAttempt: run.attempt,
+        version,
       });
     }
+    return undefined;
+  }
+  // A failed job can be rerun on this exact tag. Keep watching for publication.
+  if (activeMarker === undefined) {
     return undefined;
   }
   await clearReleasePause(io.common);
@@ -299,6 +331,78 @@ const resumePromotionIfPublished = async (
     `Release ${version} workflow failed without publishing (${run.url}). Promotion has resumed.`
   );
   return { outcome: "unpublished", version };
+};
+
+const readPublicationWatch = async (
+  common: string
+): Promise<
+  | {
+      activeMarker: z.infer<typeof ReleasePauseMarkerSchema> | undefined;
+      awaitingTf: PendingRelease | undefined;
+      version: string;
+    }
+  | undefined
+> => {
+  const marker = await readReleasePauseMarker(common);
+  const pending = await readPending(common);
+  const awaitingTf =
+    pending?.completedAt !== undefined && pending.awaitingTestFlight === true
+      ? pending
+      : undefined;
+  const hasPauseFile =
+    marker !== undefined &&
+    (await Bun.file(promotionPausedPathOf(common)).exists());
+  if (marker !== undefined && !hasPauseFile) {
+    await rm(releasePauseMarkerPathOf(common), { force: true });
+  }
+  const activeMarker = hasPauseFile ? marker : undefined;
+  const version = activeMarker?.version ?? awaitingTf?.version;
+  return version === undefined
+    ? undefined
+    : { activeMarker, awaitingTf, version };
+};
+
+/** Only a published release or a confirmed failed job ends a release-owned pause automatically. */
+const resumePromotionIfPublished = async (
+  io: Pick<
+    ReleaseIo,
+    | "common"
+    | "mail"
+    | "now"
+    | "onPublished"
+    | "readPublished"
+    | "readReleaseRun"
+  >
+): Promise<ResumeResult | undefined> => {
+  const watch = await readPublicationWatch(io.common);
+  if (watch === undefined) {
+    return undefined;
+  }
+  const { activeMarker, awaitingTf, version } = watch;
+  let published: string[];
+  let run: ReleaseWorkflowRun | undefined;
+  let isPublished: boolean;
+  try {
+    published = io.readPublished();
+    isPublished = published.includes(version);
+    run = isPublished ? undefined : io.readReleaseRun(version);
+  } catch {
+    return undefined;
+  }
+  if (isPublished) {
+    if (activeMarker !== undefined) {
+      await clearReleasePause(io.common);
+    }
+    if (awaitingTf?.version === version) {
+      await triggerPublishedTestFlight(io, awaitingTf, published);
+    }
+    return activeMarker === undefined
+      ? undefined
+      : { outcome: "published", version };
+  }
+  return run === undefined
+    ? undefined
+    : handleUnpublishedRun(io, { activeMarker, run, version });
 };
 
 const scrubReleaseText = async (
@@ -595,6 +699,7 @@ const finishRelease = async (
   pauseStatus: PauseStatus
 ): Promise<CompleteResult> => {
   await writePending(io.common, {
+    awaitingTestFlight: true,
     changesFile: pending.changesFile,
     commit: pending.commit,
     completedAt: io.now(),
@@ -715,6 +820,13 @@ const realReleaseIo = (cwd = "."): ReleaseIo => {
         { cwd }
       ).code === 0,
     now: (): string => clock().toISOString(),
+    onPublished: async (published) => {
+      const io = realDeliveryIo(cwd);
+      using claim = await claimTestFlight(releaseDirOf(io.common));
+      if (claim === null) return "pending";
+      const result = await enqueueTestFlightOnPublication(io, published);
+      return result.outcome === "blocked-by-unsettled" ? "pending" : undefined;
+    },
     pushTag: (
       version: string
     ): { code: number; stderr: string; stdout: string } =>

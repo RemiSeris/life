@@ -1,7 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 
-import { sliceWellFormedOf } from "@life/server/src/core/clip-words";
-
+import { sliceWellFormedOf } from "../../apps/server/src/core/clip-words";
 import { rollbackShape } from "../packaging/rollback-shape";
 import { windowsFeedWith } from "../packaging/windows-feed";
 import { parseScriptArgs } from "../shared/script-cli";
@@ -175,7 +174,7 @@ const embedAppcastReleaseNotes = (
     );
   }
   const enclosure = SPARKLE_ENCLOSURE.exec(mainItem)?.[0];
-  if (enclosure === undefined) {
+  if (enclosure === undefined || enclosure === "") {
     throw new Error(`appcast.xml item for ${version} has no enclosure`);
   }
   const url = SPARKLE_ENCLOSURE_URL.exec(enclosure)?.[1] ?? "";
@@ -241,7 +240,7 @@ const embedWindowsReleaseNotes = (
 };
 
 interface EmbedFeedsOptions {
-  appcastFile: string;
+  appcastFile?: string;
   notesFile: string;
   version: string;
   windowsFeedFile?: string;
@@ -253,13 +252,15 @@ const embedReleaseNotesInFeeds = async (
   const approvedNotes = await readFile(options.notesFile, "utf-8");
   const body = releaseNotesBodyOf(approvedNotes, options.version);
 
-  const appcast = await readFile(options.appcastFile, "utf-8");
-  const updatedAppcast = embedAppcastReleaseNotes(
-    appcast,
-    options.version,
-    body
-  );
-  await writeFile(options.appcastFile, updatedAppcast, "utf8");
+  if (options.appcastFile !== undefined) {
+    const appcast = await readFile(options.appcastFile, "utf-8");
+    const updatedAppcast = embedAppcastReleaseNotes(
+      appcast,
+      options.version,
+      body
+    );
+    await writeFile(options.appcastFile, updatedAppcast, "utf8");
+  }
 
   if (options.windowsFeedFile !== undefined) {
     const winFeed = await readFile(options.windowsFeedFile, "utf-8");
@@ -284,30 +285,31 @@ if (import.meta.main) {
       windows: { type: "string" },
     },
     usage:
-      "Usage: bun scripts/release/embed-release-notes.ts --version <x.y.z> --notes <approved-notes.md> --appcast <appcast.xml> [--windows <releases.win.json>]",
+      "Usage: bun scripts/release/embed-release-notes.ts --version <x.y.z> --notes <approved-notes.md> [--appcast <appcast.xml>] [--windows <releases.win.json>]",
   });
   const { version } = values;
   const notesFile = values.notes;
   const appcastFile = values.appcast;
   const windowsFeedFile = values.windows;
   if (
-    typeof version !== "string" ||
+    version === undefined ||
     version === "" ||
-    typeof notesFile !== "string" ||
+    notesFile === undefined ||
     notesFile === "" ||
-    typeof appcastFile !== "string" ||
-    appcastFile === ""
+    appcastFile === "" ||
+    windowsFeedFile === "" ||
+    (appcastFile === undefined && windowsFeedFile === undefined)
   ) {
-    throw new Error("--version, --notes and --appcast are required");
+    throw new Error("--version, --notes and at least one feed are required");
   }
-  const result = await embedReleaseNotesInFeeds({
+  await embedReleaseNotesInFeeds({
     appcastFile,
     notesFile,
     version,
     windowsFeedFile,
   });
   process.stdout.write(
-    `embedded release notes for v${version} into appcast${result.updatedWindows ? " and releases.win.json" : " (Mac-only)"}\n`
+    `embedded release notes for v${version} into ${[appcastFile, windowsFeedFile].filter(Boolean).join(" and ")}\n`
   );
 }
 

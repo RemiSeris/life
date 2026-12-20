@@ -4,7 +4,6 @@ import { join } from "node:path";
 
 import { gitOut } from "@life/server/src/core/git";
 import { newestUpdateOf, readFeed } from "@life/server/src/host/windows/update";
-import { z } from "zod";
 
 import { execSyncResult } from "../shared/script-cli";
 import { testWorkspace } from "../shared/test-workspace";
@@ -25,17 +24,6 @@ const OLD_PKG_SHA256 = "c".repeat(64);
 const DELTA_PKG_SHA256 = "d".repeat(64);
 const SCRIPT_PATH = join(import.meta.dir, "embed-release-notes.ts");
 const APP_PACKAGING_PATH = join(import.meta.dir, "../packaging/app.ts");
-
-const feedAssetSchema = z.object({
-  FileName: z.string(),
-  PackageId: z.string(),
-  ReleaseNotes: z.string().optional(),
-  SHA256: z.string(),
-  Size: z.number(),
-  Type: z.string(),
-  Version: z.string(),
-});
-const windowsFeedSchema = z.object({ Assets: z.array(feedAssetSchema) });
 
 const GIT_TEST_FLAGS = [
   "-c",
@@ -302,10 +290,12 @@ describe("Windows releases.win.json release notes embedding", () => {
       "0.10.0",
       body
     );
-    const parsed = windowsFeedSchema.parse(JSON.parse(updated));
-    const oldFull = parsed.Assets.find((a) => a.Version === "0.9.0");
-    const delta = parsed.Assets.find((a) => a.Type === "Delta");
-    const full = parsed.Assets.find(
+    using dir = testWorkspace();
+    await writeFile(join(dir.path, "releases.win.json"), updated);
+    const assets = await readFeed(dir.path);
+    const oldFull = assets.find((a) => a.Version === "0.9.0");
+    const delta = assets.find((a) => a.Type === "Delta");
+    const full = assets.find(
       (a) => a.Type === "Full" && a.Version === "0.10.0"
     );
     expect(oldFull?.ReleaseNotes).toBeUndefined();
@@ -316,9 +306,6 @@ describe("Windows releases.win.json release notes embedding", () => {
     expect(full?.FileName).toBe("LifeApp-0.10.0-full.nupkg");
 
     // Existing Windows feed reader still accepts the updated feed cleanly.
-    using dir = testWorkspace();
-    await writeFile(join(dir.path, "releases.win.json"), updated);
-    const assets = await readFeed(dir.path);
     expect(newestUpdateOf("0.9.0", assets)?.Version).toBe("0.10.0");
   });
 
@@ -394,14 +381,24 @@ describe("embed-release-notes CLI and Mac-only / failure modes", () => {
       '<description sparkle:format="plain-text">- Better Mac &amp; Windows updates</description>'
     );
     expect(appcastAfter).not.toContain("Independent privacy audit:");
-    const winAfter = windowsFeedSchema.parse(
-      JSON.parse(await readFile(winPath, "utf-8"))
-    );
+    const winAfter = await readFeed(dir.path);
     expect(
-      winAfter.Assets.find((a) => a.Type === "Full" && a.Version === "0.10.0")
+      winAfter.find((a) => a.Type === "Full" && a.Version === "0.10.0")
         ?.ReleaseNotes
     ).toBe("- Better Mac & Windows updates");
 
+    const winOnly = execSyncResult([
+      process.execPath,
+      SCRIPT_PATH,
+      "--version",
+      "0.10.0",
+      "--notes",
+      notesPath,
+      "--windows",
+      winPath,
+    ]);
+    expect(winOnly.code).toBe(0);
+    expect(await readFile(appcastPath, "utf8")).toBe(appcastAfter);
     // Mac-only release: omitting --windows succeeds even when no Windows feed exists.
     using macOnly = testWorkspace();
     const macNotes = join(macOnly.path, "approved-notes.md");

@@ -1,6 +1,6 @@
-# Releasing Life.app
+# Releasing Life for macOS, Windows and TestFlight
 
-How-to for the maintainer: publish a signed release.
+A public minor release selects the changed platforms. Desktop downloads go to GitHub and iOS builds go to the internal Pilots group.
 
 The owner's own Mac, iPhone and relays follow main by themselves: `tools/release-main.sh` (a LaunchAgent,
 `install <mail-to>` once) swaps the Mac app, sends a phone build over the air (the install page on his tailnet) and
@@ -158,7 +158,7 @@ A relay deploys from its own folder, its image labelled with its commit:
 `tools/relay-rollback.sh apps/web-relay` (or `apps/push-relay`) puts the previous release back: its image with that
 commit's `fly.toml`. The web relay's `relay_data` volume is kept across both; each `fly.toml` holds the same steps.
 
-A release is Life.app signed with a Developer ID under the hardened runtime, notarized and stapled; a zip of it (what
+The Mac package is Life.app signed with a Developer ID under the hardened runtime, notarized and stapled; a zip of it (what
 Sparkle downloads, listed in `appcast.xml` with its EdDSA signature) and a DMG holding it; all three published as a
 GitHub release (`scripts/release/release.ts`).
 
@@ -221,16 +221,27 @@ unattended (owner's ruling of 20 Dec 2026). Once the owner explicitly says yes t
 `"Yes, release"`), an agent may approve the waiting deployment programmatically after verifying the exact tag,
 `safe` audit and workflow revision, with no manual browser click:
 `gh api repos/eric-edouard/life/actions/runs/<run_id>/pending_deployments -X POST -f state=approved -F 'environment_ids[]=<env_id>' -f comment="Owner approved in chat"`.
-Before signing, the job verifies the exact annotated tag and release record against the checked-out promoted commit.
-A rerun can build that commit after `production` advances if it remains in production history. Later production patch
-tags do not supersede the cut. A newer minor release still blocks it. Before attestation and publication, the `publish`
-job runs `scripts/release/embed-release-notes.ts` to embed only the human-approved release notes body (without the
-generated commit, range, contract or privacy audit header, as inert bounded plain text) into `appcast.xml`
-(`<description sparkle:format="plain-text">`, preserving the EdDSA signature) and, when Windows built, into the
-matching `Full` asset's `ReleaseNotes` field in `releases.win.json` (preserving its SHA-256 and size). A Mac-only
-release omits the Windows feed; manual dry runs skip `publish` and require no tag notes. After attestation the job
-publishes the full verified annotation (`dist/approved-notes.md`) to the GitHub release alongside the signed files and
-updated feeds.
+Before signing, the protected preparation job verifies the exact annotated tag, approved notes and release record
+against the promoted commit. A rerun can build that commit after production advances if it remains in production
+history. A newer minor release blocks it. Check any additional environment requests against the same approved run.
+
+### Which platforms ship
+
+`scripts/release/release-platforms.ts` compares the tag to the previous public release. Windows compares to the
+version in the previous Full package, so changes accumulate while Windows distribution is off. The signing Mac
+compares iOS to the last confirmed Pilots delivery. On the first run it uses the previous audited public tag.
+Git reports both sides of moves. LifeWire affects the Mac and iPhone. Shared host code affects both desktops.
+Documentation and tests alone skip rebuilds, except for records packaged in the rollback fingerprint.
+Unknown build inputs select all three. A manual rehearsal from production always builds both desktops and
+never publishes or sends anything to TestFlight.
+
+The publish job requires every selected job to succeed. It embeds approved plain-text notes only in new
+feeds, checks rollback fingerprints and package integrity, and attests the new downloads. Then it copies
+unchanged packages and feeds from the previous public release, verifying their digests. Both
+`releases/latest/download/appcast.xml` and `releases/latest/download/releases.win.json` must stay usable
+even if only iOS changed. The prior versions and attestations still apply to those files.
+The release page carries the verified tag annotation. A successful GitHub publication starts the internal
+TestFlight check on the signing Mac. Confirm Pilots availability separately.
 
 Mac `Life.app` checks `appcast.xml` hourly via Sparkle while `updateChecks` is on, never silently downloads or installs
 updates (`SUAllowsAutomaticUpdates` and `SUAutomaticallyUpdate` are `false`), marks the menu bar icon and the update
@@ -271,13 +282,14 @@ rehearsed version pairs empty until the relevant installed recovery proof passes
 
 ### Windows builds
 
-The release's Mac job stages the Windows copy of its embedded T3 server (`scripts/packaging/windows-t3.ts`) and hands
-it to the Windows job as an artifact. The Windows job builds with local speech (`LIFE_WINDOWS_LOCAL_SPEECH=1`) and that
+A separate macOS runner stages the pinned Windows T3 runtime (`scripts/packaging/windows-t3.ts`) in parallel with
+Mac signing. Windows builds as soon as its runtime is ready. The Windows job builds with local speech (`LIFE_WINDOWS_LOCAL_SPEECH=1`) and that
 T3 bundle, installs the result silently and runs the setup and phone-link check. A manual run from `production` does
-all of this as a dry run. On a tag the Windows job runs only with `LIFE_WINDOWS_RELEASE` enabled (it is). Windows
+all of this as a dry run. On a tag the Windows job runs when its inputs change and `LIFE_WINDOWS_RELEASE` is enabled.
+New downloads are named `LifeApp-<version>-win-Setup.exe` and `LifeApp-<version>-win-Portable.zip`. Windows
 builds are unsigned by the owner's choice (19 Dec 2026): Azure Artifact Signing certifies individuals only in the US
 and Canada, so SmartScreen shows "Unknown publisher" until a certificate exists. One publish job runs after both platforms: a Windows failure publishes nothing, so `releases/latest` never
-loses its Windows feed. With Windows off it publishes the Mac alone.
+loses its Windows feed. When Windows builds are disabled, the last published Windows packages and feed remain available.
 
 Life CI runs the [Windows install & Codex proof](../.github/workflows/windows-codex.yml) on promotion, on full
 dispatches and on scoped branch dispatches that touch Windows paths (`hosted-plan.ts`), or alone with
@@ -328,9 +340,9 @@ in the release's notes.
 
 Merge gates run locally. The synthetic jobs (promotion batches, main's Swift cache refresh) request no signing credentials. Only
 `.github/workflows/release.yml` runs `scripts/release/release.ts` on GitHub's macOS runner for
-each pushed `v*` tag: it builds, attests the zip and the DMG (`actions/attest-build-provenance`), and only then
+selected Mac builds on public minor tags. The publish job attests the ZIP and DMG and only then
 publishes, so anyone can check that a file was built from that tag by that workflow:
-`gh attestation verify Life-<version>.dmg --repo eric-edouard/life`. Use numeric tags such as `v1.2.3`. Prerelease suffixes are rejected. Run it manually from `production` with a numeric `x.y.z` version for a dry run. Windows distribution stays off unless the maintainer explicitly enables the LIFE_WINDOWS_RELEASE repository variable for tags (see [Windows builds](#windows-builds)). The Mac runner selects Xcode 26.3 and Go 1.27.4 with automatic compiler switching disabled. Before opening the signing keychain it checks the packaging tools, parses the three Swift manifests and installs Homebrew’s `librsvg` for `rsvg-convert`. A local check with Xcode 27.2 does not prove the hosted build. This rehearsal signs and notarizes the Mac build without attesting or publishing it. Every run, rehearsal or tag, then proves on the runner that the new app passes Gatekeeper with its ticket stapled, that the latest published release accepts it as its update (the zip's EdDSA signature under that release's own key and the same signer, both required where Sparkle accepts either, so a deliberate key or signer change needs this step changed too; a higher version, so a rehearsal's version must be above the latest release's) and that the previous release still installs, which is the rollback since Sparkle never downgrades (`scripts/release/check-mac-update.ts`). A latest release that stops passing Gatekeeper fails every later run until the step is changed. Run one before the first tag. The `release-manual` environment accepts only branch `production` and starts signing without a reviewer once dispatched. The `release-tags` environment accepts only tags matching `v*` and stays reviewer-protected so nothing signs or publishes unattended. Verify the exact tag, `safe` audit and workflow revision before approving; once the owner explicitly says yes to that release in chat, an agent may approve the waiting deployment via the `pending_deployments` API above without a browser click (owner's ruling of 20 Dec 2026). Keep administrator bypass disabled. Both environments need the same seven secrets. Repository copies still exist during migration, so other workflows could still request them. Keep PR jobs disabled until removal and access tests are complete.
+`gh attestation verify Life-<version>.dmg --repo eric-edouard/life`. Use public minor tags such as `v1.2.0`. Prerelease suffixes are rejected. Run it manually from `production` with a numeric `x.y.z` version for a dry run. Windows distribution stays off unless the maintainer explicitly enables the LIFE_WINDOWS_RELEASE repository variable for tags (see [Windows builds](#windows-builds)). The Mac runner selects Xcode 26.3 and Go 1.27.4 with automatic compiler switching disabled. Before opening the signing keychain it checks the packaging tools, parses the three Swift manifests and installs Homebrew’s `librsvg` for `rsvg-convert`. A local check with Xcode 27.2 does not prove the hosted build. This rehearsal signs and notarizes the Mac build without attesting or publishing it. Every Mac build then proves on the runner that the new app passes Gatekeeper with its ticket stapled, that the latest published release accepts it as its update (the zip's EdDSA signature under that release's own key and the same signer, both required where Sparkle accepts either, so a deliberate key or signer change needs this step changed too; a higher version, so a rehearsal's version must be above the latest release's) and that the previous release still installs, which is the rollback since Sparkle never downgrades (`scripts/release/check-mac-update.ts`). A latest release that stops passing Gatekeeper fails every later run until the step is changed. Run one before the first tag. The `release-manual` environment accepts only branch `production` and starts signing without a reviewer once dispatched. The `release-tags` environment accepts only tags matching `v*` and stays reviewer-protected so nothing signs or publishes unattended. Verify the exact tag, `safe` audit and workflow revision before approving; once the owner explicitly says yes to that release in chat, an agent may approve the waiting deployment via the `pending_deployments` API above without a browser click (owner's ruling of 20 Dec 2026). Keep administrator bypass disabled. Both environments need the same seven secrets. Repository copies still exist during migration, so other workflows could still request them. Keep PR jobs disabled until removal and access tests are complete.
 
 - Secrets: `DEVELOPER_ID_P12_BASE64` and `DEVELOPER_ID_P12_PASSWORD` (the Developer ID Application certificate, exported
   from the release keychain), `ASC_KEY_P8`, `ASC_KEY_ID` and `ASC_ISSUER_ID` (the App Store Connect API key),
@@ -341,10 +353,15 @@ voice server only through that contract, and an older installed server refuses t
 
 ## Phone builds
 
+After a public minor release appears on GitHub, the production promoter on the signing Mac checks for iOS changes on its next five-minute tick. It compares with the last confirmed Pilots commit, starting with the previous audited public tag. A failed delivery preserves that comparison point. It also checks for publication after a failed workflow is rerun. A release cut before this automation was installed does not trigger an upload.
+
+The worker verifies the published tag, audit and production commit, archives a clean detached checkout in the release lane, and targets only the internal Pilots group. The Mac must be awake with signing and App Store Connect access. The worker shares a lock and receipt with manual delivery in the Git common directory under `life-release/`. It records the build number before uploading. On interruption it checks that build with Apple before any further action. If Apple finished processing after the upload command timed out, the worker verifies the internal group again and links the existing valid build without uploading another copy. A valid build linked to Pilots confirms delivery. A final failure sends its own alert even after an earlier processing notice. Check `tools/promote.sh status` for the receipt. An unresolved upload or missing group needs investigation before retrying. Delivery failures and confirmed automatic uploads notify the owner. Desktop publication and promotion can proceed independently.
+
 Every phone release archives its dSYMs (`scripts/release/dsyms.ts`):
 
 - `bun run install:phone` (`scripts/release/install-phone.ts`): build from a clean standing worktree (`derived/install-build`) and install onto the owner's connected phone over USB/Wi-Fi.
 - `bun run install:phone --delivery ota` (`scripts/release/install-phone-ota.ts`): signed over-the-air build uploaded to the phone update feed. With `--compile-on github`, GitHub's runner compiles the commit unsigned (`.github/workflows/phone-build.yml`: no secret, a public artifact kept one day), and this Mac downloads, signs and serves it (`scripts/release/phone-ci-archive.ts`); the certificate never leaves the Mac. It compiles here when GitHub fails or takes over 35 minutes (its queue behind Life CI on the shared Mac runner counts). During dispatch and the remote compile, the scheduler keeps other releases out but admits queued default jobs. Before downloading, signing or falling back locally, it stops admitting default jobs and waits up to 15 minutes for active ones to finish. Only a fallback compile waits up to another 15 minutes for safe memory and swap. A failed handoff stops the release. Either way, a build that lost an entitlement its targets declare is never served.
+- `bun run install:phone --delivery testflight` (`scripts/release/testflight.ts`) remains available for a deliberate manual build. Locally archive, retain dSYMs and match every main executable UUID before exporting an IPA, then upload to TestFlight's internal group via `asc`.
 - When an external iPhone build enters testing, update [pilot-ios.json](../pilot-ios.json) on main
   by PR. Check the external group's build IDs with `asc testflight groups links view --group-id GROUP --type builds`,
   verify `externalBuildState` is `IN_BETA_TESTING` with `asc builds build-beta-detail view --build-id ID`,
@@ -355,7 +372,6 @@ Every phone release archives its dSYMs (`scripts/release/dsyms.ts`):
   PhoneCompatibility each start at generation 1 through 1. Keep the range for additive changes.
   For a break, expand support first where possible, ship both sides, then raise the minimum when
   old support is removed. Test both disjoint directions and overlap. Never infer support from build dates.
-- `bun run install:phone --delivery testflight` (`scripts/release/testflight.ts`): locally archive, retain dSYMs and match every main executable UUID before exporting an IPA, then upload to TestFlight's internal group via `asc`.
 
 ## A release that migrates stored data
 

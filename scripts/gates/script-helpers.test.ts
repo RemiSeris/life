@@ -222,16 +222,23 @@ const jobSchema = z.object({
 const workflow = z
   .object({
     jobs: z.object({
+      prepare: jobSchema.extend({
+        if: z.string(),
+        environment: z.string(),
+        outputs: z.object({ version: z.string() }),
+      }),
+      stage: jobSchema.extend({ if: z.string(), needs: z.string() }),
       release: jobSchema.extend({
         "runs-on": z.string(),
         env: z.record(z.string(), z.string()),
         environment: z.string(),
         if: z.string(),
-        outputs: z.object({ version: z.string() }),
+        needs: z.string(),
       }),
       windows: jobSchema.extend({
         if: z.string(),
-        needs: z.string(),
+        needs: z.array(z.string()),
+        environment: z.string(),
         env: z.record(z.string(), z.string()),
       }),
       publish: jobSchema.extend({
@@ -241,10 +248,11 @@ const workflow = z
     }),
   })
   .parse(YAML.parse(releaseWorkflow));
-const { release, windows, publish }: typeof workflow.jobs = workflow.jobs;
+const { prepare, release, stage, windows, publish }: typeof workflow.jobs =
+  workflow.jobs;
 const version = z
   .object({ id: z.literal("version"), run: z.string() })
-  .parse(release.steps[0]);
+  .parse(prepare.steps[0]);
 const setupGo = /^actions\/setup-go@[a-f0-9]{40}$/u;
 describe("hosted Mac runner capacity", () => {
   it("keeps an active main check while replacing obsolete branch checks", () => {
@@ -313,31 +321,38 @@ describe("release-ref-boundary", () => {
       "$" +
         "{{ github.event_name == 'push' && 'release-tags' || 'release-manual' }}"
     );
-    expect(release.outputs.version).toBe(
+    expect(prepare.outputs.version).toBe(
       "$" + "{{ steps.version.outputs.version }}"
     );
-    expect(windows.needs).toBe("release");
+    expect(prepare.environment).toBe(release.environment);
+    expect(windows.environment).toBe(release.environment);
+    expect(release.needs).toBe("prepare");
+    expect(stage.needs).toBe("prepare");
+    expect(windows.needs).toStrictEqual(["prepare", "stage"]);
     expect(windows.env.LIFE_VERSION).toBe(
-      "$" + "{{ needs.release.outputs.version }}"
+      "$" + "{{ needs.prepare.outputs.version }}"
     );
     expect(releaseWorkflow.split("inputs.version")).toHaveLength(2);
-    expect(release.if).toContain("!github.event.deleted");
+    expect(prepare.if).toContain("!github.event.deleted");
   });
   it("uses the approved annotation before signing and at publication", () => {
-    const check = release.steps.findIndex((s) =>
+    const check = prepare.steps.findIndex((s) =>
       stepRun(s.run).includes("release-notes.ts verify")
     );
     const sign = release.steps.findIndex((s) =>
       stepRun(s.run).includes("security create-keychain")
     );
     expect(check).toBeGreaterThan(0);
-    expect(check).toBeLessThan(sign);
-    expect(release.steps[check]?.run).toContain(
+    expect(sign).toBeGreaterThan(0);
+    expect(check).toBeLessThan(
+      prepare.steps.findIndex((s) => s.id === "platforms")
+    );
+    expect(prepare.steps[check]?.run).toContain(
       'git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/production'
     );
-    expect(release.steps[check]?.if).toBe("github.event_name == 'push'");
+    expect(prepare.steps[check]?.if).toBe("github.event_name == 'push'");
     expect(
-      release.steps.find((s) =>
+      prepare.steps.find((s) =>
         stepRun(s.run).includes("dist/approved-notes.md")
       )?.if
     ).toBe("github.event_name == 'push'");
@@ -346,13 +361,13 @@ describe("release-ref-boundary", () => {
     );
     expect(create?.run).toContain("--verify-tag");
     expect(create?.run).toContain("--notes-file dist/approved-notes.md");
-    expect(windows.if).toBe(
-      "github.event_name == 'workflow_dispatch' || vars.LIFE_WINDOWS_RELEASE == 'enabled'"
-    );
+    expect(windows.if).toBe("needs.prepare.outputs.windows == 'true'");
+    expect(stage.if).toBe(windows.if);
+    expect(release.if).toBe("needs.prepare.outputs.mac == 'true'");
   });
   // Regression case: release-one-publish (a Windows failure after the Mac published left `latest` without a feed).
   it("publishes once, on a tag, after every platform built", () => {
-    for (const job of [release, windows]) {
+    for (const job of [prepare, release, stage, windows]) {
       const checkout = job.steps.find((s) =>
         stepUses(s.uses).startsWith("actions/checkout@")
       );
@@ -365,11 +380,23 @@ describe("release-ref-boundary", () => {
         )
       ).toStrictEqual([]);
     }
-    expect(publish.needs).toStrictEqual(["release", "windows"]);
+    expect(publish.needs).toStrictEqual([
+      "prepare",
+      "release",
+      "stage",
+      "windows",
+    ]);
     expect(publish.if).toContain("github.event_name == 'push'");
     expect(publish.if).toContain("needs.release.result == 'success'");
+    expect(publish.if).toContain("needs.prepare.result == 'success'");
     expect(publish.if).toContain(
-      "(needs.windows.result == 'success' || needs.windows.result == 'skipped')"
+      "needs.prepare.outputs.windows == 'true' && needs.stage.result == 'success' && needs.windows.result == 'success'"
+    );
+    expect(publish.if).toContain(
+      "needs.prepare.outputs.windows == 'false' && needs.stage.result == 'skipped' && needs.windows.result == 'skipped'"
+    );
+    expect(publish.if).toContain(
+      "needs.prepare.outputs.mac == 'false' && needs.release.result == 'skipped'"
     );
     const attest = publish.steps.findIndex((s) =>
       stepUses(s.uses).startsWith("actions/attest-")
@@ -388,12 +415,25 @@ describe("release-ref-boundary", () => {
     expect(embedIndex).toBeGreaterThan(0);
     expect(embedIndex).toBeLessThan(attest);
     expect(embed?.run).toContain(
-      '--version "$LIFE_VERSION" --notes dist/approved-notes.md --appcast dist/updates/appcast.xml'
+      '--version "$LIFE_VERSION" --notes dist/approved-notes.md'
     );
     expect(embed?.run).toContain('if [ "$WINDOWS_RESULT" = "success" ]; then');
     expect(embed?.run).toContain("--windows dist/windows/releases.win.json");
     expect(attest).toBeGreaterThanOrEqual(0);
-    expect(attest).toBeLessThan(create);
+    expect(embed?.run).toContain("--appcast dist/updates/appcast.xml");
+    expect(embed?.run).toContain(
+      "release-assets.ts name-windows --dir dist/windows"
+    );
+    const carry = publish.steps.findIndex((s) =>
+      stepRun(s.run).includes("release-assets.ts carry")
+    );
+    expect(attest).toBeLessThan(carry);
+    expect(carry).toBeLessThan(create);
+    expect(publish.steps[carry]?.if).toBeUndefined();
+    const publishFiles = publish.steps[create]?.run;
+    expect(publishFiles).toContain("done < dist/release-assets.txt");
+    expect(publishFiles).toContain("assets[@]");
+    expect(publishFiles).not.toContain("dist/windows/*");
   });
 });
 describe("release version inputs", () => {
