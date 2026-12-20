@@ -183,7 +183,8 @@ test("speech is complete once its last turn is someone else's, ends a recording 
   const state = (
     silence: boolean | null,
     turns: ReturnType<typeof fed>[],
-    closed = false
+    closed = false,
+    capture?: { captureEnd: string; captureStart: string }
   ) => {
     store.db.run("delete from turns");
     store.db.run("delete from transcription_jobs");
@@ -192,7 +193,7 @@ test("speech is complete once its last turn is someone else's, ends a recording 
       store,
       pageFixture({
         conversations: [conversation("c1", { closed })],
-        jobs: [{ endedOnSilence: silence, id: "job-1" }],
+        jobs: [{ ...capture, endedOnSilence: silence, id: "job-1" }],
         turns,
       })
     );
@@ -203,6 +204,20 @@ test("speech is complete once its last turn is someone else's, ends a recording 
   const nobody = fed(1, "2026-10-19T10:00:09.000Z", NONE, NONE);
   expect(state(true, [his])).toBe("complete");
   expect(state(false, [his])).toBe("open");
+  // Regression: a short (< 1 min) wake-cut job has endedOnSilence=false but must fire immediately.
+  expect(
+    state(false, [his], false, {
+      captureEnd: "2026-10-19T10:00:06.000Z",
+      captureStart: "2026-10-19T10:00:00.000Z",
+    })
+  ).toBe("accelerated");
+  // A long (>= 1 min) cap or mid-conversation cut still waits as open.
+  expect(
+    state(false, [his], false, {
+      captureEnd: "2026-10-19T10:01:05.000Z",
+      captureStart: "2026-10-19T10:00:00.000Z",
+    })
+  ).toBe("open");
   // The voice server could not tell (an older recording): unknown, so wait.
   expect(state(NONE, [his])).toBe("open");
   // Settled: nothing more will join it.
@@ -223,6 +238,105 @@ test("an unnamed greeting and his named words after it are one ask", (): void =>
       ""
     ).map((a) => [a.turns, a.quote, a.confidence])
   ).toStrictEqual([[[0, 1], "Hey Life. remind me to call the bank", "high"]]);
+});
+
+test("an accelerated bare greeting waits across separate polls so a question 3 s later joins the ask", async (): Promise<void> => {
+  const server = voiceServer({
+    "/transcription-jobs/job-1/transcript": () => ({
+      turns: [{ speakerId: "p-me", text: "Hey Life." }],
+    }),
+    "/transcription-jobs/job-2/transcript": () => ({
+      turns: [{ speakerId: "p-me", text: "remind me to call the bank" }],
+    }),
+  });
+  const store = voiceStore();
+  apply(
+    store,
+    pageFixture({
+      conversations: [conversation("c1", { closed: false })],
+      jobs: [
+        {
+          captureEnd: "2026-10-19T10:00:02.000Z",
+          captureStart: "2026-10-19T10:00:00.000Z",
+          endedOnSilence: false,
+          id: "job-1",
+        },
+      ],
+      turns: [
+        {
+          ...fed(0, "2026-10-19T10:00:00.000Z", "p-me", "Me", "c1", true),
+          endAt: "2026-10-19T10:00:02.000Z",
+          jobId: "job-1",
+        },
+      ],
+    }),
+    "2026-10-19T10:00:03.000Z"
+  );
+  try {
+    // Poll 1 (3 s) and Poll 2 (17 s): bare greeting on accelerated cut stays held until the
+    // follow-up job closes on normal 30 s silence (38 s+).
+    expect(
+      (
+        await hear(
+          store,
+          "c1",
+          "2026-10-19T10:00:00.000Z",
+          Date.parse("2026-10-19T10:00:03Z")
+        )
+      ).heard
+    ).toBe(false);
+    expect(
+      (
+        await hear(
+          store,
+          "c1",
+          "2026-10-19T10:00:00.000Z",
+          Date.parse("2026-10-19T10:00:17Z")
+        )
+      ).heard
+    ).toBe(false);
+    expect(readTasks()).toHaveLength(0);
+
+    // Poll 3 (39 s): follow-up question (5-8 s) arrives after normal 30 s silence close; keeping original `from` joins both.
+    apply(
+      store,
+      pageFixture({
+        conversations: [conversation("c1", { closed: false })],
+        jobs: [
+          {
+            captureEnd: "2026-10-19T10:00:08.000Z",
+            captureStart: "2026-10-19T10:00:05.000Z",
+            endedOnSilence: true,
+            id: "job-2",
+          },
+        ],
+        turns: [
+          {
+            ...fed(0, "2026-10-19T10:00:05.000Z", "p-me", "Me", "c1", true),
+            endAt: "2026-10-19T10:00:08.000Z",
+            jobId: "job-2",
+          },
+        ],
+      }),
+      "2026-10-19T10:00:39.000Z"
+    );
+    expect(
+      (
+        await hear(
+          store,
+          "c1",
+          "2026-10-19T10:00:00.000Z",
+          Date.parse("2026-10-19T10:00:39Z")
+        )
+      ).heard
+    ).toBe(true);
+    expect(readTasks().map((t) => t.ask.instruction.quote)).toStrictEqual([
+      "Hey Life. remind me to call the bank",
+    ]);
+  } finally {
+    server.close();
+    await rm(LEDGER, { force: true });
+  }
 });
 
 test("a wake with no speaker is asked at once, high (his ruling of 19 Dec 2026), and his misheard one waits for nothing", async (): Promise<void> => {

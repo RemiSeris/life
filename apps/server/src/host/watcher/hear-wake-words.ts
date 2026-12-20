@@ -1,6 +1,6 @@
 import { readAgentServiceStore } from "../../agent-service-reads/agent-service-read";
 import { wasAwaitingAnswer } from "../../agent-service-reads/thread-reads";
-import { clock } from "../../core/clock";
+import { clock, MIN } from "../../core/clock";
 import { AGENT_SERVICE_ID } from "../../core/life-names";
 import { deletionsNow } from "../../memory/corrections/corrections";
 import type { Deletions } from "../../memory/corrections/deletions";
@@ -17,7 +17,10 @@ import {
   markPressHandled,
   previousHandledPressAt,
 } from "../../sources/voice-server/voice-server-feed";
-import { isSettledAfter } from "../../sources/voice-server/voice-server-speech";
+import {
+  isAcceleratedCut,
+  isSettledAfter,
+} from "../../sources/voice-server/voice-server-speech";
 import type { TranscriptTurn } from "../../sources/voice-server/voice-server-transcript";
 import type { Store } from "../../sources/voice-server/voice-store";
 import {
@@ -121,7 +124,7 @@ export const spansIn = (turns: Turn[], from: string) =>
         wakeOf(n) !== undefined ||
         Date.parse(n.at) - Date.parse((rest[k - 1] ?? t).end) > GAP_MS
     );
-    const span = turns.slice(i, cut < 0 ? turns.length : i + 1 + cut);
+    const span = turns.slice(i, cut === -1 ? turns.length : i + 1 + cut);
     return [
       {
         at: t.at,
@@ -139,22 +142,31 @@ export const spansIn = (turns: Turn[], from: string) =>
 
 /**
  * Where a conversation's speech from `from` on stands for hearing: `complete` once its last turn is someone else's,
- * ends a recording nobody spoke after (`endedOnSilence`), or the voice server has settled the conversation (`closed`), as `isSettledAfter` has it:
- * the voice server's own signals, never a timing rule of Life's. Else `open` (the next recording may go on with it).
+ * ends a recording nobody spoke after (`endedOnSilence`), or the voice server has settled the conversation (`closed`), as `isSettledAfter` has it;
+ * `accelerated` when the voice server cut a short recording on a wake mark or press without waiting for 30 s of silence;
+ * else `open` (the next recording may go on with it).
  */
 export const speechIn = (store: Store, conversation: string, from: string) => {
   const last = turnsBetween(store, conversation, from).at(-1);
   if (!last || whose(last) === "other") {
     return "complete";
   }
-  return isSettledAfter(store, { conversation, jobId: last.jobId })
-    ? "complete"
-    : "open";
+  if (isSettledAfter(store, { conversation, jobId: last.jobId })) {
+    return "complete";
+  }
+  return isAcceleratedCut(store, last.jobId) ? "accelerated" : "open";
 };
+
+/** True when a span holds only the greeting phrase (and punctuation), with no question after it yet. */
+const isBareGreeting = (quote: string) =>
+  quote
+    .replace(new RegExp(wakes().wake, "gi"), "")
+    .replace(/[\s.,!?;:'"()-]+/g, "").length === 0;
 
 /**
  * Hears one conversation from `from` on and records its marks and asks at once, whoever is named yet: `heard` false
- * only while a misheard wake with no speaker waits for the voice server to name him; `marked` when its marks (its spans) changed. The words are fetched from the voice server; a
+ * while a misheard wake with no speaker waits for the voice server to name him, or while an accelerated cut holds only
+ * a bare greeting within the continuation window; `marked` when its marks (its spans) changed. The words are fetched from the voice server; a
  * failed fetch throws (the watcher hears the conversation again), never reads as silence.
  */
 export const hear = async (
@@ -178,6 +190,16 @@ export const hear = async (
     who: whose(t),
   }));
   const spans = spansIn(turns, from);
+  // On an accelerated wake-cut, hold a bare greeting ("Hey Life.") across separate polls for MIN (60 s)
+  // so a follow-up question in the next job (which has no wake mark and closes on 30 s silence) joins the same ask.
+  if (
+    speechIn(store, conversation, from) === "accelerated" &&
+    spans.some(
+      (a) => isBareGreeting(a.quote) && now - Date.parse(a.timing.ended) < MIN
+    )
+  ) {
+    return { heard: false, marked: false };
+  }
   for (const a of spans) {
     ask(
       { at: a.at, quote: a.quote, ref: a.ref },
@@ -758,7 +780,7 @@ export const hearPress = async (
     pressSpanOf(bounded, endIdx, prevPressMs)
   );
   // His press over a voice not named yet is his (the owner's ruling of 19 Dec 2026); only someone else's speech is refused.
-  return tail.who !== "other"
-    ? submitOwnerPress(store, press, conversation, span, tail, now)
-    : submitBystanderPress(store, press, conversation, now);
+  return tail.who === "other"
+    ? submitBystanderPress(store, press, conversation, now)
+    : submitOwnerPress(store, press, conversation, span, tail, now);
 };
