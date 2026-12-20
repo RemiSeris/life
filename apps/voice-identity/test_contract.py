@@ -3,6 +3,7 @@
 import gc
 import json
 import socket
+import sys
 import threading
 import time
 import unittest
@@ -46,6 +47,16 @@ class Words(unittest.TestCase):
 
 
 class Turns(unittest.TestCase):
+    def test_setup_counts_only_distinct_speech_and_refuses_hidden_overlap(self):
+        rate = app.SAMPLE_RATE
+        first = {"start": 0, "end": 5, "speaker": "A"}
+        last = {"start": 7, "end": 10, "speaker": "A"}
+        other = {"start": 1, "end": 2, "speaker": "B"}
+        self.assertEqual(app.setup_ranges([], 10 * rate), [])
+        self.assertEqual(app.setup_ranges([first, first], 10 * rate), [])
+        self.assertEqual(app.setup_ranges([first, last, other], 10 * rate), [])
+        self.assertEqual(app.setup_ranges([first, last], 10 * rate), [(0, 5 * rate), (7 * rate, 10 * rate)])
+
     def test_the_speaker_keeps_the_floor_until_their_segment_ends(self):
         turns = [
             {"end": 9.0, "speaker": "1", "start": 4.0},
@@ -157,6 +168,10 @@ class Http(unittest.TestCase):
         self.assertEqual(json.load(urllib.request.urlopen(self.url + "/health")), {"ok": True})
         self.assertEqual(self.status("/transcribe", secret="wrong"), 401)
         self.assertEqual(self.status("/embed-ranges", secret="wrong"), 401)
+        self.assertEqual(self.status("/owner-voice", secret="wrong"), 401)
+        self.assertEqual(self.raw_post("/owner-voice", "1048577"), 413)
+        info = urllib.request.Request(self.url + "/owner-voice", headers={"X-Identity-Secret": "s" * 16})
+        self.assertEqual(json.load(urllib.request.urlopen(info)), app.speaker_info())
         self.assertEqual(self.status("/nothing"), 404)
         self.assertEqual(self.status("/transcribe", **{"X-Priority": "urgent"}), 400)
         for bad_length in ("-1", "-42", "+10", "1_0", "abc", ""):
@@ -456,6 +471,35 @@ class DictatePriorityAndSlicing(unittest.TestCase):
         app.Handler.models = None
         self.assertEqual(post(b"ok"), 503)
         self.assertEqual(app.interactive_active, 0)
+
+    def test_owner_setup_bypasses_the_backlog_and_never_waits_on_its_own_gate(self):
+        from http.server import ThreadingHTTPServer
+
+        def segments(models, samples, preemptible=True):
+            self.assertFalse(preemptible)
+            self.assertEqual(app.interactive_active, 1)
+            return [{"start": 0, "end": 10, "speaker": "one"}]
+
+        clip = unittest.mock.MagicMock(size=10 * app.SAMPLE_RATE)
+        numpy = unittest.mock.MagicMock()
+        numpy.concatenate.return_value = clip
+        with (patch.object(app.Handler, "secret", b"test-secret"),
+              patch.object(app.Handler, "models", object()),
+              patch.object(app, "read_audio", return_value=clip) as decode,
+              patch.object(app, "speaker_segments", segments),
+              patch.object(app, "wait_for_interactive_clear", side_effect=AssertionError),
+              patch.object(app, "enqueue", return_value=False),
+              patch.dict(sys.modules, {"numpy": numpy}),
+              patch.object(app, "embed", return_value=[1.0]),
+              ThreadingHTTPServer(("127.0.0.1", 0), app.Handler) as server):
+            threading.Thread(target=server.handle_request, daemon=True).start()
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}/owner-voice", data=b"clip",
+                headers={"X-Identity-Secret": "test-secret", "X-Priority": "interactive"})
+            with urllib.request.urlopen(req, timeout=3) as response:
+                self.assertEqual(json.load(response)["durationSeconds"], 10)
+            decode.assert_called_once_with(b"clip", setup=True)
+            self.assertEqual(app.interactive_active, 0)
 
     def test_dictate_gate_releases_on_exception_and_caller_gone(self):
         class FailingParakeet:
