@@ -20,7 +20,11 @@ export const MAP_RETRY_DELAY = MIN / 2;
 type VoiceMap = ReturnType<typeof readVoiceMap> & { building?: boolean };
 
 export interface QueueCache {
+  // Marks the cached snapshot ineligible for stale reads until a rebuild covers the current change seq (e.g. after an owner answer).
+  invalidateStale?: () => void;
   items: () => NamingCard[] | Promise<NamingCard[]>;
+  // Returns the last ready snapshot immediately while triggering a background rebuild; falls back to fresh when cold or invalidated.
+  itemsStale?: () => NamingCard[] | Promise<NamingCard[]>;
   // Whom the newest voices sound like, as last worked out; asking starts a newer answer when voices changed since.
   likeness: () => ReturnType<typeof readRecentLikeness>;
   map: () => VoiceMap | null;
@@ -96,7 +100,7 @@ function workerSlot<T>(
       }
       pending = { ...Promise.withResolvers<void>(), revision };
     }
-    return { building: pending !== null, value };
+    return { building: pending !== null, seen, value };
   };
   const readFresh = async () => {
     const requested = latestSeqOf(db, VOICE_CHANGE_KINDS);
@@ -136,13 +140,25 @@ export function queueCache(db: Db, workerUrl: string) {
     "voice likeness",
     workerUrl
   );
+  let minFreshSeq = -1;
   return {
     close() {
       cards.close();
       likeness.close();
       voiceMap.close();
     },
+    invalidateStale() {
+      minFreshSeq = Math.max(minFreshSeq, latestSeqOf(db, VOICE_CHANGE_KINDS));
+      cards.trigger();
+    },
     items: () => cards.readFresh(),
+    itemsStale: async () => {
+      const { seen, value } = cards.trigger();
+      if (value !== null && seen !== null && seen >= minFreshSeq) {
+        return value;
+      }
+      return await cards.readFresh();
+    },
     likeness: () => likeness.trigger().value ?? [],
     map(): VoiceMap | null {
       const { building, value } = voiceMap.trigger();

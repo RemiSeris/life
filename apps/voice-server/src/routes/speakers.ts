@@ -513,7 +513,11 @@ export function speakerRoutes({
       }),
       async (c) => {
         const jobs = c.req.valid("query").jobs?.split(",");
-        return c.json(cardsForJobs(await queue.items(), jobs));
+        const list =
+          c.req.header("x-naming-stale") === "1" && queue.itemsStale
+            ? await queue.itemsStale()
+            : await queue.items();
+        return c.json(cardsForJobs(list, jobs));
       }
     )
     .openapi(
@@ -594,6 +598,9 @@ export function speakerRoutes({
           }
         }
         const result = answerVoices(db, answered, answer);
+        if (result) {
+          queue.invalidateStale?.();
+        }
         speakerUpkeep.soon();
         return result
           ? c.json(result, 200)
