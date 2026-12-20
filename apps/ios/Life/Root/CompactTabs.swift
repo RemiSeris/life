@@ -12,7 +12,7 @@ struct CompactTabs: View {
             if isShown {
                 CompactTabBar(
                     selection: Bindable(door).selectedTab, unreadChats: life.messaging.list.unreadChats ?? 0,
-                    waitingCount: life.cards.waitingCount ?? 0
+                    waitingCount: life.inboxWaitingCount
                 ) {
                     door.closeOverlays()
                 }

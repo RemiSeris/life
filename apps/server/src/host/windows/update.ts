@@ -7,6 +7,14 @@ import { HOUR, MIN, SECOND } from "../../core/clock";
 import { sha256Of } from "../../core/hash";
 import { settings } from "../../core/settings";
 import type { TrayUpdate } from "./tray";
+import {
+  armRecovery,
+  markRefused,
+  mayOffer,
+  outcome,
+  publishWindows,
+  readDecision,
+} from "./windows-recovery";
 
 // Velopack's updates, without its SDK: the installed app reads the release's feed (`releases.win.json`), offers any
 // newer Full release through the native tray prompt with optional plain-text `ReleaseNotes` (Update or Later), and only
@@ -42,7 +50,7 @@ const stripControlChars = (text: string): string => {
 
 /** Only a single safe package basename (non-empty, no `..`, no `/` or `\`, matching basename on POSIX and Windows). */
 const isSafePackageFileName = (name: string): boolean =>
-  name.length > 0 &&
+  /^[a-zA-Z0-9._-]+\.nupkg$/.test(name) &&
   name !== "." &&
   !name.includes("..") &&
   !name.includes("/") &&
@@ -89,6 +97,7 @@ export interface FeedAsset {
   FileName: string;
   PackageId: string;
   ReleaseNotes?: string;
+  RollbackShape?: string;
   SHA256: string;
   Size: number;
   Type: string;
@@ -282,6 +291,15 @@ export interface UpdateMachine {
    * install Life. Does not download any package; throws on feed/network errors so existing offers stay intact.
    */
   check: () => Promise<FeedAsset | undefined>;
+  phone?: {
+    enabled: () => boolean;
+    eligible: typeof mayOffer;
+    result: typeof outcome;
+    publish: typeof publishWindows;
+    take: typeof readDecision;
+    arm: typeof armRecovery;
+    refused: typeof markRefused;
+  };
   /** Downloads and verifies `asset` into Velopack's `packages` folder; called only after acceptance for that version. */
   download: (asset: FeedAsset) => Promise<string>;
   /**
@@ -342,6 +360,8 @@ interface ActiveOffer {
   notes?: string;
   prompt: number;
   readyFile?: string;
+  offerId?: string;
+  remote?: boolean;
   state: TrayUpdate["state"];
 }
 
@@ -366,6 +386,15 @@ export function updateLoopOf(
   },
   machine: UpdateMachine = {
     check: () => checkForUpdate(),
+    phone: {
+      enabled: () => settings().updateChecks !== false,
+      eligible: mayOffer,
+      result: outcome,
+      publish: publishWindows,
+      take: readDecision,
+      arm: armRecovery,
+      refused: markRefused,
+    },
     download: downloadAcceptedUpdate,
     handoffOf: handoffToVelopack,
   }
@@ -375,6 +404,83 @@ export function updateLoopOf(
   let checking: Promise<void> | undefined;
   let downloading: Promise<void> | undefined;
   let minutes = 0;
+  const phone = machine.phone;
+  let installing: string | undefined;
+  const enabled = () => !phone || phone.enabled();
+  const withdraw = () => {
+    if (offer) {
+      offer = undefined;
+      onChange?.();
+    }
+  };
+  function heartbeat() {
+    if (!phone) return;
+    try {
+      const result = phone.result();
+      if (installing) {
+        phone.publish({ phase: "installing", target: installing });
+        return;
+      }
+      if (
+        !enabled() ||
+        result?.phase === "manual" ||
+        result?.phase === "checking"
+      )
+        withdraw();
+      if (!offer) {
+        phone.publish(result ?? { phase: "current" });
+        return;
+      }
+      const active = offer;
+      const target = active.asset.Version;
+      const details = { target, notes: active.notes };
+      if (active.state !== "available") {
+        phone.publish({
+          ...details,
+          phase: {
+            error: "failed",
+            waiting_idle: "waiting",
+            downloading: "downloading",
+          }[active.state],
+        });
+        return;
+      }
+      if (result?.target === target) {
+        active.offerId = undefined;
+        phone.publish(result);
+        return;
+      }
+      if (!active.offerId && phone.eligible(active.asset))
+        active.offerId = crypto.randomUUID();
+      const id = active.offerId;
+      if (id) {
+        const decision = phone.take(id);
+        if (decision) {
+          active.offerId = undefined;
+          if (decision === "later") later(target);
+          if (
+            decision === "update" &&
+            enabled() &&
+            phone.eligible(active.asset)
+          ) {
+            active.remote = true;
+            void accept(target);
+          }
+          heartbeat();
+          return;
+        }
+      }
+      phone.publish({
+        ...details,
+        phase: id ? "available" : "desktop",
+        offerId: id,
+        deferred: active.deferred,
+      });
+    } catch (error) {
+      if (offer) offer.offerId = undefined;
+      onError?.(error);
+    }
+  }
 
   const trayUpdate = (): TrayUpdate | undefined =>
     offer === undefined
@@ -395,17 +501,42 @@ export function updateLoopOf(
     ) {
       return false;
     }
+    if (!enabled()) {
+      withdraw();
+      return false;
+    }
+    const accepted = offer;
     const handoff = machine.handoffOf(offer.readyFile);
     if (handoff === undefined) {
       return false;
     }
+    if (phone && (accepted.remote || phone.eligible(accepted.asset))) {
+      if (!phone.eligible(accepted.asset)) {
+        withdraw();
+        return false;
+      }
+      installing = accepted.asset.Version;
+      heartbeat();
+      quit(async () => {
+        try {
+          const heartbeatTimer = setInterval(heartbeat, 10 * SECOND);
+          const armed = await phone
+            .arm(accepted.asset)
+            .finally(() => clearInterval(heartbeatTimer));
+          if (!enabled() || !armed())
+            throw new Error("Windows update cancelled");
+          await handoff();
+        } catch (error) {
+          if (phone.result()?.phase !== "checking") {
+            phone.refused(accepted.asset);
+          }
+          throw error;
+        }
+      });
+    } else quit(handoff);
     offer = undefined;
-    quit(handoff);
     return true;
   };
-
-  const isCurrentOffer = (version: string): boolean =>
-    offer?.asset.Version === version;
 
   const isBusyOffer = (): boolean =>
     offer !== undefined &&
@@ -422,13 +553,22 @@ export function updateLoopOf(
         if (isBusyOffer()) {
           return;
         }
-        if (asset === undefined) {
+        const result = phone?.result();
+        if (
+          !enabled() ||
+          asset === undefined ||
+          result?.phase === "checking" ||
+          result?.phase === "manual"
+        ) {
           if (offer !== undefined) {
             offer = undefined;
             onChange?.();
           }
           return;
         }
+        // Suppress repeated phone and desktop prompts after recovery. Keep a deliberate tray retry,
+        // which still has to pass the same verification and recovery checks.
+        const suppress = result?.target === asset.Version;
         const notes = releaseNotesOf(asset.ReleaseNotes);
         if (
           offer === undefined ||
@@ -437,7 +577,7 @@ export function updateLoopOf(
           promptSeq += 1;
           offer = {
             asset,
-            deferred: false,
+            deferred: suppress,
             notes,
             prompt: promptSeq,
             state: "available",
@@ -445,29 +585,32 @@ export function updateLoopOf(
           onChange?.();
           return;
         }
-        if (asset.Version === offer.asset.Version) {
-          const shouldRemind = offer.deferred || offer.state === "error";
-          if (shouldRemind) {
-            promptSeq += 1;
-          }
-          const changed =
-            shouldRemind ||
-            offer.notes !== notes ||
-            offer.asset.SHA256 !== asset.SHA256 ||
-            offer.asset.Size !== asset.Size ||
-            offer.asset.FileName !== asset.FileName;
-          offer = {
-            ...offer,
-            asset,
-            deferred: false,
-            error: shouldRemind ? undefined : offer.error,
-            notes,
-            prompt: shouldRemind ? promptSeq : offer.prompt,
-            state: "available",
-          };
-          if (changed) {
-            onChange?.();
-          }
+        if (asset.Version !== offer.asset.Version) {
+          withdraw();
+          return;
+        }
+        const shouldRemind =
+          (!suppress && offer.deferred) || offer.state === "error";
+        const changed =
+          offer.asset.RollbackShape !== asset.RollbackShape ||
+          shouldRemind ||
+          offer.notes !== notes ||
+          offer.asset.SHA256 !== asset.SHA256 ||
+          offer.asset.Size !== asset.Size ||
+          offer.asset.FileName !== asset.FileName;
+        if (changed) promptSeq += 1;
+        offer = {
+          ...offer,
+          asset,
+          deferred: suppress,
+          error: shouldRemind ? undefined : offer.error,
+          notes,
+          prompt: promptSeq,
+          offerId: changed ? undefined : offer.offerId,
+          state: "available",
+        };
+        if (changed) {
+          onChange?.();
         }
       } catch (error) {
         onError?.(error);
@@ -491,6 +634,8 @@ export function updateLoopOf(
     offer = {
       ...offer,
       deferred: true,
+      offerId: undefined,
+      remote: false,
       error: undefined,
       state: "available",
     };
@@ -507,18 +652,23 @@ export function updateLoopOf(
     if (isBusyOffer()) {
       return downloading ?? Promise.resolve();
     }
+    if (!enabled()) {
+      withdraw();
+      return Promise.resolve();
+    }
     const acceptedAsset = offer.asset;
     offer = {
       ...offer,
       deferred: false,
       error: undefined,
       state: "downloading",
+      offerId: undefined,
     };
     onChange?.();
     downloading = (async () => {
       try {
         const file = await machine.download(acceptedAsset);
-        if (!isCurrentOffer(acceptedAsset.Version)) {
+        if (offer?.asset !== acceptedAsset) {
           return;
         }
         offer = {
@@ -531,7 +681,7 @@ export function updateLoopOf(
         }
       } catch (error) {
         onError?.(error);
-        if (!isCurrentOffer(acceptedAsset.Version)) {
+        if (offer?.asset !== acceptedAsset) {
           return;
         }
         promptSeq += 1;
@@ -559,5 +709,13 @@ export function updateLoopOf(
     tryApply();
   };
 
-  return { accept, later, look, tick, trayUpdate };
+  return {
+    accept,
+    later,
+    look,
+    tick,
+    trayUpdate,
+    heartbeat,
+    deferred: () => offer?.deferred,
+  };
 }

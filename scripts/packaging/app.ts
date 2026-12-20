@@ -38,6 +38,7 @@ import { buildEmbeddedT3 } from "./embedded-t3-build";
 import { EMBEDDED_T3_PIN } from "./embedded-t3-pin";
 import { copyGoogleClient } from "./google-client";
 import { buildHelper, writeEntitlements } from "./helper";
+import { writeRollbackShape } from "./rollback-shape";
 
 // Life.app, assembled: the menu-bar app (apps/mac/, Swift) as its executable, the helper (scripts/packaging/helper.ts) in
 // Contents/Helpers with its files in Contents/Resources/life, and what voice's launchd jobs run (`host/processes/voice.ts`): its
@@ -200,6 +201,7 @@ const buildMacApp = async (): Promise<void> => {
   ).trim();
   await Promise.all([
     cp(join(bin, "LifeApp"), join(contents, "MacOS", "Life")),
+    cp(join(bin, "LifeRecovery"), join(helpers, "LifeRecovery")),
     cp(join(bin, "life-eventkit"), join(helpers, "life-eventkit")),
     run(["ditto", join(bin, "Sparkle.framework"), framework]),
   ]);
@@ -209,6 +211,7 @@ const buildMacApp = async (): Promise<void> => {
   });
   // Inside out (no --deep): Sparkle's Autoupdate and Updater.app in parallel, then Sparkle.framework.
   await Promise.all([
+    sign(join(helpers, "LifeRecovery")),
     signWith(appEntitlements, join(helpers, "life-eventkit")),
     sign(join(framework, "Versions", "B", "Autoupdate")),
     sign(join(framework, "Versions", "B", "Updater.app")),
@@ -307,6 +310,7 @@ const unpackVoiceTools = async (): Promise<void> => {
 };
 
 const copyResources = async (): Promise<void> => {
+  writeRollbackShape(resources);
   const [embedderModel] = await Promise.all([
     fetched(EMBEDDER_FILE),
     mkdir(join(resources, "embedder"), { recursive: true }),

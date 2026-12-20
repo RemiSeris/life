@@ -24,12 +24,15 @@ struct InboxTab<BottomBar: View>: View {
         PageRouter(path: Bindable(door).inboxPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: Metrics.Spacing.xl) {
+                    HostUpdateRow(inSettings: false)
                     OwnerVoiceInvitation()
                     if onboarding.record.isBegun {
                         OnboardingView(isCompactByDefault: true, isInterviewShown: .constant(false))
                     }
                     ForEach(life.cards.inbox.parts, id: \.part) { part($0) }
-                    if life.cards.inbox.parts.isEmpty, life.cards.read.value != nil { empty }
+                    if life.cards.inbox.parts.isEmpty, life.cards.read.value != nil, !life.hostUpdates.showsInInbox {
+                        empty
+                    }
                 }
                 .frame(maxWidth: Metrics.cardReadingWidth, alignment: .leading)
                 .frame(maxWidth: .infinity, alignment: .center)

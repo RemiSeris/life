@@ -1,3 +1,4 @@
+import LifeReadState
 import LifeNavigation
 import LifeThreadState
 import LifeWire
@@ -12,6 +13,11 @@ import UIKit
 /// Pendant dot, Asks, Matters, and Profiles pushed natively over it (`OutsideThread`); Inbox, what waits on him
 /// (`InboxTab`); and Messaging, his chats (`MessagingTab`). Before that, onboarding alone, no tab bar.
 struct RootView: View {
+    private struct UpdateWatch: Equatable {
+        let pairing: PairedLife?
+        let revision: Int
+    }
+
     private struct OverlayContext {
         let ref: String
         let title: String
@@ -79,7 +85,7 @@ struct RootView: View {
                         let isOn: Bool = door.selectedTab == .inbox
                         Label(GlanceCopy.inbox, image: isOn ? "tab.inbox" : "tab.inbox.outline")
                     }
-                    .badge(life.cards.waitingCount ?? 0)
+                    .badge(life.inboxWaitingCount)
                     .accessibilityIdentifier(AID.inboxTab)
                     Tab(value: AppTab.messaging) {
                         MessagingTab()
@@ -198,6 +204,12 @@ struct RootView: View {
         .onChange(of: capture.lastCaughtUp) { onboarding.reporter.caughtUp() }
         .onChange(of: capture.cardPushes) {
             cardPushed()
+        }
+        .task(
+            id: UpdateWatch(pairing: scenePhase == .active ? life.pairedLife : nil, revision: life.hostUpdates.revision)
+        ) {
+            guard scenePhase == .active, let paired = life.pairedLife, let exchange = life.hostExchange else { return }
+            await life.hostUpdates.follow(paired, exchange: exchange)
         }
         // Messaging's held poll while it is in front; the tab badge's reads while Life is; neither in the background
         // nor before a pairing.
