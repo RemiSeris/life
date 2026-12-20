@@ -27,6 +27,7 @@ public actor CoreBluetoothTransport: PendantTransport {
     private let omiClockUUID = CBUUID(string: OmiGATT.timeWrite)
     private let omiSettingsUUID = CBUUID(string: OmiGATT.settingsService)
     private let omiDimRatioUUID = CBUUID(string: OmiGATT.dimRatio)
+    private let omiChargingStatusUUID = CBUUID(string: OmiGATT.chargingStatus)
     private let deviceInfoUUID = CBUUID(string: OmiGATT.deviceInfoService)
     private let firmwareRevisionUUID = CBUUID(string: OmiGATT.firmwareRevision)
     private let modelNumberUUID = CBUUID(string: OmiGATT.modelNumber)
@@ -49,6 +50,7 @@ public actor CoreBluetoothTransport: PendantTransport {
     private var clockCharacteristic: CBCharacteristic?
     private var lightCharacteristic: CBCharacteristic?
     private var batteryCharacteristic: CBCharacteristic?
+    private var chargingCharacteristic: CBCharacteristic?
     private var notifying = false
     private var reportedReady = false
     private var writes:
@@ -152,8 +154,11 @@ public actor CoreBluetoothTransport: PendantTransport {
     }
 
     public func readBattery() {
-        guard let peripheral, peripheral.state == .connected, let batteryCharacteristic else { return }
-        peripheral.readValue(for: batteryCharacteristic)
+        guard let peripheral, peripheral.state == .connected else { return }
+        if let batteryCharacteristic { peripheral.readValue(for: batteryCharacteristic) }
+        if let chargingCharacteristic, chargingCharacteristic.properties.contains(.read) {
+            peripheral.readValue(for: chargingCharacteristic)
+        }
     }
 
     // MARK: Delegate callbacks (on the queue)
@@ -213,7 +218,8 @@ public actor CoreBluetoothTransport: PendantTransport {
             case batteryServiceUUID: target.discoverCharacteristics([batteryLevelUUID], for: service)
             case omiStorageUUID: target.discoverCharacteristics([omiControlUUID], for: service)
             case omiTimeUUID: target.discoverCharacteristics([omiClockUUID], for: service)
-            case omiSettingsUUID where kind == .omi: target.discoverCharacteristics([omiDimRatioUUID], for: service)
+            case omiSettingsUUID where kind == .omi:
+                target.discoverCharacteristics([omiDimRatioUUID, omiChargingStatusUUID], for: service)
             case deviceInfoUUID where kind == .omi:
                 target.discoverCharacteristics(
                     [firmwareRevisionUUID, modelNumberUUID], for: service)
@@ -236,6 +242,10 @@ public actor CoreBluetoothTransport: PendantTransport {
             // Kept only if writable: a write the firmware can't take would hold the one write queue.
             case omiDimRatioUUID where characteristic.properties.contains(.write):
                 lightCharacteristic = characteristic
+            case omiChargingStatusUUID:
+                chargingCharacteristic = characteristic
+                if characteristic.properties.contains(.read) { target.readValue(for: characteristic) }
+                if characteristic.properties.contains(.notify) { target.setNotifyValue(true, for: characteristic) }
             case firmwareRevisionUUID, modelNumberUUID: target.readValue(for: characteristic)
             case batteryLevelUUID:
                 batteryCharacteristic = characteristic
@@ -274,6 +284,10 @@ public actor CoreBluetoothTransport: PendantTransport {
     }
 
     fileprivate func didUpdateValue(_ characteristic: CBCharacteristic, value: Data?) {
+        if characteristic.uuid == omiChargingStatusUUID {
+            continuation.yield(.chargingStatus(value.flatMap(OmiGATT.parseChargingStatus)))
+            return
+        }
         guard let value else { return }
         switch characteristic.uuid {
         case dataUUID, omiControlUUID: continuation.yield(.notification(value))
@@ -332,6 +346,7 @@ public actor CoreBluetoothTransport: PendantTransport {
         clockCharacteristic = nil
         lightCharacteristic = nil
         batteryCharacteristic = nil
+        chargingCharacteristic = nil
         notifying = false
         reportedReady = false
         writeInFlight = false

@@ -115,6 +115,35 @@ private struct OmiHarness {
         #expect(first.deviceTimeMillis % 1000 == 0, "a whole UTC second")
     }
 
+    /// Charging status (`19B10013`) updates live on a connection, clears on an unreadable/malformed refresh without
+    /// reconnecting, and clears on disconnect so a resting Omi never retains a stale charger flag.
+    @Test func readsChargingStatusAndClearsOnUnreadableAndDisconnect() async throws {
+        let harness = OmiHarness(freesOnDelivery: false, custody: true)
+        await harness.fake.holdAdvances()
+        await harness.fake.setBattery(1)
+        await harness.fake.setCharging(true)
+        await harness.fake.record(30)
+        await harness.run {
+            #expect(await eventually { await harness.fake.waitingAdvances > 0 }, "connected, mid-drain")
+            #expect(await harness.coordinator.status.charging?.value == .charging)
+
+            // Same connection: 1 -> unreadable/malformed clears the prior positive reading immediately.
+            await harness.fake.setCharging(nil)
+            #expect(await eventually { await harness.coordinator.status.charging == nil })
+
+            // Same connection: explicit 0 reports confirmed not charging.
+            await harness.fake.setCharging(false)
+            #expect(await eventually { await harness.coordinator.status.charging?.value == .notCharging })
+
+            // Same connection back to 1, then finish drain and disconnect: resting clears charging.
+            await harness.fake.setCharging(true)
+            #expect(await eventually { await harness.coordinator.status.charging?.value == .charging })
+            await harness.fake.releaseAdvances()
+            #expect(await harness.rested())
+            #expect(await harness.coordinator.status.charging == nil)
+        }
+    }
+
     @Test func aSyncConnectsAgainAndReadsOnlyWhatIsNew() async throws {
         let harness = OmiHarness()
         await harness.fake.record(10)
@@ -834,13 +863,88 @@ extension OmiDrain {
 
     @Test func onlyRecentPowerReadingsCountForAStart() {
         let now = Date(timeIntervalSince1970: 1_000_000)
+        let id = UUID()
         var status = CaptureStatus()
         status.batteryPercent = Observed(80, at: now.addingTimeInterval(-60))
         #expect(status.omiUpdatePower(now: now).battery == 80)
         status.batteryPercent = Observed(31, at: now.addingTimeInterval(-CaptureStatus.omiUpdatePowerMaxAge - 1))
         #expect(status.omiUpdatePower(now: now).battery == nil, "an old reading is read again first")
+        status.connection = .ready(id)
+        status.charging = Observed(.charging, at: now.addingTimeInterval(-10))
+        #expect(status.omiUpdatePower(now: now).isCharging)
+        status.charging = Observed(.charging, at: now.addingTimeInterval(-400))
+        #expect(
+            !status.omiUpdatePower(now: now).isCharging, "charging past the 360 s freshness window never authorizes")
         status.charging = Observed(.charging, at: now.addingTimeInterval(-3600))
         #expect(!status.omiUpdatePower(now: now).isCharging)
+        status.charging = Observed(.notCharging, at: now.addingTimeInterval(-10))
+        #expect(!status.omiUpdatePower(now: now).isCharging)
+        status.connection = .busyElsewhere(id)
+        status.charging = Observed(.charging, at: now.addingTimeInterval(-10))
+        #expect(!status.omiUpdatePower(now: now).isCharging, "a disconnected charger reading never authorizes a start")
+    }
+
+    /// A disconnected charger flag (after the firmware gate lets go) never unlocks a low-battery update; only a live
+    /// connected charger reading (e.g. held at setup) does, and unplugging blocks it immediately.
+    @Test func disconnectedChargerReadingNeverAuthorizesLowBatteryUpdate() async throws {
+        // 3.0.19 at 10% on charger: gate disconnects into busyElsewhere, clearing charging so update cannot start.
+        let letGo = OmiHarness(freesOnDelivery: false, custody: true)
+        await letGo.fake.reportFirmware("3.0.19")
+        await letGo.fake.setBattery(10)
+        await letGo.fake.setCharging(true)
+        let (letGoUpdater, _) = updater(letGo, upload: fakeUpload(letGo, .installed))
+        await run(letGo) {
+            #expect(await letGo.isLetGo())
+            let status = await letGo.status()
+            #expect(status.charging == nil)
+            #expect(!status.omiUpdatePower(now: letGo.clock.date).isCharging)
+            letGoUpdater.start(status, peripheral: letGo.fake.id)
+            #expect(letGoUpdater.state == .idle)
+        }
+
+        // 3.0.24 held at setup (stays connected .ready): live charging at 10% allows start, unreadable blocks it.
+        let live = OmiHarness(freesOnDelivery: false, custody: true)
+        await live.fake.reportFirmware("3.0.24")
+        await live.fake.setBattery(10)
+        await live.fake.setCharging(true)
+        await live.fake.record(10)
+        let (liveUpdater, _) = updater(live, upload: fakeUpload(live, .installed))
+        await liveUpdater.checkAtSetup(linksUp: 0)
+        await run(live) {
+            #expect(await soon { liveUpdater.isSetupStep })
+            let onCharger = await live.status()
+            #expect(onCharger.omiUpdatePower(now: live.clock.date) == (10, true))
+
+            // Unreadable refresh on the same connection blocks start immediately.
+            await live.fake.setCharging(nil)
+            #expect(await soon { await live.status().charging == nil })
+            liveUpdater.start(await live.status(), peripheral: live.fake.id)
+            #expect(liveUpdater.state == .idle)
+
+            // Live charging returns on the same connection: update starts and installs.
+            await live.fake.setCharging(true)
+            #expect(await soon { await live.status().charging?.value == .charging })
+            liveUpdater.start(await live.status(), peripheral: live.fake.id)
+            #expect(await until(live) { liveUpdater.state == .installed })
+        }
+    }
+
+    @Test func chargingNeverEnablesAnUpdateOn3021() async throws {
+        let harness = OmiHarness()
+        await harness.fake.reportFirmware("3.0.21")
+        await harness.fake.setBattery(100)
+        await harness.fake.setCharging(true)
+        await harness.fake.record(5)
+        let (updater, _) = updater(harness, upload: fakeUpload(harness, .installed))
+        await run(harness) {
+            #expect(await harness.rested())
+            var liveStatus = await harness.status()
+            liveStatus.connection = .ready(harness.fake.id)
+            liveStatus.charging = Observed(.charging, at: harness.clock.date)
+            #expect(updater.offer(for: liveStatus) == nil)
+            updater.start(liveStatus, peripheral: harness.fake.id)
+            #expect(updater.state == .idle)
+        }
     }
 
     @Test func noUpdateStartsWithoutItsBatteryRead() async throws {
