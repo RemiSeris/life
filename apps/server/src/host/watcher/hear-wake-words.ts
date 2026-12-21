@@ -33,6 +33,7 @@ import {
 } from "../../sources/voice-server/voice-turns";
 import {
   ask,
+  GAP_MS,
   readAskForRef,
   readLatestSpokenAsk,
 } from "../owner-requests/asks";
@@ -79,8 +80,6 @@ export const wakes = () => ({
   isName: (word: string) => NAMES.has(asHeard(word)),
   wake: WAKE,
 });
-/** A pause longer than this between two of his turns (one's end to the next's start) closes the ask. */
-const GAP_MS = 15_000;
 /** Boundary jitter tolerance when matching an on-device wake interval to a turn whose "Hey" was clipped by overlapping speech. */
 const WAKE_OVERLAP_TOLERANCE_MS = 500;
 
@@ -125,7 +124,9 @@ const isSplitWake = (t: Turn | undefined, next: Turn | undefined): boolean =>
   LEADING_NAME.test(next.text);
 
 /** True when `t`'s capture span overlaps its job's on-device wake interval (within boundary tolerance). */
-const overlapsWakeRange = (t: Turn | undefined): boolean => {
+const overlapsWakeRange = (
+  t: Turn | undefined
+): t is Turn & { wake: { end: string; start: string } } => {
   if (!t?.wake) {
     return false;
   }
@@ -477,9 +478,12 @@ export const hear = async (
     const firstIdx = a.turns[0] ?? -1;
     const firstTurn = turns[firstIdx];
     const secondTurn = turns[firstIdx + 1];
-    const isWakeMarked =
-      overlapsWakeRange(firstTurn) ||
-      (isSplitWake(firstTurn, secondTurn) && overlapsWakeRange(secondTurn));
+    // The phone's own wake mark this ask matched: its `start` is the key the phone shows the ask's state by.
+    const wakeTurn = overlapsWakeRange(firstTurn)
+      ? firstTurn
+      : isSplitWake(firstTurn, secondTurn) && overlapsWakeRange(secondTurn)
+        ? secondTurn
+        : undefined;
     ask(
       { at: a.at, quote: a.quote, ref: a.ref },
       {
@@ -487,7 +491,7 @@ export const hear = async (
         confidence: a.confidence,
         conversation,
         turns: a.turns,
-        ...(isWakeMarked ? { wakeMarked: true } : {}),
+        ...(wakeTurn ? { wakeStart: wakeTurn.wake.start } : {}),
       },
       "watch",
       "heard its wake",
