@@ -347,7 +347,8 @@ const earliestDeadlineOf = (
  * When an assignment's next turn is due and why, from its own turns and events, or null while its turn runs: a failed
  * turn's retry; else the soonest of his answer (at once, or, its retries spent, the last retry's gap after the last
  * failure, and an event on someone or something he said to handle directly, `isDirect`), another event (`settleMs` after the newest, at most `eventGap` (his `eventWakeGapMinutes`) or `settleMs` after the first, and `turnGap` after its last turn) and its
- * deadline. Whether its agent's session runs another turn is the clock's to check.
+ * deadline; its retries spent, none of these before the last retry's gap after the last failure. Whether its agent's
+ * session runs another turn is the clock's to check.
  */
 export function nextWakeOf(
   s: Pick<AssignmentRow, "opened_at" | "wait_until">,
@@ -373,14 +374,17 @@ export function nextWakeOf(
   // His answer to its request, its lapse or its withdrawal, a card's contest (`draft.contested`, 10 minutes to act) and
   // his spoken ask, and the main session's question (its own cause): each wakes the agent at once.
   // His answer first; an event on what he said to handle directly is at once too, as an event (`causeOf`).
+  // Its retries spent (turns that never began drop nothing, so his answer or a matter's deadline event stays queued),
+  // nothing wakes it before the last retry's gap after the last failure, never at once.
+  const spent =
+    last?.ended_at && failures > RETRIES.length
+      ? at(last.ended_at) + (RETRIES.at(-1) ?? 0)
+      : 0;
+  const floored = (w: { at: number; cause: WakeCause } | null) =>
+    w === null ? null : { ...w, at: Math.max(w.at, spent) };
   const answer =
     events.find((e) => AT_ONCE.includes(e.name)) ?? events.find(isDirect);
   if (answer) {
-    // Its retries spent (turns that never began drop nothing), his answer is tried again at the last retry's gap, never at once.
-    const spent =
-      last?.ended_at && failures > RETRIES.length
-        ? at(last.ended_at) + (RETRIES.at(-1) ?? 0)
-        : 0;
     return {
       at: Math.max(at(answer.received_at), spent),
       cause: causeOf(answer, isDirect),
@@ -394,7 +398,7 @@ export function nextWakeOf(
       : events.filter((e) => e !== deadlineEvent);
   const [first] = rest;
   if (first === undefined) {
-    return deadline;
+    return floored(deadline);
   }
   const newest = Math.max(...rest.map((e) => at(e.received_at)));
   const event = {
@@ -407,7 +411,9 @@ export function nextWakeOf(
     ),
     cause: "event" as const,
   };
-  return deadline === null || event.at < deadline.at ? event : deadline;
+  return floored(
+    deadline === null || event.at < deadline.at ? event : deadline
+  );
 }
 
 /**

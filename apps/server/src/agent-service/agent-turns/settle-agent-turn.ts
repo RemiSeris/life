@@ -305,9 +305,22 @@ const reportNoResult = (
 ): void =>
   void deliverHandedWork(db, assignment, { isFailure: true, refs: [], text });
 
-/** After a failed turn of `s`: direct non-Matter tasks fall back to `defaultWaitOf`; Matters never silently invent a renewal timer. */
+/**
+ * After a failed turn of `s`: direct non-Matter tasks fall back to `defaultWaitOf`; Matters never silently invent a
+ * renewal timer. A Matter's run of failures where no turn began (its runtime never started it) is not the agent's: the
+ * assignment stays open on its own wait and watch, untouched (a default wait would silence it in requests-only mode),
+ * tried again once its next wake comes due (`nextWakeOf`'s floor after spent retries).
+ */
 function afterFailure({ db }: AgentService, a: AgentRow, s: AssignmentRow) {
-  if (isWaiting(a, s) && failuresOf(lastTurns(db, s.id)) >= MAX_HANDED) {
+  const turns = lastTurns(db, s.id);
+  const failures = failuresOf(turns);
+  if (isWaiting(a, s) && failures >= MAX_HANDED) {
+    if (
+      s.matter_id !== null &&
+      turns.slice(0, failures).every((t) => t.begun_at === null)
+    ) {
+      return;
+    }
     reportNoResult(db, s.id, KEPT_FAILING);
     if (s.matter_id !== null) {
       closeOpenAssignment(db, s.id, {
