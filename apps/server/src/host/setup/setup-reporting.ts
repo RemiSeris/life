@@ -84,7 +84,6 @@ const MacOperation = z.enum([
   "voice-sign-in-chatgpt",
   "web-address-pick",
   "web-address-read",
-  "whatsapp-enable",
   "whatsapp-qr",
 ]);
 const MacStep = z.enum(SETUP_CATALOG.pages);
