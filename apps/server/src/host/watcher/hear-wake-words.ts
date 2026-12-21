@@ -13,6 +13,7 @@ import {
 } from "../../sources/voice-server/voice-server-speech";
 import type { Store } from "../../sources/voice-server/voice-store";
 import {
+  parseTurnRef,
   turnRef,
   turnsBetween,
   whose,
@@ -49,6 +50,8 @@ export const wakeWords = (t: Turn): string[] =>
 /** One turn as the hearing sees it: whose it is (his, unattributed, someone else's) and its words. */
 export interface Turn {
   at: string;
+  /** How the voice server attributed its speaker: `owner` (manual answer) never verifies a wake span. */
+  basis?: "owner" | "recognized" | null;
   /** When it ended, and when the voice server's feed first brought it (both `at` on a turn stored before 20 Oct). */
   end: string;
   ref: string;
@@ -418,6 +421,7 @@ async function readHeardTurns(
     }
     return {
       at: t.at,
+      basis: t.basis,
       end: t.end ?? t.at,
       ref: turnRef(t.jobId, t.turnIndex, t.at),
       seen: t.seen ?? t.at,
@@ -530,8 +534,24 @@ export const hear = async (
     holdUntil(Date.parse(last.end) + MIN);
   }
 
-  // Check every word before either dispatch path. A refusal consumes the same
-  // stable ref so a late naming update cannot run a request after asking for a retry.
+  const hasSilentMarkedWakeEnd = (spanTurns: readonly Turn[]): boolean => {
+    const seen = new Set<string>();
+    for (const t of spanTurns) {
+      const jobId = parseTurnRef(t.ref)?.jobId;
+      if (jobId === undefined || jobId === "" || seen.has(jobId)) {
+        continue;
+      }
+      seen.add(jobId);
+      if (readAskForRef(`wake:${jobId}`)?.after.markedWakeEnd !== undefined) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Check every word before either dispatch path. A refusal or silent marked-wake end is final, and a
+  // turn attributed to the owner by an owner answer (`basis === "owner"`) never verifies a wake span:
+  // held spans stay held until NAMING_MS and then refuse.
   const verified = (span: ReturnType<typeof spansIn>[number]): boolean => {
     const prior = readAskForRef(span.ref);
     if (
@@ -539,23 +559,31 @@ export const hear = async (
       (prior.instruction?.quote ?? "") === ""
     )
       return false;
-    const unknown = span.turns.flatMap((i) => {
-      const t = turns[i];
-      return t?.who === "unknown" ? [Date.parse(t.seen)] : [];
-    });
-    if (unknown.length) {
+    const spanTurns = span.turns.flatMap((i) => turns[i] ?? []);
+    if (hasSilentMarkedWakeEnd(spanTurns)) {
+      return false;
+    }
+    const isUnverified = (t: Turn): boolean =>
+      t.who === "unknown" || (t.who === "me" && t.basis === "owner");
+    const unverified = spanTurns.flatMap((t) =>
+      isUnverified(t) ? [Date.parse(t.seen)] : []
+    );
+    if (unverified.length) {
       if (prior) return false; // Uncovered tails have their own check.
-      const deadline = Math.min(...unknown) + NAMING_MS;
+      const deadline = Math.min(...unverified) + NAMING_MS;
       if (now < deadline) {
         holdUntil(deadline);
       } else {
+        const wakeTurn = spanTurns.find(isUnverified) ?? spanTurns[0];
         ask(
           { at: span.at, quote: "", ref: span.ref },
           {
             agent: AGENT_SERVICE_ID,
             confidence: "low",
             conversation,
+            turnRefs: spanTurns.map((t) => t.ref),
             turns: span.turns,
+            ...(wakeTurn ? { wakeTurnRef: wakeTurn.ref } : {}),
             ...(candidates.includes(span)
               ? markOfTurns(turns, span.turns)
               : { trigger: "continuation" }),

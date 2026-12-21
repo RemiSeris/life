@@ -1,11 +1,16 @@
+import { existsSync } from "node:fs";
+
 import { HOUR, iso } from "../../core/clock";
-import type { Store } from "./voice-store";
+import type { LedgerEntry } from "../../records/ledger-entry";
+import { readStore, type Store, storeFiles } from "./voice-store";
 
 // The recorded turns and conversations Life reads from its store of the voice server's feed, and the hearing's marks.
 
 /** A recorded turn: where its words are (`readTranscript(jobId)[turnIndex]`), when, and who the voice server says spoke. */
 export interface VoiceTurn {
   at: string;
+  /** How the voice server attributed the speaker: owner answer (`owner`), automatic recognition (`recognized`), or unknown/legacy (`null`). */
+  basis: "owner" | "recognized" | null;
   /** When it ended, and when the feed first brought it; null on a turn stored before 20 Oct. */
   end: string | null;
   jobId: string;
@@ -34,11 +39,206 @@ export const LIVE =
 /** A transcript turn's ref, the `<job>:<turn>@<instant>` every reader cites. */
 export const turnRef = (job: string, turn: number, at: string) =>
   `${job}:${turn}@${at}`;
-const TURN_REF = /^([^:\s]+):(\d+)@\S+$/;
+const TURN_REF = /^([^:\s]+):(\d+)@(\S+)$/;
 /** A turn ref's recording and turn, or null for any other id. */
 export const parseTurnRef = (ref: string) => {
   const [, jobId, turn] = TURN_REF.exec(ref) ?? [];
   return jobId ? { jobId, turnIndex: Number(turn) } : null;
+};
+
+/** A turn ref's recording, turn and instant (`<job>:<turn>@<at>`), or null for any other id. */
+export const parseTurnRefAt = (ref: string) => {
+  const [, jobId, turn, at] = TURN_REF.exec(ref) ?? [];
+  return jobId !== undefined &&
+    jobId !== "" &&
+    at !== undefined &&
+    Number.isFinite(Date.parse(at))
+    ? { at, jobId, turnIndex: Number(turn) }
+    : null;
+};
+
+/**
+ * Whether ledger ask `a` is a voice-verification refusal (ordinary unverified wake or silent
+ * `voiceUnknown` marked-wake end). Continuations are included here only when `includeContinuations` is true.
+ */
+export const isVoiceRefusalAsk = (
+  a: LedgerEntry,
+  { includeContinuations = false }: { includeContinuations?: boolean } = {}
+): boolean => {
+  if (a.kind !== "ask" || a.via !== "watch") {
+    return false;
+  }
+  if (a.after.markedWakeEnd === "voiceUnknown") {
+    return true;
+  }
+  if (a.why === "speaker not identified" && a.after.confidence === "low") {
+    return (
+      a.after.trigger === undefined ||
+      (includeContinuations && a.after.trigger === "continuation")
+    );
+  }
+  return false;
+};
+
+/** Authoritative stored turns for one recording, read from the local voice store. */
+export type TurnsOfJob = (jobId: string) => readonly VoiceTurn[];
+
+const EMPTY_NAMES = new Map<string, string>();
+
+const turnsOfJobInStore = (store: Store, jobId: string): VoiceTurn[] =>
+  store.db
+    .query<VoiceTurnRow, [string]>(
+      "select * from turns where job_id = ? order by start_at, turn_index"
+    )
+    .all(jobId)
+    .map((row) => voiceTurnOf(row, EMPTY_NAMES));
+
+/**
+ * Runs `read` with a lazily-opened read-only voice-turn lookup, closing the store after.
+ * Never opens or creates `voice.sqlite` when no historical lookup is needed or no store exists.
+ */
+export function withVoiceTurnLookup<T>(read: (turnsOfJob: TurnsOfJob) => T): T {
+  const open: { store?: Store } = {};
+  let tried = false;
+  const cache = new Map<string, VoiceTurn[]>();
+  const lookup: TurnsOfJob = (jobId) => {
+    const hit = cache.get(jobId);
+    if (hit) {
+      return hit;
+    }
+    if (!tried) {
+      tried = true;
+      if (existsSync(storeFiles().file)) {
+        open.store = readStore();
+      }
+    }
+    const rows = open.store ? turnsOfJobInStore(open.store, jobId) : [];
+    cache.set(jobId, rows);
+    return rows;
+  };
+  try {
+    return read(lookup);
+  } finally {
+    open.store?.db.close();
+  }
+}
+
+const isUnidentifiedAuthoritatively = (t: VoiceTurn): boolean =>
+  whose(t) === "unknown" && t.basis === null;
+
+const overlapsInstant = (t: VoiceTurn, instantMs: number): boolean => {
+  const startMs = Date.parse(t.at);
+  const endMs = t.end !== null ? Date.parse(t.end) : startMs;
+  return (
+    Number.isFinite(startMs) &&
+    Number.isFinite(endMs) &&
+    startMs <= instantMs &&
+    instantMs <= endMs
+  );
+};
+
+/**
+ * Recovers `{ jobId, turnIndex, at }[]` from a voice-refusal ledger ask:
+ * - On a silent `voiceUnknown` marked-wake end: uses explicit `after.wakeTurnRef` when recorded. On a historical
+ *   end without `wakeTurnRef`, returns nothing unless authoritative speaker data shows exactly one turn overlapping
+ *   `wakeStart` and that turn is unidentified (never falls back to the whole recording).
+ * - On an ordinary refusal: prefers exact `after.turnRefs`, else recovers the first turn from `instruction.ref`
+ *   (`span.ref`) via `parseTurnRef`.
+ */
+export const voiceRefusalTurnRefsOf = (
+  a: LedgerEntry,
+  turnsOfJob?: TurnsOfJob
+): { at: string; jobId: string; turnIndex: number }[] => {
+  const fallbackAt = a.instruction?.at ?? a.at;
+  const fromRef = (ref: string) => {
+    const parsed = parseTurnRefAt(ref);
+    if (parsed) {
+      return parsed;
+    }
+    const bare = parseTurnRef(ref);
+    return bare ? { ...bare, at: fallbackAt } : null;
+  };
+  if (a.after.markedWakeEnd !== undefined) {
+    if (typeof a.after.wakeTurnRef === "string") {
+      const wake = fromRef(a.after.wakeTurnRef);
+      return wake ? [wake] : [];
+    }
+    const wakeStartMs =
+      typeof a.after.wakeStart === "string"
+        ? Date.parse(a.after.wakeStart)
+        : Number.NaN;
+    if (!(Number.isFinite(wakeStartMs) && Array.isArray(a.after.turnRefs))) {
+      return [];
+    }
+    const exact = a.after.turnRefs.flatMap((ref) => {
+      if (typeof ref !== "string") {
+        return [];
+      }
+      const parsed = fromRef(ref);
+      return parsed ? [parsed] : [];
+    });
+    const jobIds = new Set(exact.map((t) => t.jobId));
+    if (jobIds.size !== 1) {
+      return [];
+    }
+    const [jobId] = jobIds;
+    if (jobId === undefined) {
+      return [];
+    }
+    const stored = turnsOfJob
+      ? turnsOfJob(jobId)
+      : withVoiceTurnLookup((lookup) => lookup(jobId));
+    const overlapping = stored.filter((t) => overlapsInstant(t, wakeStartMs));
+    if (overlapping.length !== 1) {
+      return [];
+    }
+    const only = overlapping[0];
+    if (
+      !(
+        only &&
+        isUnidentifiedAuthoritatively(only) &&
+        exact.some(
+          (ref) => ref.jobId === only.jobId && ref.turnIndex === only.turnIndex
+        )
+      )
+    ) {
+      return [];
+    }
+    return [{ at: only.at, jobId: only.jobId, turnIndex: only.turnIndex }];
+  }
+  if (Array.isArray(a.after.turnRefs)) {
+    const exact = a.after.turnRefs.flatMap((ref) => {
+      if (typeof ref !== "string") {
+        return [];
+      }
+      const parsed = fromRef(ref);
+      return parsed ? [parsed] : [];
+    });
+    if (exact.length > 0) {
+      return exact;
+    }
+  }
+  const first =
+    typeof a.instruction?.ref === "string" ? fromRef(a.instruction.ref) : null;
+  return first ? [first] : [];
+};
+
+/**
+ * The single turn ref (`{ jobId, turnIndex }`) a refused spoken entry offers for "That was me":
+ * explicit `after.wakeTurnRef` when recorded, else the first turn recovered by `voiceRefusalTurnRefsOf`.
+ */
+export const voiceRefusalWakeTurnOf = (
+  a: LedgerEntry,
+  turnsOfJob?: TurnsOfJob
+): { jobId: string; turnIndex: number } | undefined => {
+  if (typeof a.after.wakeTurnRef === "string") {
+    const parsed = parseTurnRef(a.after.wakeTurnRef);
+    if (parsed) {
+      return parsed;
+    }
+  }
+  const first = voiceRefusalTurnRefsOf(a, turnsOfJob)[0];
+  return first ? { jobId: first.jobId, turnIndex: first.turnIndex } : undefined;
 };
 
 export const nameOf = (
@@ -55,6 +255,7 @@ export interface VoiceTurnRow {
   person_id: string | null;
   person_name: string | null;
   seen_at: string | null;
+  speaker_basis?: string | null;
   start_at: string;
   turn_index: number;
 }
@@ -205,6 +406,10 @@ export function whose(t: VoiceTurn): "me" | "unknown" | "other" {
 
 export const voiceTurnOf = (t: VoiceTurnRow, byId: Map<string, string>) => ({
   at: t.start_at,
+  basis:
+    t.speaker_basis === "owner" || t.speaker_basis === "recognized"
+      ? t.speaker_basis
+      : null,
   end: t.end_at,
   jobId: t.job_id,
   name: nameOf(t.person_id, t.person_name, byId),

@@ -1411,6 +1411,7 @@
               "too_short",
               "overlap",
               "media",
+              "someone_else",
               "quiet",
               "no_audio",
               "too_recent",
@@ -2724,6 +2725,11 @@
           "speaker": {
             "type": "object",
             "properties": {
+              "basis": {
+                "type": ["string", "null"],
+                "enum": ["owner", "recognized", null],
+                "description": "How the turn's person was attributed: an owner answer (`owner`), automatic recognition (`recognized`), or unnamed (`null`)"
+              },
               "displayName": {
                 "type": "string",
                 "description": "What every reader calls it: the person's name, else \"Speaker N\" in its conversation, as the summaries do"
@@ -2744,6 +2750,7 @@
               }
             },
             "required": [
+              "basis",
               "displayName",
               "isOwner",
               "label",
