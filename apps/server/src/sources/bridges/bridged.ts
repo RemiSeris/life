@@ -43,13 +43,11 @@ export function portalsOf(bridge: string, bridges = BRIDGES) {
       (db) =>
         db
           .query<{ igid: string; other: string | null; room: string }, []>(
-            `select json_extract(metadata, '$.igid') as igid, mxid as room, other_user_id as other from portal
+            `select cast(json_extract(metadata, '$.igid') as text) as igid, mxid as room, other_user_id as other from portal
             where mxid is not null and json_extract(metadata, '$.igid') is not null`
           )
           .all()
-          .map(
-            (p) => [String(p.igid), { other: p.other, room: p.room }] as const
-          ),
+          .map((p) => [p.igid, { other: p.other, room: p.room }] as const),
       BRIDGE_PORTAL_IGID_SHAPE,
       bridges
     ) ?? []
