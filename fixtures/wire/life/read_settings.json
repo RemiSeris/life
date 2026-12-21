@@ -49,6 +49,14 @@
       "status": "needed"
     },
     {
+      "label": "Unlock from iPhone setup",
+      "caption": "Your Mac's password once, to let your iPhone unlock it with Face ID",
+      "id": "unlock",
+      "section": "host",
+      "canOpen": true,
+      "status": "needed"
+    },
+    {
       "label": "Backup setup",
       "caption": "Keeps an encrypted copy of your memory",
       "id": "backup",
@@ -175,6 +183,12 @@
     "isHeld": true,
     "isOnBattery": false,
     "state": "on"
+  },
+  "hostUnlock": {
+    "hasRule": true,
+    "isInstalled": true,
+    "isLocked": false,
+    "trustedCode": "4821-77"
   },
   "sections": [
     {
@@ -2759,6 +2773,30 @@
       "rules": ["typed", "disable"],
       "section": "host",
       "value": true
+    },
+    {
+      "caption": "Face ID on your phone unlocks your Mac's lock screen",
+      "control": {
+        "kind": "switch"
+      },
+      "default": false,
+      "info": {
+        "default": "Off until you turn it on.",
+        "effect": "Your phone keeps a key only Face ID can use; your Mac trusts that key alone. Life never sees your Mac password. It works on a Mac that is awake and locked, not one that is asleep or just restarted.",
+        "note": "Turning it on or off needs your Mac's password once, on the Mac. Your Mac only.",
+        "title": "Unlock from iPhone",
+        "what": "Lets you unlock your Mac's lock screen from your phone with Face ID, and lets your agents ask you to when a locked Mac stops their work."
+      },
+      "isChanged": false,
+      "key": "host.unlockFromPhone",
+      "label": "Unlock from iPhone",
+      "macStep": {
+        "id": "unlock",
+        "status": "needed"
+      },
+      "rules": ["typed"],
+      "section": "host",
+      "value": false
     },
     {
       "control": {
