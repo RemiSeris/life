@@ -1,11 +1,11 @@
-# Life delivery audit and plan [IMPLEMENTING]
+# Life delivery audit and plan [DONE]
 
 Created: 2026-12-15
-Updated: 2026-12-15
-Branch: t3/life-scope-app-guides
-PRs: [#3194](https://github.com/eric-edouard/life/pull/3194), [#3196](https://github.com/eric-edouard/life/pull/3196), [#3197](https://github.com/eric-edouard/life/pull/3197)
+Updated: 2026-12-22 (Bangkok)
+Branch: t3/life-delivery-week
+PRs: [#3194](https://github.com/eric-edouard/life/pull/3194), [#3196](https://github.com/eric-edouard/life/pull/3196), [#3197](https://github.com/eric-edouard/life/pull/3197), [#3199](https://github.com/eric-edouard/life/pull/3199)
 Thread: 6f6831da-bfe3-4360-bc09-70253cdb6201
-Worktree: life-delivery-audit
+Worktree: life-delivery-week
 
 ## Milestones
 
@@ -19,17 +19,17 @@ Worktree: life-delivery-audit
 - [x] Protect publication and scope checks
 - [x] Prove reuse, recovery and direct delivery
 - [x] Land the change and verify main
-- [ ] Compare seven days of delivery outcomes
+- [x] Compare seven days of delivery outcomes
 
-## Resume here
+## Status
 
-Compare the two seven-day windows around 2026-12-14 18:47:41 UTC (squash 0752e2a6d). The one-time follow-up is scheduled for December 22 at 02:10 Bangkok time.
+Complete. See [the seven-day results](#seven-day-results). In the small owner-linked sample, the median request reached main in 39 minutes, down from 67. Strict requests took longer. Keep the lighter workflow and the release safeguards. No new gate or recurring check.
 
 ## Outcome
 
-The published tree matched the checked candidate. The live checkout advanced to the same revision. Follow-up documentation corrects the Voice instructions and attention evaluation timing. The iOS helper and SwiftUI tooling are optional. The contributor path uses offline attention fixtures and leaves live model checks to the maintainer. The comparison remains open.
+The published tree matched the checked candidate. The live checkout advanced to the same revision. Follow-up documentation corrects the Voice instructions and attention evaluation timing. The iOS helper and SwiftUI tooling are optional. The contributor path uses offline attention fixtures and leaves live model checks to the maintainer.
 
-The Markdown-only #3197 took 159.4 seconds for Swift tests alone. The check selector now treats root contributor guides in iOS and the Voice services as instructions. Keep PR admission, content scanning and instruction tests. Retain product checks for mixed changes. Track this adjustment separately in the comparison.
+The Markdown-only #3197 took 159.4 seconds for Swift tests alone. The check selector now treats root contributor guides in iOS and the Voice services as instructions. Keep PR admission, content scanning and instruction tests. Retain product checks for mixed changes. The second comparison covers this adjustment.
 
 Disposable trials passed. An isolated clone without account credentials or private skills installed with scripts disabled, ran the three example tests and pushed a topic. Raw main was refused. A maintainer applied the patch with the same author and tree. The owner publisher ran 200 tests across 17 files and confirmed the utility change on a disposable main. On a second remote the plan alone ran scrub. Reapplying the same utility diff on top reused the existing proof, ran cases and scrub and confirmed the new head. Both 161-file diffs of #3186 produced the same proof key. The publication tests cover stale inputs, refusal and interruption. No contributor was granted access.
 
@@ -138,8 +138,77 @@ Git showed 578 first-parent commits, 170 without a PR suffix and zero explicit r
 
 Reproduce using `workflow_insights` brief for Life job timings and the local `coverage.sqlite` tables. Filter deliveries and review metadata to eric-edouard/life. Use nonempty born and merged timestamps for the thread proxy. Match jobs of kind check and light by unique worktree within each thread interval, excluding intervals starting before the first observed job. Match tasks via gate_tasks.parent to distinct Life delivery parents and require a duration and complete usage. Scheduler data covers only five active dates. Exclude enclosing pushes from check time. For both windows separate direct and PR changes by affected paths and platform, compare release incidents, explicit reverts and confirmed fixes, and sample actual interventions and reopened work where traceable. Mark missing request times, owner interventions, retry reasons and uncaptured regressions unknown. Do not infer performance gains from missing samples.
 
+### Seven-day results
+
+**Keep the lighter workflow.** Changes reached main sooner in the measured sample. Owner requests touching strict paths got slower, local queue tails grew and production had long gaps. The records do not establish that either December 14 change caused those shifts. We found no demonstrated false pass, lost approval, unsafe publication or missed critical regression that warranted restoring a gate. Keep the existing release checks and repair process. Missing evidence still limits what we can rule out.
+
+The one-time follow-up ran December 22 at 02:40 Bangkok time. All intervals below are UTC, start inclusive and end exclusive. A uses December 7, 14 and 21 at 18:47:41 around `0752e2a6d` (#3194). B uses the same dates at 19:17:30 around `91b10d6f4` (#3199). Each cutover belongs to its after week. Corresponding weeks overlap by 6 days 23:30:11 (99.7%). Never add the samples or treat B as a replication.
+
+#### Delivery and work
+
+Each timing cell gives **median / P90 (sample)** in seconds, rounded, with nearest-rank P90. Counts and tokens use the same convention where paired.
+
+| Measure | A before | A after | B before | B after |
+| --- | ---: | ---: | ---: | ---: |
+| Identified main updates | 418 | 1,282 | 423 | 1,278 |
+| PRs + direct pushes | 290 + 128 | 1,240 + 42 | 295 + 128 | 1,236 + 42 |
+| First owner message to main | 4,004 / 22,535 (13) | 2,325 / 10,154 (23) | 4,004 / 22,535 (13) | 2,325 / 10,154 (23) |
+| Thread creation to merge | 5,336 / 18,329 (40) | 669 / 5,885 (197) | 5,336 / 18,329 (40) | 660 / 5,885 (198) |
+| PR link to merge | 609 / 3,986 (211) | 186 / 4,003 (951) | 600 / 3,986 (214) | 184 / 4,038 (949) |
+| Direct tip commit to recorded hook | 6 / 24 (128) | 5 / 11 (42) | 6 / 24 (128) | 5 / 11 (42) |
+| Local queue per check | 0 / 105 (1,058) | 0 / 151 (200) | 0 / 105 (1,067) | 0 / 157 (191) |
+| Local execution per check | 72 / 201 (1,058) | 37 / 247 (200) | 72 / 203 (1,067) | 32 / 241 (191) |
+| Checks per matched PR | 6 / 13 (22) | 2 / 4 (7) | 6 / 13 (22) | 2 / 4 (7) |
+| Checks taking ≥60 s per matched PR | 4 / 9 (22) | 1 / 2 (7) | 4 / 9 (22) | 1 / 2 (7) |
+| Combined queue per matched PR | 125 / 1,221 (22) | 0 / 1,436 (7) | 125 / 1,221 (22) | 0 / 1,436 (7) |
+| Local ≥60 s runs / all identified updates | 616 / 418 | 93 / 1,282 | 622 / 423 | 87 / 1,278 |
+| Fresh + output tokens per completed delegate | 98,968 / 326,834 (72) | 84,476 / 290,923 (134) | 98,968 / 326,834 (72) | 84,448 / 290,923 (135) |
+| Total measured tokens / eligible delegates | 11.25M / 91 | 16.94M / 178 | 11.25M / 91 | 16.96M / 179 |
+
+Owner timing uses the first human message in an owner-created Life thread with one linked Life PR, through its main commit. A thread can start with exploration. The larger thread sample includes automated work. Direct requests lack a reliable start. The hook clock ends before remote acknowledgement. Neither it nor PR linking measures the whole request.
+
+The first recorded successful Mac release containing those owner-linked changes took 51,766 / 77,882 s (12) before and 6,232 / 43,984 s (23) after, in both comparisons. Phone releases took 52,066 / 78,182 s (12) and 6,414 / 45,987 s (23). These are first observed descendant snapshots on each target, regardless of which app changed. Sparse earlier logs can inflate delays. One earlier request lacked a subsequent in-window release. Installation, actual use and public delivery remain unknown.
+
+#### Risk, platform and guides
+
+Apply the same `strict` path list at `5bfb6f174d` retrospectively. Other changes split into Markdown-only and everything else. This is a risk proxy, not a judgment about past authorization. For example, 36 earlier direct pushes touch paths now classed strict. All 42 later direct pushes are Markdown. Classify Apple by Swift or iOS, Mac and Voice Quiet paths, Voice by its server, identity and database, and Server by apps/server. Multiple such families count once as mixed. Other includes tooling and unclassified platforms. These are touched paths, not measured runner platforms.
+
+| Cohort | A before → after | B before → after |
+| --- | --- | --- |
+| All updates by strict / other / Markdown | 189 / 174 / 55 → 549 / 648 / 85 | 191 / 175 / 57 → 548 / 647 / 83 |
+| Apple / Server / Voice / mixed / other | 33 / 129 / 1 / 89 / 166 → 215 / 434 / 76 / 239 / 318 | 34 / 129 / 3 / 91 / 166 → 214 / 435 / 74 / 237 / 318 |
+| Owner request, strict | 3,732 / 7,560 (6) → 4,677 / 23,702 (15) | Same |
+| Owner request, other non-prose | 4,211 / 22,535 (6) → 1,687 / 7,429 (8) | Same |
+| Thread, strict Server | 3,461 / 60,173 (7) → 766 / 4,678 (38) | 3,461 / 60,173 (7) → 760 / 4,678 (39) |
+| Thread, strict mixed | 6,926 / 18,329 (12) → 4,248 / 10,718 (18) | Same |
+| Thread, other Apple | 6,209 / 18,197 (5) → 732 / 3,934 (46) | Same |
+| Thread, other Server | 3,632 / 22,536 (9) → 341 / 765 (38) | Same |
+
+Voice alone had no comparable timed before sample. Only one owner-linked prose change appeared before and none after. P90 can be the maximum in small groups.
+
+**App instructions.** In B, two Markdown-only updates touched the four apps' contributor guides before (#3196 and #3197), one after (#3200). Link-to-merge took 35 and 272 seconds before and 46 seconds after. None had matched request or check timing. The other 13 before and 36 after also changed non-Markdown files or strict inputs. The earlier 159.4 s Swift step on #3197 and the isolated post-change replay (0.1 s scrub, 0.6 s instruction checks) demonstrate selection. They do not measure production time saved. The guidance PR requirement changed again in #3258.
+
+#### Quality and remaining checks
+
+- **Owner involvement and reopens.** Additional human messages before merge appeared in 10/13 and 21/23 threads in both comparisons. Examples include a scope decision on #2893 and an unblock request on #3244. With a full 48 hours of follow-up inside each week, owners returned to 2/9 then 3/11 threads in A and 2/9 then 4/12 in B. Some returns asked for a recap or new work. Necessary interventions and actual reopen rates are unknown. Confirmed follow-up work includes #2794 → #2853 before and #3271/#3272 → #3296 after. Neither comparison had an explicit first-parent revert subject.
+- **Review.** In both comparisons 66 blocked, 43 clear and 190 unknown rounds became 31, 43 and 66. A block was followed by clearance on 19 distinct PRs before and nine after. Tagged findings rose from one on one PR to 35 on 19 PRs. Coverage changed. Neither blocks nor tags count verified defects. Before both cutovers the #3186 review reproduced two problems, a hidden reopened draft and incomplete notification cleanup. Its merge fell between the cutovers. After both, #3204 fixed post-merge findings including cleanup blocking unrelated work and a failed holding read waiting the full cache lifetime.
+- **Instruction verification.** The #3194 follow-up found stale push and evaluation instructions (#3196). The next pass found compulsory iOS tooling, incorrect Voice check scope and missing live evaluation prerequisites (#3197). These fixes fall after A and before B. No product regression was traced to skipping guide builds.
+- **Build, test and promotion.** The full check on #3186 also caught one Swift module size overrun. The earlier [check record](../docs/research/2026-12-13-verification-and-merging/life.md) shows a stalled worker and stale lint counts, neither a demonstrated product defect. Later repairs tied to promotion include sign-in stream error handling (#3556), stalled Windows unpacking (#3840) and unchecked Swift shared state (#3905). Receipt checks also requested revalidation after comment edits (#3514, #3519). Behaviour baselines surfaced intended changes recorded in #3662 and #4026. Count neither as escapes. Exact distinct yields for hosted versus private tests, lint, formatting, privacy scrub, permissions, signing and approval checks remain unknown.
+- **Release.** Mac failures / recorded attempts were 3/32 → 5/128 in A and 3/32 → 5/129 in B. Phone failures were 2/15 → 15/156 in both. The earlier swap guard rolled back failed helper starts. Later the relay refused a deploy without a recovery image. Two phone failures shared a missing build username. A real syntax regression in #3997 put declarations inside an argument list. The phone archive failed, #4017 corrected it and a later build shipped. #4021 separately fixed queue cancellation. Treat repeated failures as attempts. Changes repaired on main did not necessarily escape to users.
+- **Decision.** Existing archive, recovery and promotion checks caught or contained those failures. Preserve them. The Swift syntax error landed under the later policy that accepts a red main. Restoring full checks on pushes or checking prose would not address the observed bottleneck. Investigate the long strict request and promotion tails first if further work is authorized.
+
+#### Other rollouts and evidence limits
+
+Hosted CI (#3223, #3241), the [split between main and production](../docs/workflow.md) (#3265, #3268), independent strict review (#3331, #3503), pinned repairs (#3698), new lint tooling (#3804) and the December 19 decision to allow failing routine checks on main all changed the sample. In A the thread median / P90 was 7,429 / 23,702 s (7) before #3265, 789 / 7,271 s (95) until `4d379df86e`, then 580 / 3,621 s (95). Most measured merges occurred under later rules.
+
+Production recorded 25 promotions in each after week, with 78 failed log entries in A and 80 in B. A [batch stalled for over 24 hours](2026-12-19-pinned-batch-repair.md). At both cutoffs the last promotion was December 20 at 16:10 UTC. The next one at 19:39 UTC December 21 falls outside both. Repair logs marked 229 of 342 cause reports repaired in A and 232 of 345 in B. Repeated reports, shared fixes and infrastructure faults prevent a defect count. Detached post-merge measurement recorded 976 rows in A and 977 in B after cutover, with no earlier comparison. Both flagged 236 new gate-test failures. A failing row can recur across many commits and does not establish a unique defect. No equivalent promotion stage existed before.
+
+To reproduce, use the local tracking database and T3 metadata with the dates above. The old coverage snapshot stopped on December 15. Use Life pull requests linked in time order, Git first parents through `5bfb6f174d`, a matching merge SHA or PR number and merge time within two minutes, or a numbered squash with a publication trailer. Join disjoint `life-pushed-main` ranges with both endpoints on main, counting each at its hook timestamp. A had 579 → 1,300 commits, B 584 → 1,296. Direct ranges covered 157 → 46 commits in both. Exclude five later production folds and 132 → 9 commits without qualifying evidence, including 116 → 7 with only a possible PR number. Of the counted PRs, 128 before and 42 after each cutover lacked a matching publication trailer. A tracked PR alone does not prove a local review or a bypass. Use `release.log` in Bangkok time through December 13 and Paris time from December 16, plus `life-promoted` and `life-promotion.log`.
+
+Use completed scheduler jobs of kind check or light, excluding wrappers. Combine overlapping waits once within a uniquely matched worktree interval from thread creation through merge, starting no earlier than the first observed job. Missing jobs never count as zero. The ≥60 s threshold is an analysis choice. The per-update workload ratios include unmatched checks and shared batches, exclude hosted work, and cannot measure individual savings. Scheduler coverage starts December 10 and has gaps on December 15. Task usage requires a completed, timed delegation ending in the week on a distinct linked parent with known usage. Exclude cached reads. Total model spend is unknown. Use review rounds by observation time, excluding debt-only classifications. No automatic follow-up was added.
+
 ## Audit scope and handoff
 
 Claude Code 2.1.346 ran `claude doctor`, `/doctor`, `/doctor prompt-audit`, `/claude-api prompt-audit` and `/claude-api harness-audit` read-only. Installation passed. The scoped reviews covered Life developer rules, tooling feedback and delivery machinery. No product prompt, private memory, global session or runtime audit. Two Swift testing skill manifests exist, with no demonstrated impact on merge times. The audits did not identify a need for another mandatory agent or a model override.
 
-Preserve audit findings as historical evidence. Record deployment and the comparison window at publication.
+This plan preserves the original workflow and audit findings as historical evidence. Current rules live in [Contributing](../CONTRIBUTING.md).
