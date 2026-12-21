@@ -16,9 +16,9 @@ struct SendKey: View {
         } label: {
             Group {
                 if dictation.isSending {
-                    Spinner(size: .small).foregroundStyle(Palette.on)
+                    Spinner(size: .regular, track: Palette.on.opacity(0.2)).foregroundStyle(Palette.on)
                 } else {
-                    Glyph(.send).foregroundStyle(isOn ? Palette.on : Palette.muted.opacity(isCard ? 0.45 : 1))
+                    Glyph(.send, size: 20).foregroundStyle(isOn ? Palette.on : Palette.muted.opacity(isCard ? 0.45 : 1))
                 }
             }
             .frame(width: Metrics.ratingMark, height: Metrics.ratingMark)
@@ -36,7 +36,7 @@ struct SendKey: View {
             )
             .scaleEffect(isCard && !isOn ? 0.96 : 1)
             .motion(Motion.standard, value: isOn)
-            .frame(minWidth: isCard ? 38 : Metrics.tapTarget, minHeight: Metrics.tapTarget)
+            .frame(width: isCard ? 38 : Metrics.tapTarget, height: Metrics.tapTarget)
             .contentShape(.rect)
         }
         .buttonStyle(.plain)

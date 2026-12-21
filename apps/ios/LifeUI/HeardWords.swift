@@ -5,6 +5,7 @@ import SwiftUI
 /// live words grow (the composer's dictation preview, a "Hey Life" bubble) draws them the same way: the steady words
 /// as they are, the newly heard ones fading in from left to right (`HeardWordsText`).
 public struct HeardWords {
+    public static let revealDuration: TimeInterval = RevealInk.duration
     public let reveal: WordReveal
     public let start = Date.now
 

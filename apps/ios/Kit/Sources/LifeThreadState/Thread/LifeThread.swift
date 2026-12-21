@@ -94,6 +94,11 @@ public final class LiveAnswer {
 @preconcurrency
 @MainActor @Observable
 public final class LifeThread {
+    /// Whether the user is actively viewing the main Life thread on screen: closes un-woken Hey Life continuations
+    /// once the initial utterance submits so the phone stays under their direct control.
+    @ObservationIgnored public var isOnMainThread = false
+    /// True when scrolled more than one viewport height above the bottom of the thread; drives the jump-to-bottom chip.
+    public var showsScrollToBottom = false
     fileprivate struct Kept: Codable, Sendable {
         var pending: [ThreadEntry]
         var wire: [ThreadWireEntry]
@@ -153,6 +158,10 @@ public final class LifeThread {
     public var heyLifeBubble: HeyLifeState? {
         // Once his tap sent the words, his question row stands for them (until newer uncovered speech arrives).
         guard let ask = heyLife.shown, !ask.hasEntry, ask.sent == nil else { return nil }
+        // Never surface an empty ambient-noise continuation placeholder until real follow-up words arrive.
+        if ask.isContinuation == true, ask.words == nil, ask.phase == .listening || ask.phase == .transcribing {
+            return nil
+        }
         guard case .ended = ask.phase, let anchor = ask.activeStartedAt ?? ask.wakes.last?.start else { return ask }
         let isSuperseded = wire.contains { $0.at > anchor } || pending.contains { $0.at > anchor }
         return isSuperseded ? nil : ask
@@ -589,6 +598,15 @@ public final class LifeThread {
     /// Whether an ask is active or reconnecting.
     public var isWorking: Bool { entries.contains { $0.phase == .sending } }
 
+    private var stoppableWireKey: String? {
+        wire.last(where: { $0.answer == nil && $0.error == nil })?.askKey
+    }
+
+    /// Whether the active turn has a stoppable key (`pending` or the latest running `wire` turn carrying an `askKey`).
+    public var canStop: Bool {
+        pending.contains { $0.phase == .sending && !stopped.contains($0.id) } || stoppableWireKey != nil
+    }
+
     /// One working line while follow-ups are in transit (including recent server-originated spoken asks). Only the server can join their answers.
     public var activityID: UUID? {
         let current = now()
@@ -853,6 +871,11 @@ public final class LifeThread {
             words, screen: MainSessionScreen(), wakeStart: wake, speechStart: start, at: end, key: key)
     }
 
+    /// Stops listening and cancels a local "Hey Life" ask bubble before Life has an entry for it.
+    public func cancelHeyLife(ask id: UUID) {
+        heyLife.cancel(ask: id)
+    }
+
     /// Ask about the open item or matter.
     @discardableResult public func tell(
         about ref: String, titled title: String, matter: String? = nil, _ words: String, files: [ThreadFile] = []
@@ -953,17 +976,23 @@ public final class LifeThread {
     /// Stop the first active ask, including during backoff.
     public func stop() async {
         let pairing = currentPairing
-        guard let running = pending.first(where: { $0.phase == .sending && !stopped.contains($0.id) }) else { return }
-        if flying.contains(running.id) {
-            stopped.insert(running.id)
-        } else {
-            live[running.id] = nil
-            update(running.id) { $0.phase = .stopped }
-            endTrace(running.key, .stopped)
-            save()
+        if let running = pending.first(where: { $0.phase == .sending && !stopped.contains($0.id) }) {
+            if flying.contains(running.id) {
+                stopped.insert(running.id)
+            } else {
+                live[running.id] = nil
+                update(running.id) { $0.phase = .stopped }
+                endTrace(running.key, .stopped)
+                save()
+            }
+            guard pairing == currentPairing else { return }
+            _ = try? await api.askLife(.stop, answerKey: running.key) { _ in }
+            return
         }
-        guard pairing == currentPairing else { return }
-        _ = try? await api.askLife(.stop, answerKey: running.key) { _ in }
+        // A pendant- or server-originated turn lives in `wire` rather than `pending`; pass its `askKey` so the
+        // server's stop endpoint accepts and cancels the active turn.
+        guard isWorking, pairing == currentPairing, let wireKey = stoppableWireKey else { return }
+        _ = try? await api.askLife(.stop, answerKey: wireKey) { _ in }
     }
 
     /// His reaction to an answer (one emoji; the same again takes it off the screen only, Life keeps its copy).

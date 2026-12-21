@@ -103,6 +103,19 @@ public struct DictationRecoveryStore: Sendable {
         do { try fileManager.removeItem(at: metaURL(for: id)) } catch { /* ignore missing file */  }
     }
 
+    /// Deletes pending recovery recordings matching the exact destination (`target`, `mode`, and `pairingScope`) so an
+    /// explicit discard or fresh dictation clears stale ghosts for this destination without touching unrelated modes
+    /// or paired computers.
+    public func deleteAll(
+        forTarget target: String, matchingMode mode: PhoneDictationMode? = nil, pairingScope: String? = nil
+    ) {
+        for entry in pending(forTarget: target) {
+            if let mode, entry.mode != mode.rawValue { continue }
+            if let mode, mode != .appleOnDevice, entry.pairingScope != pairingScope { continue }
+            delete(id: entry.id)
+        }
+    }
+
     private func pcmURL(for id: UUID) -> URL {
         directory.appending(path: "\(id.uuidString).pcm")
     }

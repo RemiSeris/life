@@ -124,6 +124,9 @@ struct Dictating: ViewModifier {
         #endif
         let currentMode: PhoneDictationMode = mode
         run.dictation.recoveryStore = recoveryTargetKey != nil ? DictationRecoveryStore.shared : nil
+        run.dictation.recoveryTarget = recoveryTargetKey
+        run.dictation.recoveryMode = currentMode
+        run.dictation.recoveryPairingScope = pairing?.scope
         run.dictation.prepareRecoveredAudio = { pcm in
             currentMode == .appleOnDevice ? pcm : try DictationRecording.encodeOggOpus(pcm16kMono: pcm)
         }

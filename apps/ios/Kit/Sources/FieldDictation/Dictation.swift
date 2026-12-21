@@ -93,6 +93,10 @@ public final class Dictation {
     public var isLocal: Bool = false
     /// Optional crash-safe on-disk recovery store; called only on confirmed insertion or explicit discard.
     public var recoveryStore: DictationRecoveryStore?
+    /// Destination key, mode, and pairing scope so explicit discard/completion clears only matching ghosts.
+    public var recoveryTarget: String?
+    public var recoveryMode: PhoneDictationMode?
+    public var recoveryPairingScope: String?
     /// Converts raw 16 kHz mono PCM from a recovered journal into the current destination's audio bytes.
     public var prepareRecoveredAudio: (@Sendable (Data) throws -> Data)?
     private let refused: @MainActor () -> Bool
@@ -207,12 +211,16 @@ public final class Dictation {
         pause()
     }
 
-    /// Explicit user cancel or discard: closes any active microphone, clears the problem, and deletes the active
-    /// recovery file from disk.
+    /// Explicit user cancel or discard: closes any active microphone, clears the problem, and deletes all pending
+    /// recovery files for this target from disk.
     public func cancel() {
         if let id = activeRecoveryID {
             recoveryStore?.delete(id: id)
             activeRecoveryID = nil
+        }
+        if let recoveryTarget {
+            recoveryStore?.deleteAll(
+                forTarget: recoveryTarget, matchingMode: recoveryMode, pairingScope: recoveryPairingScope)
         }
         problem = nil
         stopTasks()
@@ -297,16 +305,27 @@ public final class Dictation {
                 return try await words(audio)
             }
             guard run == current, !Task.isCancelled else { return }
-            land(text, audio: audio)
+            land(text, audio: audio, isLocal: localRun)
         } catch {
             guard run == current, !Task.isCancelled else { return }
             fail(Problem.forFailure(error, audio: audio, isLocal: localRun))
         }
     }
 
-    func land(_ words: String, audio: Data) {
+    func land(_ words: String, audio: Data, isLocal: Bool = false) {
         let isComposer: Bool = target == .composer || target == .composerRemote
         guard !isComposer || !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            let minBytes: Int = isLocal ? 16_000 : 2_000
+            if audio.count < minBytes {
+                // Accidental quick stop with nothing heard: quietly return to rest instead of alarming.
+                if let recoveryID = activeRecoveryID {
+                    recoveryStore?.delete(id: recoveryID)
+                    activeRecoveryID = nil
+                }
+                preview = ""
+                (phase, isSending) = (.rest, false)
+                return
+            }
             fail(audio.isEmpty ? .notWritten : .notWrittenRetry(audio))
             return
         }

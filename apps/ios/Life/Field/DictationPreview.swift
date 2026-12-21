@@ -8,21 +8,23 @@ struct DictationPreview: View {
     internal let draft: String
     let words: String
     let isWriting: Bool
+    var placeholderText: String? = nil
 
     @State private var heard: HeardWords?
 
     private var prefix: Text { Text(verbatim: draft.isEmpty ? "" : draft + "\n") }
 
     private var placeholder: Text {
-        let prompt = Text(isWriting ? PhoneCopy.writing : "Listening…").foregroundStyle(Palette.muted)
+        let prompt = Text(placeholderText ?? (isWriting ? PhoneCopy.writing : "Listening…")).foregroundStyle(
+            Palette.muted)
         return Text("\(prefix)\(prompt)")
     }
 
     var body: some View {
-        // Reserve two real lines (including their leading), then grow like the editable field.
+        // Reserve one line like the focused field so "Listening…" sits at the same spot; grow naturally up to max.
         // Only the hidden measuring text has a line cap. The scroll view keeps every word.
         ZStack(alignment: .topLeading) {
-            Text(verbatim: "M\nM")
+            Text(verbatim: "M")
             (heard?.text(after: prefix) ?? placeholder).lineLimit(Self.maximumLines)
         }
         .hidden()
@@ -41,10 +43,15 @@ struct DictationPreview: View {
             .scrollBounceBehavior(.basedOnSize)
             .scrollIndicators(.hidden)
         }
-        .onChange(of: words, initial: true) { _, current in
+        .onChange(of: words, initial: true) { old, current in
             // Stop clears the partial just before the editor returns. Keep the last reading until then.
             guard !current.isEmpty else { return }
-            heard = HeardWords(previous: heard, current: current)
+            let next = HeardWords(previous: heard, current: current)
+            if old == current {
+                heard = next
+            } else {
+                Motion.animate(Motion.keyboard) { heard = next }
+            }
         }
     }
 
