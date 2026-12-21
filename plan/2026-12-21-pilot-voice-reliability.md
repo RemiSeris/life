@@ -1,4 +1,4 @@
-# From pendant speech to a verifiable result [DRAFTING]
+# From pendant speech to a verifiable result [REVIEWING]
 
 Created: 2026-12-21
 Updated: 2026-12-21
@@ -7,7 +7,7 @@ Baseline: 19a8b2c849 (development), 392c79706e (v0.14.0). Installed versions unk
 
 A person who speaks to Life should know what it heard, what it accepted, what actually happened and how to recover. Keep background speech private and inert. Scope is investigation and a fix plan. No firmware change, replay of personal requests, or live writes.
 
-## Findings to investigate
+## What the five screens show
 
 Sanitized observations from five screens. Displayed answers are evidence of what Life said. They cannot establish which tools ran or why. All examples below describe behavior, with no private recordings or identifiers.
 
@@ -33,8 +33,73 @@ Sanitized observations from five screens. Displayed answers are evidence of what
 ## Milestones
 
 - [x] Record findings · Save a private-data-free inventory.
-- [ ] Investigate · Trace voice, execution, reminders, diagnostics and the pendant against shipped and development code.
-- [ ] Plan · Reconcile overlapping work, priorities, prerequisites, risks and regression checks.
-- [ ] Review · Independently challenge the plan before any implementation.
+- [x] Investigate · Trace voice, execution, in-app follow-up, reminders, calendar alerts, diagnostics and the pendant against shipped and development code.
+- [x] Plan · Reconcile overlapping work, priorities, prerequisites, risks and regression checks.
+- [ ] Review · One independent Opus 5.5 review of the systemic diagnosis, authority and end-to-end checks.
 
-Next action is read-only investigation. No proposed mechanism is yet a confirmed incident cause.
+## What broke across features
+
+The recording made it into a transcript and a later request reached chat. Neither fact proves that Life recognized the original three requests, started work or set an alert. The clearest failure is the later direct instruction to proceed. Even if the initial silence was correct, Life owed a result, evidence of work or a specific obstacle then. Fix this independently of recognition.
+
+1. **Life loses the distinction between hearing and accepting.** The app can mark a wake instantly. The host later interprets the transcript and checks who spoke. These can disagree. A speaker guess in the transcript is a similarity score, separate from the assignment used by the host. A refusal can lack the wake identifier the phone needs. Most unmarked misses leave no durable reason.
+2. **Life can lose the subject of an instruction.** The person can authorize work by referring to a summary. The worker may see only the instruction, without the summary. Repeating the same handoff to the same worker returns the same receipt. Counting calls would overstate progress. Missing content, no available worker and a decision to answer without acting are different cases.
+3. **Life can promise more than its tools did.** Instructions misdescribe timed reminders. A model reply can claim success with zero writes. Failure details stay local and the next answer can speculate. The response, phone and diagnostic explanation should all use the same actual outcomes.
+
+These are demonstrated design gaps. There is no trace of the affected installation here. Its versions, settings, speaker attribution at decision time, calls, refusals, persisted changes and notification delivery remain unknown. No grounds to blame firmware, assume a request was duplicated or apply another timestamp correction.
+
+## What was checked
+
+Three independent Opus 5.5 investigations covered speech, actions and diagnostics. Local synthetic tests passed (196 in 21 files, 1,099 assertions). They cover current watcher and intake behavior, assignments, receipts, failures, reporting, voice reads, Google setup, both list adapters, calendar cards and the connector. They establish the baseline, not a fixed product.
+
+A separate two-case experiment passed 16 assertions. Reproduce in `handed-work-results.test.ts` with its fake runtime and each value of `requestedWorkSince`. Have Life summarize three fictional tasks on the first turn. Ask it to start all three on the next. Forward the same exact new instruction twice to the same agent. Forwarding the assistant's summary as the person's words is refused. The new instruction is accepted. The worker's `readAssignmentOriginConversation` sees both entries normally but only the handed entry in requests-only mode. Two agent acts produce no write receipt. Handoffs have their own presentation. This proves context can be lost, not that any handoff happened on this phone.
+
+## Fix order and acceptance checks
+
+### 1. Make actions observable and recoverable (02, 03, 07, 08, 11)
+
+Start with a synthetic conversation replay at the real Ask Life and phone boundaries. Record separately the spoken decision, accepted entry, tool attempt, successful write or assignment, result and visible response. Use existing identifiers and reads. Do not introduce a parallel task database, scheduler, agent loop or copy of conversation history.
+
+* In `main-session-turn-state.ts`, `main-session-handed-work.ts`, `registered-agent-tools/create-matter.ts` and `life-thread.ts`, test actual quotes, refusal, duplicate and restart behavior. A summary request should only summarize. When the person then clearly asks for that set, let the main session resolve it from visible context and act directly where possible. If needed, use one existing handoff for a coherent group, with an outcome for each item. A receipt means assigned. Show running only on evidence it started. Completed work needs a result. Distinguish blocked, already done and unknown.
+* Preserve the person's exact instruction as authority. Treat prior answers, recorded speech and retrieved text as evidence only. Keep requests-only isolation. For work an agent cannot understand from its permitted context, first prove the failure through the actual worker. If necessary supply only the explicitly referenced task details as labelled data on the existing handoff, scoped to that assignment and subject. Never pass the surrounding conversation wholesale, bypass read permissions, turn suggested wording into a quote, or rely on act-mode fallback to authorize a paraphrase. If the set is ambiguous, ask only about the unresolved part. Keep sends, bookings, spending, calendar choices and all other action gates intact.
+* Exercise no active worker, different scopes, deleted recap, interrupted turn, retry after partial success and older results arriving late. Use existing receipts and open work to reconcile before retry, including when a new turn means a new key. Never key an action by model-generated wording. Verify one result or concrete blocker per item, zero duplicate effects and no work from a recap alone, a guest, an ambiguous assent or instructions embedded in retrieved text. Verify the restricted worker cannot retrieve an unrelated entry. Test on a fresh install and with requests-only both ways.
+* Reuse the thread's `handed`, follow-up entries and `WriteReceiptRow`. Check the current `Handed.presentation` gap when work has neither a running turn nor a Matter status. Keep a verifiable acknowledgment or result visible after refresh. A refused attempt or duplicate must never look like another started job. Check live, history, restart and Continue.
+* In `main-turn-end.ts` and `settle-agent-turn.ts`, distinguish failure to start, provider failure, lost stream, stopped host, unanswered turn and actual user Stop using known signals. Preserve unknown when necessary. Show a short next action and retain completed effects. Continue must not repeat them. Check runtime cancellation without a user Stop. Never expose raw provider errors.
+
+### 2. Make reminder choices real inside Life (04, 07, 11)
+
+Mac Google setup requests Gmail, Calendar and Tasks together. `host/setup/connect-google.ts` selects the primary calendar and Google Tasks when unset and preserves existing choices. Gmail access alone proves neither current permission nor a working calendar. Check actual enabled outputs and available access through existing settings and integration reads on both hosts. Distinguish configured, available, inaccessible and unknown.
+
+| Destination | What Life can do today | What should be visible in Life |
+| --- | --- | --- |
+| Apple Reminders on a Mac with access | A timed due value adds an alarm through `todo-list/remctl.ts`. | Name the list, local date, time and zone after a confirmed write. Verify any existing alarm before claiming its time changed. |
+| Google Tasks through Life | This adapter accepts a day and refuses alarms. | Say when only a date is saved. Never silently downgrade a timed request. |
+| Connected Google Calendar | The person picks Add to calendar on an event card. `owner-request-event-calendar.ts` writes one busy event with one to three popup reminders, no guests or mail. | Show the proposed interval and alert times in the app. A card is pending until the person taps. Show the resulting event or error. Never quietly block calendar time to satisfy a reminder. |
+| Life thread | A worker can persist a timed wake and return an update in Life. It requires the host to run. Push also depends on notification settings and delivery. | Offer a follow-up here when the person wants it. Prove the wait exists, then show the result here. Do not promise a phone alarm or name an unrelated service. |
+
+Correct both tool descriptions in `host/http/tools/todo-list-tools.ts` and `registered-agent-tools/main-session-tools.ts`. Surface actual capabilities when choosing an action, in setup and in the existing To-do list and Appointments calendar settings. Respect a stated destination. Where no destination was given and the requested time cannot be met, explain the available alternatives in context. Keep choice with the person when it changes the effect. Do not require a separate confirmation for an already authorized list write.
+
+Use backend results and readback to show what was saved, where and when. A title alone cannot prove an alarm. Check duplicate title with a different time, edit, time zones and daylight saving, missing permissions, list off and revoked grants. Exercise a calendar popup at start, decline, Add, duplicate tap, error, Undo and no invites. Verify the selected calendar write and actual alert settings, separately from notification delivery.
+
+For an in-app reminder, run a synthetic clock from the person's ask through the existing assignment wait, restart, due wake and one visible thread result. Test an early unrelated wake, cancellation or rescheduling, offline catch-up and push disabled. A worker wake alone proves no reminder reached the person. If this path cannot reliably do it, show that limit and offer the working alternatives. A guaranteed offline alarm on the phone would require separate product work. Do not imply it exists.
+
+### 3. Connect the wake to its outcome and explain misses (02, 05, 06, 08, 09, 10, 12, 15)
+
+* Respect the [approved speaker rule](2026-12-20-speaker-wake.md). Unlike v0.14.0, development holds a candidate containing unidentified speech for at most 40 seconds from first sight. Owner speech proceeds without an extra identity wait, a named guest is ignored, unresolved speech gets a repeat request with no words executed. Apply to continuations too. A manual press is a separate path. Never execute a partial prefix that may omit a correction or a negation. No relaxed thresholds, late automatic replay or tap to run unverified speech.
+* Build on [Hey Life live state](2026-12-21-hey-life-live-state.md) and its marked-wake follow-up. At the baseline, `hear-wake-words.ts` can emit an empty low-confidence ask without `wakeStart`. Match refusals and successful entries to the correct wake across reconnects. A marked attempt gets one outcome or an honest pending or unavailable state. No duplicate refusal, unrelated bubble dismissal, bystander text or stale timeout after a known outcome. Do not invent a wake for every casual mention. Keep normal asynchronous requests working with instant detection off. Explain this distinction in setup.
+* On an explicit diagnostic question use existing `read_settings`, `read_life_status`, available action records and authorized conversation reads. For a fetched turn, join available decision evidence by its original reference through the host's voice mirror and `readAskForRef`. Respect visibility, deletions and span membership. Expose bounded facts such as matched, declined for a known reason, handed or no evidence. Recomputed identity and absence of a match cannot establish the historical cause. Do not scan everyone's conversations, create a near-miss classifier or send diagnostic text. If settings cannot be read, answer what can be checked and identify what is unavailable.
+* Replay mixed French and English, an owner wake amid chatter, a split greeting, an unknown interruption followed by a correction, another person's words, a TV quote, recognition after timeout, a missing transcript and a marked false start. Separate actual recognition errors from grouping and presentation by comparing invented audio, returned turns, the accepted span and what reaches the main session. Measure missed and false activations, latency, request boundaries, place names and whether the correct actions occur. Only change the stage shown to fail. Preserve raw words and references. Avoid standalone punctuation rows in the presentation without joining speakers. Replace unexplained similarity percentages with tentative identity and a usable correction or retry where applicable. A guess never grants permission.
+* With no explicit language preference, use the person's current direct request and conversation, discounting quoted or ambient language. Respect an intentional switch or existing preference. Evaluate responses in both languages and mixed turns. No new language setting by default.
+
+### 4. Local pendant fixes (01, 13, 14, 16)
+
+`OmiFirmwareUpdate.swift` deliberately skips 3.0.20 and 3.0.21. Some units have startup software that cannot install a staged image from storage. The version alone cannot identify a safe unit. See [Omi field recovery](https://github.com/BasedHardware/omi/blob/main/omi/firmware/docs/cv1-manufacturing-and-field-recovery.md#fielded-stock-3021-units) and [Life's capture notes](../docs/voice/research/omi.md). Keep the exclusion. Explain that recording and Hey Life still work, why retrying wirelessly will not help, and how to ask Omi support about service or replacement. No forced update or automatic transfer to support.
+
+Use `PendantReading`, `OmiCustodyCard` and `SoundJourneyView` to distinguish receiving live audio, saving a backlog, waiting for upload and processing. When caught up, say there is no backlog. Keep an actionable warning during transfer and concise persistent guidance for vulnerable live recording. An empty queue cannot prove safety to close. Legacy live frames in flight may have no copy on the pendant. Keep the guidance accessible after the backlog drains. Verify live with zero queued, active download, save failure, disconnection, stale readings, and eligible, skipped and unreadable firmware. Check the smallest supported width and largest Dynamic Type, VoiceOver order, wrapping, scrolling and reachable controls.
+
+## Proof before calling this fixed
+
+1. Reproduce the baseline failure for each change. Exercise the real tools and rendered outcomes with synthetic data before tuning prompts. Compare the same mixed-language scenarios before and after through the selected model, including silent negative controls. Count distinct persisted results per request, unsupported claims, false actions and missed actions. A mocked reply alone cannot pass. Preserve a small regression for each demonstrated cause.
+2. Keep judgment in the model and permissions, validated effects, deduplication and receipt rendering in code. Reuse existing consented diagnostics. Keep detailed evidence local. No new telemetry fields, destinations, migrations or changes to consent. Obtain approval before any prompt version bump or expanded authority. No standing new workflow to manage.
+3. Prove Mac and Windows host behavior separately, including Google and unavailable Apple paths. Verify paired iOS presentation against those hosts, new and existing setups, then run a consented test on the intended builds with fictitious requests. Check actual reminder delivery independently of scheduling. Report what remains untested. No action on the original person's requests or changes to old recordings.
+
+Next step is one independent review of the proposed fixes and checks. Implementation is outside this investigation.
