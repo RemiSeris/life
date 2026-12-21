@@ -579,6 +579,22 @@ Mac only, never through Ask Life or a phone field (exceptions: a card's site sig
   characters, the host that answered and its number of requests. Fly, and the relay's hourly limit per
   caller (in memory), see the Mac's IP address. It stops when no phone app is paired, or when the app is removed from
   the phone: Apple then refuses its token, which is dropped.
+- The Hey Life Live Activity, the one exception to ids only (the owner's ruling of 21 Dec 2026: "privacy not an
+  issue, it's literally their phone and they decided to talk to it"): for an ask he spoke after "Hey Life", the voice
+  server pushes its state to that ask's Live Activity on his phone (`heyLife.activity`, `apps/push-relay/push.ts`),
+  in plain text, through Life's push relay (or straight to Apple with the app's own key) and Apple's push service:
+  the words he asked, Life's latest step, the answer's first line or the line saying why it ended, with the ask's
+  instants and entry id. Only on a change of state (listening, transcribing, answering and each step, the outcome),
+  never his words as he speaks, never the pendant's level. The relay forwards them and keeps none, and its log line
+  has the kind and the token's first 8 characters, never a word; Apple sees them as it delivers them. Beside them go
+  the phone's Live Activity tokens: each phone's push-to-start token (the newest ten), kept until Apple refuses it,
+  and each activity's (one per phone showing the ask), kept until Apple refuses it or a day after the ask's first wake.
+  On the Mac, in the voice server's archive, the ask's latest state (with those words) is kept until its outcome
+  has reached every activity, then 15 minutes more for a phone whose activity token comes late, and never past a day
+  after the ask's first wake.
+  Off with the iOS switch for Life's Live Activities (Settings, Life, Live Activities): iOS then starts no activity,
+  so no activity's token reaches the Mac and none of these words leave; only the wordless start push still goes, and
+  iOS drops it.
 - The backup, only when he picked a cloud folder at setup (off otherwise): one restic repository, encrypted on the Mac
   with the password in `LIFE_STATE_DIR/backup.key` (mode 600), written into that folder; his cloud provider holds only
   ciphertext.
