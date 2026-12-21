@@ -60,6 +60,19 @@ private let allQuiet = page { _ in false }
     #expect(said.allSatisfy { $0 == nil })
 }
 
+@Test func aPausePastTwoSecondsThenMoreWordsEndsAgainFromTheFirstEnd() throws {
+    var end = HeyLifeSpeechEnd(after: t0.addingTimeInterval(1.5))
+    // "remind me to" to 3.5 s, 2.5 s of quiet: the first end.
+    let first = hear(&end, [allLoud, allLoud, page { $0 < 5 }, allQuiet])
+    #expect(isNear(first[3], 3.5))
+    // He speaks on from 6 s to 7 s ("call the bank"), then stops: re-armed, the next end is heard from the first.
+    var next = try #require(end.next)
+    #expect(next.after == end.ended)
+    let second = hear(&next, [page { $0 < 10 }, allQuiet], from: 6)
+    #expect(second[0] == nil, "half a second of quiet")
+    #expect(isNear(second[1], 7))
+}
+
 @Test func aPageOutOfOrderNeverMovesHisSpeechBack() throws {
     var end = HeyLifeSpeechEnd(after: t0)
     #expect(end.heard(start: t0, levels: allLoud) == nil)
@@ -76,6 +89,26 @@ private let allQuiet = page { _ in false }
     // The page from 1.5 s never came (the detector was busy): only the quiet pages after it prove the quiet.
     #expect(end.heard(start: t0.addingTimeInterval(3), levels: allQuiet) == nil)
     #expect(isNear(end.heard(start: t0.addingTimeInterval(4.5), levels: allQuiet), 3))
+}
+
+@Test func aPageDroppedBeforeHeSpokeStillHoldsHisLastLoudInstantBack() throws {
+    var end = HeyLifeSpeechEnd(after: t0)
+    // Quiet, then a gap: the page from 1.5 s missing when the one from 3 s comes. Nothing loud yet.
+    #expect(end.heard(start: t0, levels: allQuiet) == nil)
+    #expect(end.heard(start: t0.addingTimeInterval(3), levels: allQuiet) == nil)
+    #expect(end.lastLoud == nil)
+    // A page out of order says he spoke at 1.5 s to 1.7 s; what else the gap held is unknown, so his speech may have
+    // gone on to its end.
+    #expect(end.heard(start: t0.addingTimeInterval(1.5), levels: page { $0 < 2 }) == nil)
+    #expect(isNear(end.lastLoud, 3), "never before the gap's end")
+}
+
+@Test func aPageHeardTwiceCountsOnce() {
+    var end = HeyLifeSpeechEnd(after: t0)
+    let breath = page { $0 < 3 }
+    #expect(end.heard(start: t0, levels: breath) == nil)
+    #expect(end.heard(start: t0, levels: breath) == nil)
+    #expect(abs(end.loudFor - 0.3) < 0.001)
 }
 
 @Test func levelsAreOnePerFrameFromTheSamples() {
