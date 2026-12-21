@@ -56,6 +56,7 @@ import { askLife } from "./main-session";
 import { COULD_NOT_START } from "./main-turn-end";
 import {
   AMBIGUOUS_TIMING,
+  MARKED_WAKE_ENDS,
   NOT_SURE,
   receiveSpokenAndForwardedOwnerAsks,
   TRANSCRIPT_UNAVAILABLE,
@@ -328,6 +329,121 @@ test("words heard with low confidence run no turn: they end with a line asking h
       error: NOT_SURE,
     });
     expect(pushes).toHaveBeenCalledTimes(1);
+  } finally {
+    pushes.mockRestore();
+  }
+});
+
+test("a marked wake the hearing ended (not his voice, no request, words not written down) runs no turn: its entry holds no words and ends with its line, pushed once", async () => {
+  const d = agentServiceOf();
+  const pushes = spyOn(push, "notifyPhone").mockResolvedValue(true);
+  try {
+    const ids = (
+      ["notYou", "voiceUnknown", "noRequest", "wordsFailed"] as const
+    ).map((why) => {
+      n += 1;
+      return [
+        why,
+        ask(
+          { at: new Date().toISOString(), quote: "", ref: `wake:job-mw${n}` },
+          {
+            agent: AGENT_SERVICE_ID,
+            confidence: "none",
+            markedWakeEnd: why,
+            wakeStart: new Date().toISOString(),
+          },
+          "watch",
+          `marked wake ended: ${why}`
+        ).id,
+      ] as const;
+    });
+    await d.receive();
+    await settle();
+    await d.receive();
+    await settle();
+    expect(d.s.fake.said).toEqual([]);
+    for (const [why, id] of ids) {
+      expect(d.entryOf(id)).toMatchObject({
+        error: MARKED_WAKE_ENDS[why],
+        words: "",
+      });
+      expect(d.entryOf(id)?.answered_at).toBeString();
+    }
+    expect(pushes.mock.calls.map(([p]) => p.kind)).toEqual([
+      "thread.failed",
+      "thread.failed",
+      "thread.failed",
+      "thread.failed",
+    ]);
+  } finally {
+    pushes.mockRestore();
+  }
+});
+
+test("a marked wake's end that a real ask of its turns overtook before intake shows nothing; one already shown stays beside the answer", async () => {
+  const d = agentServiceOf();
+  const pushes = spyOn(push, "notifyPhone").mockResolvedValue(true);
+  try {
+    n += 1;
+    const turn = `job-late${n}:0@2026-10-19T10:00:10.000Z`;
+    const end = (job: string, refs: string[]) =>
+      ask(
+        { at: new Date().toISOString(), quote: "", ref: `wake:${job}` },
+        {
+          agent: AGENT_SERVICE_ID,
+          confidence: "none",
+          markedWakeEnd: "noRequest",
+          turnRefs: refs,
+        },
+        "watch",
+        "marked wake ended: noRequest"
+      ).id;
+    // Re-credited before intake: the real ask came first.
+    const overtaken = end(`job-late${n}`, [turn]);
+    ask(
+      { at: new Date().toISOString(), quote: "", ref: turn },
+      {
+        agent: AGENT_SERVICE_ID,
+        confidence: "low",
+        conversation: `conv_${n}`,
+        turns: [0],
+      },
+      "watch",
+      "speaker not identified"
+    );
+    // Shown, then re-credited: its later real ask still runs and the end stays.
+    const shownTurn = `job-shown${n}:0@2026-10-19T10:00:10.000Z`;
+    const shown = end(`job-shown${n}`, [shownTurn]);
+    await d.receive();
+    await settle();
+    expect(d.entryOf(overtaken)).toBeNull();
+    expect(d.entryOf(shown)?.error).toBe(MARKED_WAKE_ENDS.noRequest);
+    ask(
+      { at: new Date().toISOString(), quote: "", ref: shownTurn },
+      {
+        agent: AGENT_SERVICE_ID,
+        confidence: "low",
+        conversation: `conv_${n}b`,
+        turns: [0],
+      },
+      "watch",
+      "speaker not identified"
+    );
+    await d.receive();
+    await settle();
+    await d.receive();
+    await settle();
+    expect(d.entryOf(overtaken)).toBeNull();
+    expect(d.entryOf(shown)?.error).toBe(MARKED_WAKE_ENDS.noRequest);
+    expect(
+      readSpokenAndForwardedOwnerAsksCursor(d.s.agentService.db).waiting
+    ).not.toContain(overtaken);
+    // The two real (low-confidence) asks end with NOT_SURE, the shown end with its own line: three pushes, none for the overtaken end.
+    expect(pushes.mock.calls.map(([p]) => p.kind)).toEqual([
+      "thread.failed",
+      "thread.failed",
+      "thread.failed",
+    ]);
   } finally {
     pushes.mockRestore();
   }
