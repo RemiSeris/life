@@ -1320,11 +1320,6 @@
       "count": 1
     }
   },
-  "apps/server/src/agent-service/test-support/requested-controls-fixture.ts": {
-    "require-await": {
-      "count": 1
-    }
-  },
   "apps/server/src/agent-service/test-support/runtime-fakes.ts": {
     "typescript/strict-boolean-expressions": {
       "count": 1
@@ -4027,9 +4022,6 @@
     }
   },
   "apps/server/src/host/owner-requests/owner-request-ends.test.ts": {
-    "require-await": {
-      "count": 1
-    },
     "typescript/no-unsafe-assignment": {
       "count": 1
     },
@@ -4543,9 +4535,6 @@
     }
   },
   "apps/server/src/host/watcher/watch-jobs.ts": {
-    "require-await": {
-      "count": 1
-    },
     "typescript/strict-boolean-expressions": {
       "count": 2
     },
@@ -9896,9 +9885,6 @@
     }
   },
   "apps/voice-server/src/naming/voice-map-cache.test.ts": {
-    "require-await": {
-      "count": 1
-    },
     "typescript/strict-boolean-expressions": {
       "count": 2
     }
@@ -11272,9 +11258,6 @@
     }
   },
   "scripts/doors/door-measure.ts": {
-    "require-await": {
-      "count": 1
-    },
     "typescript/prefer-nullish-coalescing": {
       "count": 3
     },
@@ -11785,9 +11768,6 @@
     }
   },
   "scripts/gates/check-logger-fixture.ts": {
-    "require-await": {
-      "count": 2
-    },
     "typescript/no-unsafe-argument": {
       "count": 1
     },
@@ -12174,11 +12154,6 @@
       "count": 14
     }
   },
-  "scripts/gates/model-runtime-boundaries.test.ts": {
-    "require-await": {
-      "count": 1
-    }
-  },
   "scripts/gates/model-stage-reruns.test.ts": {
     "typescript/no-unnecessary-condition": {
       "count": 1
@@ -12255,9 +12230,6 @@
     }
   },
   "scripts/gates/query-plans.test.ts": {
-    "require-await": {
-      "count": 1
-    },
     "typescript/no-unsafe-type-assertion": {
       "count": 2
     }
@@ -13043,9 +13015,6 @@
     }
   },
   "scripts/release/phone-ci-archive.ts": {
-    "require-await": {
-      "count": 1
-    },
     "typescript/no-unsafe-argument": {
       "count": 1
     }
