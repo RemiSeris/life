@@ -7,6 +7,8 @@ import {
   openTurn,
 } from "../../agent-service-reads/agent-service-read";
 import { clock, DAY, HOUR, MIN } from "../../core/clock";
+import { writeJson } from "../../core/files";
+import { AGENT_CHOICES } from "../../core/paths";
 import { flagsOf } from "../../host/agents/agents-now";
 import {
   register,
@@ -179,8 +181,8 @@ it("W8: an event during a turn waits in the queue; a turn starts after the first
   expect(eventRow(id, m)?.handed).toBe(1);
 });
 
-it("W9: an event read twice is one row, handed once", async () => {
-  const { agentService, eventRow, turns, waiting, write } = setup();
+it("W9: an event read twice is handed once, then a new reply and a changed deadline each wake once", async () => {
+  const { agentService, end, eventRow, turns, waiting, write } = setup();
   const id = await waiting();
   await pollMessages(agentService, readPeopleOnce());
   const start = agentService.db.query("select value from cursor").get();
@@ -199,6 +201,37 @@ it("W9: an event read twice is one row, handed once", async () => {
   await wakeDue(agentService);
   expect(turns(id)).toHaveLength(2);
   expect(eventRow(id, m)?.handed).toBe(1);
+
+  const waitAgain = async (delay: number) => {
+    await setAssignmentWakeConditions(agentService, on(agentService, id), {
+      events: [ANA],
+      reason: "Next reply",
+      until: ahead(delay),
+    });
+    await end(id);
+  };
+  await waitAgain(HOUR);
+  advance(11 * MIN);
+  await wakeDue(agentService);
+  expect(turns(id)).toHaveLength(2);
+  const reply = write();
+  await pollMessages(agentService, readPeopleOnce());
+  advance(2 * MIN);
+  await wakeDue(agentService);
+  expect(eventRow(id, reply)?.handed).toBe(1);
+  await waitAgain(2 * HOUR);
+  advance(HOUR);
+  await wakeDue(agentService);
+  expect(turns(id)).toHaveLength(3);
+  advance(HOUR + MIN);
+  await wakeDue(agentService);
+  await wakeDue(agentService);
+  expect(turns(id).map((t) => t.cause)).toEqual([
+    "deadline",
+    "event",
+    "event",
+    "deadline",
+  ]);
 });
 
 it("W10: killed before the transaction commits, the next poll reads the same events", async () => {
@@ -222,3 +255,55 @@ it("W10: killed before the transaction commits, the next poll reads the same eve
     { event_id: m },
   ]);
 });
+
+for (const release of ["expiry", "queued event"]) {
+  it(`a default sweep stays due across a reserve hold, then starts once on ${release}`, async () => {
+    const { agentService, end, turns, waiting, queue } = setup();
+    const id = await waiting();
+    const high = () =>
+      writeJson(AGENT_CHOICES, {
+        at: clock().toISOString(),
+        instances: [
+          {
+            instanceId: "fake",
+            driver: "test",
+            label: "Test",
+            models: [{ id: "small", name: "Small", options: [] }],
+          },
+        ],
+        reservePercent: 75,
+        accounts: [
+          {
+            instanceId: "fake",
+            reserves: [
+              {
+                model: "small",
+                over: true,
+                observedAt: clock().toISOString(),
+                expiresAt: ahead(30_000),
+              },
+            ],
+          },
+        ],
+      });
+    advance(HOUR);
+    high();
+    await wakeDue(agentService);
+    expect(openTurn(agentService.db, id)).toBeTruthy();
+    await end(id);
+    await end(id);
+    advance(DAY);
+    high();
+    const before = currentAssignmentOf(agentService.db, id);
+    await wakeDue(agentService);
+    expect(turns(id)).toHaveLength(2);
+    expect(currentAssignmentOf(agentService.db, id)).toEqual(before);
+    if (release === "expiry") advance(30_000);
+    else queue(id, "e1");
+    await wakeDue(agentService);
+    high();
+    await wakeDue(agentService);
+    expect(turns(id)).toHaveLength(3);
+    expect(openTurn(agentService.db, id)).toBeTruthy();
+  });
+}

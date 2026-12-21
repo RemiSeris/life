@@ -3,11 +3,13 @@ import { z } from "zod";
 import type { AgentChoices } from "../../../agent-service-reads/agent-choices";
 import { clock, MIN, realTime } from "../../../core/clock";
 import { writeJson } from "../../../core/files";
+import { isOtherOpenRouterModel } from "../../../core/model-selection";
 import type {
   ModelSelection,
   SelectionOption,
 } from "../../../core/model-selection";
 import { AGENT_CHOICES } from "../../../core/paths";
+import { settings } from "../../../core/settings";
 import type { PrePromptRefusal } from "../../../wire/main-session-wire";
 import { READS_THREAD } from "../send-guard";
 import { readT3Usage } from "./t3-usage";
@@ -325,12 +327,14 @@ function catalogOf(config: T3Config) {
       displayName: p.displayName,
       driver: p.driver,
       instanceId: p.instanceId,
-      models: p.models.map((m) => ({
-        isDefault: m.isDefault === true,
-        name: m.name,
-        options: descriptorsOf(m, config.modelCapabilityProfiles),
-        slug: m.slug,
-      })),
+      models: p.models
+        .filter((m) => !isOtherOpenRouterModel(m.slug))
+        .map((m) => ({
+          isDefault: m.isDefault === true,
+          name: m.name,
+          options: descriptorsOf(m, config.modelCapabilityProfiles),
+          slug: m.slug,
+        })),
     }));
 }
 export type T3Catalog = Awaited<ReturnType<typeof readT3Catalog>>;
@@ -410,7 +414,8 @@ function resolveCatalogModel(
 ): T3Catalog[number]["models"][number] {
   const model =
     named === null
-      ? (instance.models.find((m) => m.isDefault) ?? instance.models[0])
+      ? (instance.models.find((m) => m.isDefault) ??
+        (instance.driver === "pi" ? undefined : instance.models[0]))
       : instance.models.find((m) => m.slug === named);
   if (model === undefined) {
     throw new SelectionRefused(
@@ -552,8 +557,10 @@ export async function refreshAgentChoices(
     );
   signIns = { at: realTime(), providers: [...new Set(providers)] };
   const choices = agentChoicesOf(catalogOf(config));
-  const usage = await readT3Usage(client);
+  const reservePercent = settings().subscriptionReservePercent ?? 75;
+  const usage = await readT3Usage(client, { reservePercent });
   if (usage) {
+    choices.reservePercent = reservePercent;
     choices.accounts = usage.accounts;
     choices.backup = usage.backup;
   }

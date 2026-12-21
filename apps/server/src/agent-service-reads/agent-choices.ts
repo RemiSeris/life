@@ -1,9 +1,11 @@
 import { z } from "zod";
 
+import { MIN } from "../core/clock";
 import { readJson } from "../core/files";
 import type { SelectionOption } from "../core/model-selection";
-import { InstanceId, ModelSelection } from "../core/model-selection";
+import { InstanceId, PI_FLASH, ModelSelection } from "../core/model-selection";
 import { AGENT_CHOICES } from "../core/paths";
+import { isPricedOn, listUsdOf } from "../core/prices";
 import { UsageWindow } from "../core/usage-window";
 
 // What the owner can pick his agents to run on: T3's ready, signed-in instances as its catalog lists them now
@@ -47,10 +49,21 @@ export { UsageWindow } from "../core/usage-window";
 export const AccountUsage = z.object({
   instanceId: InstanceId,
   limit: UsageWindow.optional(),
+  reserves: z
+    .array(
+      z.object({
+        model: z.string(),
+        over: z.boolean(),
+        observedAt: z.iso.datetime(),
+        expiresAt: z.iso.datetime(),
+      })
+    )
+    .optional(),
 });
 
 export const AgentChoices = z.object({
   accounts: z.array(AccountUsage).optional(),
+  reservePercent: z.number().min(0).max(100).optional(),
   backup: ModelSelection.nullable().optional(),
   at: z.iso.datetime(),
   instances: z.array(AgentChoice),
@@ -62,6 +75,33 @@ export const readAgentChoices = (path = AGENT_CHOICES) => {
   const parsed = AgentChoices.safeParse(readJson(path));
   return parsed.success ? parsed.data : undefined;
 };
+
+/** Two missed polls, a changed threshold or an expired T3 reading leave capacity unknown. */
+export function subscriptionReserveOf(
+  selection: { instanceId: string; model: string | null },
+  choices: AgentChoices | undefined,
+  percent: number,
+  now: number
+) {
+  if (!choices || choices.reservePercent !== percent) return undefined;
+  const age = now - Date.parse(choices.at);
+  if (!(age >= 0 && age < MIN)) return undefined;
+  const models = choices.instances.find(
+    (i) => i.instanceId === selection.instanceId
+  )?.models;
+  const model =
+    selection.model === null
+      ? (models?.find((m) => m.isDefault) ?? models?.[0])
+      : models?.find((m) => m.id === selection.model);
+  const reading = choices.accounts
+    ?.find((a) => a.instanceId === selection.instanceId)
+    ?.reserves?.find((r) => r.model === model?.id);
+  return reading &&
+    Date.parse(reading.observedAt) <= now &&
+    now < Date.parse(reading.expiresAt)
+    ? reading
+    : undefined;
+}
 
 /** Resolve secondary accounts by their T3 driver. Never derive a provider from a custom account label. */
 export function providerFamilyOf(
@@ -107,9 +147,32 @@ export function selectionChoicesOf(choices: AgentChoices | undefined): {
   label: string;
   value: { instanceId: string; model: string; options?: SelectionOption[] };
 }[] {
-  return (choices?.instances ?? []).flatMap((i) =>
+  if (!choices) return [];
+  // Compare published rates on the same uncached mix. T3 alone decides eligibility.
+  const day = choices.at.slice(0, 10);
+  const cost = (item: string) =>
+    isPricedOn(item, day)
+      ? listUsdOf(item, day, { input: 3000, cached: 0, output: 1000 })
+      : undefined;
+  const economy = cost("claude:haiku");
+  const frontier = cost("claude:opus");
+  return choices.instances.flatMap((i) =>
     i.models.flatMap((m) => {
-      const label = `${i.label} · ${m.name}`;
+      const rate =
+        m.id === "default" ||
+        (i.driver !== "claudeAgent" && i.driver !== "codex")
+          ? undefined
+          : cost(`${i.driver}:${m.id}`);
+      const band =
+        rate === undefined || economy === undefined || frontier === undefined
+          ? undefined
+          : rate <= economy
+            ? "Low"
+            : rate >= frontier
+              ? "High"
+              : "Mid";
+      const name = band ? `${m.name} · ${band} list price` : m.name;
+      const label = `${i.label} · ${name}`;
       const reasoning = m.options.find(
         (o) => o.role === "reasoning" && o.type === "select"
       );
@@ -117,7 +180,7 @@ export function selectionChoicesOf(choices: AgentChoices | undefined): {
       const agent = {
         account: i.label,
         instanceId: i.instanceId,
-        model: m.name,
+        model: name,
         modelId: m.id,
       };
       return reasoning?.values?.length
@@ -177,7 +240,7 @@ const BUILT_IN_SELECTIONS: readonly {
     modelId: "gpt-6.3-astra",
     options: [{ id: "reasoningEffort", value: "medium" }],
   },
-  { driver: "pi", modelId: "openrouter/deepseek/deepseek-v4.1-flash-1214" },
+  { driver: "pi", modelId: PI_FLASH },
 ];
 
 /**

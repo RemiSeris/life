@@ -1,18 +1,18 @@
-# Keep Life responsive on a shared subscription [PAUSED]
+# Keep Life responsive on a shared subscription [REVIEWING]
 
 Created: 2026-12-21
 Updated: 2026-12-21
 Branch: t3/audit-agent-token-usage
 Base: b83978788a
-PRs: none
-Revision: 2, planning complete, implementation outside this request
+PRs: [#4436](https://github.com/eric-edouard/life/pull/4436)
+Revision: 2, approved for implementation
 Work-Outcome: shared-allowance | performance | product | Life | Memory and agents
 
 ## Decision in brief
 
 Make direct requests the first claim on available capacity. Keep capturing while expensive processing waits. Spend less on routine work and repeated context so deep work can still go deep. A subscription alone must be usable from the first ask. Recommend optional, separately billed OpenRouter for background memory. Never require it.
 
-One coordinated delivery, with independently useful changes in dependency order. This document proposes behavior. It authorizes no model trials, default changes, provider access, migration or release.
+One coordinated delivery, with independently useful changes in dependency order. The owner authorized implementation, Flash-only routing, removal of automatic allmodels fallback, one-time conversion of conflicting choices and up to 12 synthetic trial calls on connected providers. Promotion requires a separate decision.
 
 **Two corrections govern every milestone.** OpenRouter always uses the same DeepSeek Flash model. Only subscriptions need cost tiers. T3 owns provider and model behavior, including updates. Add no parallel catalog, quota reader, fallback router or agent loop in Life. Keep only the isolated memory exceptions below.
 
@@ -20,11 +20,11 @@ One coordinated delivery, with independently useful changes in dependency order.
 
 ## Milestones
 
-- [ ] Evidence · Prove the T3 boundary and capture a comparable baseline.
-- [ ] Reserve · Protect interactive capacity from the first background batch.
-- [ ] Defaults · Resolve cheap, capable models through T3 and preserve explicit choices.
-- [ ] Observer · Reduce repeated Matter context and unnecessary retries.
-- [ ] Agents · Reduce cold context and duplicate work without losing continuity.
+- [x] Evidence · Prove the T3 boundary and capture a comparable baseline.
+- [x] Reserve · Protect interactive capacity from the first background batch.
+- [x] Defaults · Resolve cheap, capable models through T3 and preserve explicit choices.
+- [x] Observer · Reduce repeated Matter context and unnecessary retries.
+- [x] Agents · Reduce cold context and duplicate work without losing continuity.
 - [ ] Delivery · Verify settings, accounting, quality and real use on supported hosts.
 
 ## 1. Evidence and ownership
@@ -104,7 +104,7 @@ Preserve manual account, model, effort, scope, role, worker and backfill choices
 
 **Flash means Flash.** Resolve one approved version through T3 wherever available. The [current memory default](../apps/server/src/models/providers/openrouter-catalog.ts) is `deepseek/deepseek-v4.1-flash-1214`. Check [API routes](../apps/server/src/models/providers/api-engines.ts), Pi, scoped selections, backups, helpers and retries. No automatic move to Pro, a different Flash build or another recipient. Host and speed changes must preserve exact model and retention protections. Retire the model picker across clients in the same change. Keep speed only where compatible. A memory key never authorizes agents. Offer OpenRouter agent work only through an authorized, compatible T3 instance. If absent, explain that setup covers memory only.
 
-**Before changing existing choices.** Inventory explicit non-Flash pins and the separately authorized allmodels fallback on refusal or failure. Measure refusals, failures and successful recoveries on existing evidence, then test critical missed facts with synthetic cases. Recommend removing that automatic fallback from OpenRouter and keeping allmodels as a separately selected provider. Preserve failed evidence for recovery and surface the gap. Test refused text, images, unavailable approved hosts, retired versions and incompatible options. Obtain approval before retiring the prior fallback or converting stored choices. Convert once if needed and remove superseded routes and settings together. No runtime compatibility path or silent overwrite.
+**Approved conversion.** The owner approved retiring the automatic allmodels fallback and converting conflicting OpenRouter choices once. Existing evidence showed some recoveries through that fallback. A refusal may now leave work pending. Preserve the evidence and report the failure. Keep allmodels available through a separate explicit selection.
 
 ## 4. Reduce repeated memory input
 
@@ -140,6 +140,20 @@ If quality or availability drops, revert the affected change, restore the last p
 
 ## Review and next step
 
-One independent review requested a reshape of revision 1 (`3f80dcd3`). Revision 2 names the isolated memory exception and its removal tests, specifies the T3 contract and host read boundary, replaces the proposed 50/70/85 bands with one reserve, and drops the ten-minute unknown-quota throttle. It separates metered work and records the existing fallback decision. The revised proposal has no second review verdict.
+One independent review requested a reshape of revision 1 (`3f80dcd3`). Revision 2 names the isolated memory exception and its removal tests, specifies the T3 contract and host read boundary, replaces the proposed 50/70/85 bands with one reserve, and drops the ten-minute unknown-quota throttle. It separates metered work and records the existing fallback decision. The focused independent recheck passed revision 2.
 
-The requested deliverable is this plan. Implementation is paused. On authorization, start with the account mismatch, first-hour and interrupted-backfill fixtures. Resolve any remaining review and approval requirements before changing behavior.
+At pin 180b54c5 the selection RPC exposes exhaustion only. For the proposed narrow signal, use the driver's successful usage lifetime. Claude supplies a five-minute lifetime. Native Codex has no guaranteed periodic refresh when healthy, so its early signal stays unknown. Remove any patch when upstream selection supplies a trustworthy scoped signal. T3 remains authoritative for backup and exhaustion.
+
+## Implementation evidence
+
+- The original Pi request hook passed an alternate model through unchanged. [Patch 0014](../scripts/packaging/embedded-t3-patches/0014-pi-openrouter-flash.patch) pins the final OpenRouter payload, strips routing aliases and enforces the same zero-retention policy on embedded Pi. The synthetic alternate-model request fails on the original hook and passes on the patched hook. Retire this patch when T3 exposes equivalent provider restrictions. The personal T3 installation stays untouched.
+- The pinned T3 catalog does not export a comparative rate or validated task tier. The picker annotates known Claude and Codex models with list-price bands from the existing accounting table. It preserves T3 names, model IDs, supported effort options and unpriced choices. This does not select a model. Account availability and updates remain with T3.
+- Eight synthetic attempts across two small commitment cases. Luna low missed two open tasks in one case. Sol low and medium each passed both. Haiku returned CLI errors on the initial attempt and retry. No automatic promotion, prompt version change or historical reprocessing. Automatic keeps existing verified task choices. A larger quality study needs separate approval.
+- Subscription backfill releases the lock after each model call. Known headroom permits further guarded calls within the 20-minute turn. An unknown reading limits work to one call per eligible half-hourly tick. A hold stops before the next unit. With 60 synthetic 10-second units, the former single-call rule left 59 waiting at the first tick and needed 60 ticks (29.5 hours to start the last unit). With fresh headroom the same work finishes in one turn, at 10 simulated minutes. This excludes real provider, collection and quota probe latency. Manual imports serialize calls and preserve batches, with no autonomous relaunch. Credential file and login directory changes invalidate displayed readings. A Keychain-only account change inside the same directory remains unverified. Admission uses a live quota read.
+- Synthetic Matter inputs fell from 31,637 to 21,874 bytes on the first request and from 126,548 to 111,426 bytes across four batches with an additional lookup. Worker rereads fell from 5,126 to 761 characters and interrupted restart input from 6,678 to 4,049 characters. Keep distinct working-document details. Native investigation, compaction, retries and action authority stay available.
+- Delivery proof still needs the installed build, real matched usage windows and native Windows verification. Input sizes alone cannot establish quota saved, cache creation, recall parity or the proposed percentage targets.
+
+
+### PR review fixes
+
+The first Strict review found that an incompatible T3 backup could hide all usage readings and the initial pacing could stretch a healthy subscription's history across weeks. Before launch the existing T3 settings writer converts the stored backup with a recovery copy. Individual rejected selections cannot erase usage windows. Backfill checks between saved calls, releases the memory lock, and stops if a reading disappears, a summary fails, the reserve is reached or time runs out. The glossary rows are separate again.

@@ -279,7 +279,7 @@ test("an import with no engine of its own runs on his engine, never on none", as
   const before = settings().backfillEngine;
   const schedule = await import("../runs/schedule");
   const models = await import("../../models/llm");
-  const quota = spyOn(schedule, "spareQuota").mockResolvedValue();
+  const quota = spyOn(schedule, "spareQuota").mockResolvedValue(undefined);
   const ask = spyOn(models, "askOnce").mockResolvedValue({
     conversations: [{ id: "c1", keep: true, why: "About family." }],
   });
@@ -368,7 +368,7 @@ test("imports route quota and calls to the historical engine and keep import-kee
   const localDay = spyOn(zones, "localDate").mockImplementation(
     (at) => zones.wall(at, "Pacific/Kiritimati").day
   );
-  const quota = spyOn(schedule, "spareQuota").mockResolvedValue();
+  const quota = spyOn(schedule, "spareQuota").mockResolvedValue(undefined);
   const ask = spyOn(models, "askOnce")
     .mockRejectedValueOnce(new Error("Codex unavailable"))
     .mockResolvedValue({
@@ -462,7 +462,7 @@ test("a newer export lands beside the older and only what changed is asked, read
   const before = settings().backfillEngine;
   const schedule = await import("../runs/schedule");
   const models = await import("../../models/llm");
-  const quota = spyOn(schedule, "spareQuota").mockResolvedValue();
+  const quota = spyOn(schedule, "spareQuota").mockResolvedValue(undefined);
   const textCalls: { askOnce: (opts: AskOnceOptions) => Promise<unknown> } =
     models;
   const ask = spyOn(textCalls, "askOnce").mockImplementation(async (opts) => ({
@@ -565,7 +565,6 @@ test("a judgment line from before hashes stands for the first version: a newer c
 test("import-batches-recheck-spend: reserve reached after a batch preserves its results and refuses the next call", async () => {
   const models = await import("../../models/llm");
   const before = settings().backfillEngine;
-  const provider = models.PROVIDERS.claude;
   const folder = folderWith(
     Array.from({ length: 21 }, (_, i) => ({
       ...exportOf(`My friend Ada planted orchard number ${i}.`)[0],
@@ -594,7 +593,6 @@ test("import-batches-recheck-spend: reserve reached after a batch preserves its 
   };
   try {
     setSettings({ backfillEngine: "claude" });
-    models.PROVIDERS.claude = { ...provider, callsAtOnce: 1 };
     await expect(importFolder(folder, undefined, guard)).rejects.toThrow(
       "reserve crossed between batches"
     );
@@ -608,8 +606,15 @@ test("import-batches-recheck-spend: reserve reached after a batch preserves its 
       rows.filter((row) => row.conversation.startsWith("claude:quota-import-"))
         .length
     ).toBe(10);
+    expect(await importFolder(folder, undefined, async () => {})).toMatchObject(
+      {
+        asked: 11,
+        failed: 0,
+        unjudged: 0,
+      }
+    );
+    expect(ask).toHaveBeenCalledTimes(3);
   } finally {
-    models.PROVIDERS.claude = provider;
     setSettings({ backfillEngine: before ?? null });
     ask.mockRestore();
     rmSync(folder, { force: true, recursive: true });

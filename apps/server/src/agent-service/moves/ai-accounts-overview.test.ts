@@ -5,7 +5,6 @@ import { rmSync } from "node:fs";
 import type { AgentChoices } from "../../agent-service-reads/agent-choices";
 import * as catalog from "../../agent-service-reads/agent-choices";
 import { HOUR } from "../../core/clock";
-import { writeJson } from "../../core/files";
 import { MEMORY_QUOTA_STATE } from "../../core/paths";
 import { setSettings } from "../../core/settings";
 import {
@@ -392,7 +391,7 @@ test("case-7-and-11-quota-isolation: O(1) memory quota cache isolates engines, c
   }
 });
 
-test("case-8-weekly-unknown-and-expired-reset: weekly limit, unknown reset, and expired reset render cleanly reusing #4343", () => {
+test("case-8-weekly-unknown-and-expired-reset: weekly limit, unknown reset, and expired reset render cleanly reusing #4343", async () => {
   setSettings({
     agentService: {
       defaultSelection: { instanceId: "codex", model: "gpt-6.3-astra" },
@@ -443,11 +442,12 @@ test("case-8-weekly-unknown-and-expired-reset: weekly limit, unknown reset, and 
   expect(expired.backup).toBe("Claude · Claude Sonnet 5.5");
 
   // 3. Unknown reset: memory reserve pause without resetsAt, and thread usage_limit without reset time
-  writeJson(MEMORY_QUOTA_STATE, {
-    at: NOW.toISOString(),
-    engine: "codex",
-    quota: { resetsAt: null, used: 88 },
+  using unreadReset = spyOn(PROVIDERS.codex, "quota").mockResolvedValue({
+    resetsAt: null,
+    used: 88,
   });
+  await quota("codex");
+  expect(unreadReset).toHaveBeenCalled();
   const unknownMemoryReset = readAIAccountsOverview({
     catalog: baseCatalog(),
     now: NOW,
@@ -526,4 +526,37 @@ test("case-9b-email-shaped-account-label: a custom account label that is an emai
   });
   expect(accountLabelOf(choices, "codex_2")).toBe("codex_2");
   expect(accountLabelOf(undefined, "x@example.test")).toBe("Your account");
+});
+
+test("AI account status shows only a fresh reserve for the selected agent model, separately from unknown memory allowance", () => {
+  setSettings({
+    agentService: {
+      defaultSelection: { instanceId: "claudeAgent", model: "claude-opus-5-5" },
+    },
+    engine: "codex",
+  });
+  const catalog = baseCatalog({
+    at: NOW.toISOString(),
+    reservePercent: 75,
+    accounts: [
+      {
+        instanceId: "claudeAgent",
+        reserves: [
+          {
+            model: "claude-opus-5-5",
+            observedAt: NOW.toISOString(),
+            expiresAt: new Date(NOW.getTime() + 300000).toISOString(),
+            over: true,
+          },
+        ],
+      },
+    ],
+  });
+  const view = readAIAccountsOverview({ catalog, now: NOW });
+  expect(view.agents.status).toContain("Above reserve");
+  expect(view.memory.status).toBe("Remaining allowance unknown");
+  expect(
+    readAIAccountsOverview({ catalog, now: new Date(NOW.getTime() + 60000) })
+      .agents.status
+  ).toBeUndefined();
 });
