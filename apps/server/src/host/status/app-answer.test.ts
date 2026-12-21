@@ -52,6 +52,17 @@ test("update-checks-off-reaches-life-app: his `updateChecks: false` turns Sparkl
   }
 });
 
+test("the Flash recommendation identifies the biller and the providers processing memory", () => {
+  const flash = appAnswer().setup.aiPicks.find((p) => p.id === "openrouter");
+  expect(flash?.name).toBe("DeepSeek Flash");
+  expect(flash?.line).toContain("Recommended for low-cost memory");
+  expect(flash?.line).toContain("Ask Life needs a separate agent account");
+  expect(flash?.line).toContain("OpenRouter bills separately");
+  expect(flash?.line).toContain(
+    "sends your words only to providers running DeepSeek Flash with zero data retention"
+  );
+});
+
 describe("codex parity", () => {
   it("codex-setup-always-shown: always offer Codex even when its CLI is missing from PATH", () => {
     const prevPath = Bun.env.PATH;

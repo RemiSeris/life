@@ -438,14 +438,7 @@ export function createStepsUI(ctx) {
           text: pick.line,
           title: pick.name,
         });
-      const primary = picks.slice(0, 2);
-      const secondary = picks.slice(2);
-      const primaryCards = primary.map(cardOf).join("");
-      const secondarySelected = secondary.some((pick) => selected === pick.id);
-      const more =
-        secondary.length > 0
-          ? `<details class="more-opts"${secondarySelected ? " open" : ""}><summary>More options</summary><div class="opts">${secondary.map(cardOf).join("")}</div></details>`
-          : "";
+      const cards = picks.map(cardOf).join("");
       const confirmDeepSeek =
         S.confirmingDeepSeek === true
           ? '<div class="tile" data-deepseek-disclosure><div class="kv"><b>DeepSeek covers memory only</b><span>OpenRouter</span></div><div class="say">Ask Life and agents need a separate agent account, which you can add in AI accounts any time without a second subscription.</div><div class="say">Typically $5 to $20 a month through OpenRouter, depending on usage. Life caps your key at $20 (adjustable on OpenRouter any time) and uses zero data retention providers only.</div><div class="chips"><button type="button" class="chip sm primary" data-ai-confirm="openrouter">Continue with DeepSeek</button><button type="button" class="chip sm quiet" data-ai-cancel-confirm>Cancel</button></div></div>'
@@ -474,7 +467,7 @@ export function createStepsUI(ctx) {
         selected === "openrouter"
           ? `<div class="priv">OpenRouter keeps no copy, and Life only uses providers that promise to keep nothing (zero data retention). Life caps your key at $20; change it on OpenRouter any time.</div>`
           : "";
-      return `${mark()}<h2 class="q">Which AI should Life use for memory?</h2><p class="lead">Your agents send work and context to the ChatGPT or Claude subscription you choose here unless you’ve already picked an agent account. DeepSeek alone is for memory only.</p><div class="opts">${primaryCards}</div>${more}${confirmDeepSeek}${interrupted}${flow}${readiness}${later}${codex}${privacy}`;
+      return `${mark()}<h2 class="q">Which AI should Life use for memory?</h2><p class="lead">Your agents send work and context to the ChatGPT or Claude subscription you choose here unless you’ve already picked an agent account. DeepSeek alone is for memory only.</p><div class="opts">${cards}</div>${confirmDeepSeek}${interrupted}${flow}${readiness}${later}${codex}${privacy}`;
     },
     backup() {
       if (S.backupKey) {

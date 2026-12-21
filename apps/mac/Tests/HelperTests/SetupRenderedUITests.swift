@@ -785,12 +785,7 @@ internal struct SetupRenderedUITests {
                 of: hosting, to: URL(filePath: captureDir).appending(path: "mac-ai-readiness.png"))
         }
 
-        // Open More options -> tap DeepSeek: discloses memory-only & costs BEFORE running init/ai openrouter.
-        let moreDisclosure: AnyObject? = RenderedSetupHarness.accessibilityTree(of: hosting).first {
-            ($0.accessibilityLabel?() == "More options" || $0.accessibilityTitle?() == "More options")
-        }
-        _ = moreDisclosure?.accessibilityPerformPress?()
-        await RenderedSetupHarness.pump(hosting)
+        // DeepSeek is visible immediately. Tapping it must disclose costs before setup starts.
         let deepSeekButton: AnyObject = try #require(
             RenderedSetupHarness.accessibilityTree(of: hosting).first {
                 $0.accessibilityRole?() == .button
