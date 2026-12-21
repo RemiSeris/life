@@ -131,6 +131,19 @@ $menu.add_Opened({
 })
 $notify.ContextMenuStrip = $menu
 $notify.add_MouseClick({ $notify.ContextMenuStrip.Show([System.Windows.Forms.Cursor]::Position) })
+$notify.add_BalloonTipClicked({
+  if ($script:activeBalloonHandoffId) {
+    $hid = $script:activeBalloonHandoffId
+    $script:activeBalloonHandoffId = $null
+    Note ("handoff-balloon-clicked " + $hid)
+    Click ("handoff:" + $hid)
+  }
+  FlushNextHandoffBalloon
+})
+$notify.add_BalloonTipClosed({
+  $script:activeBalloonHandoffId = $null
+  FlushNextHandoffBalloon
+})
 
 function ClearMenu {
   $old = @($menu.Items)
@@ -164,8 +177,46 @@ $script:updateLaterButton = $null
 $script:promptVersion = $null
 $script:promptState = $null
 $script:closingPromptInternally = $false
+$script:notifiedHandoffs = @{}
+$script:activeHandoffIds = @{}
+$script:pendingHandoffBalloons = New-Object System.Collections.ArrayList
+$script:activeBalloonHandoffId = $null
 if ($Logs) { try { [void][System.IO.Directory]::CreateDirectory($Logs) } catch { } }
 Note "started"
+
+function TruncateText([string]$text, [int]$maxLen) {
+  if ([string]::IsNullOrEmpty($text) -or $text.Length -le $maxLen) { return $text }
+  return $text.Substring(0, $maxLen - 3) + "..."
+}
+
+# Narrowly scoped actionable notification for computer setup handoffs only: clicking it opens that handoff's setup step.
+function ShowHandoffBalloon([string]$hid, [string]$title, [string]$detail) {
+  if ([string]::IsNullOrEmpty($hid)) { return }
+  $tipTitle = TruncateText ("Life: " + $title) 63
+  $tipBody = if ([string]::IsNullOrWhiteSpace($detail)) {
+    "Click to open Life setup."
+  } else {
+    TruncateText ($detail + " Click to open.") 255
+  }
+  $script:notifiedHandoffs[$hid] = $true
+  $script:activeBalloonHandoffId = $hid
+  $notify.ShowBalloonTip(8000, $tipTitle, $tipBody, [System.Windows.Forms.ToolTipIcon]::Info)
+  Note ("handoff-notified " + $hid)
+}
+
+# Serializes queued handoff notifications one at a time so simultaneous handoffs are never silently dropped or overwritten.
+function FlushNextHandoffBalloon {
+  if ($null -ne $script:activeBalloonHandoffId) { return }
+  while ($script:pendingHandoffBalloons.Count -gt 0) {
+    $next = $script:pendingHandoffBalloons[0]
+    $script:pendingHandoffBalloons.RemoveAt(0)
+    $hid = [string]$next.id
+    if ($script:activeHandoffIds.ContainsKey($hid) -and -not $script:notifiedHandoffs.ContainsKey($hid)) {
+      ShowHandoffBalloon $hid ([string]$next.title) ([string]$next.detail)
+      return
+    }
+  }
+}
 
 function CloseUpdatePromptSilently {
   $f = $script:updateForm
@@ -348,6 +399,8 @@ function RestartLife {
 }
 
 function ShowFrozen {
+  $script:activeBalloonHandoffId = $null
+  $script:pendingHandoffBalloons.Clear()
   CloseUpdatePromptSilently
   ClearMenu
   $item = New-Object System.Windows.Forms.ToolStripMenuItem
@@ -370,15 +423,20 @@ function Show($line) {
   $script:wasDeferred = $script:currentUpdate -and (Prop $script:currentUpdate 'deferred')
   $script:currentUpdate = $update
   $acked = @()
+  $activeHandoffIds = @{}
+  $incomingHandoffs = @()
   foreach ($row in $state.rows) {
     $item = New-Object System.Windows.Forms.ToolStripMenuItem
     $item.Text = [char]0x25CF + " " + $row.text
     $item.ForeColor = [System.Drawing.ColorTranslator]::FromHtml($dots[$row.dot])
     $item.Enabled = $true
     if ($row.handoffId) {
-      $item.Tag = [string]$row.handoffId
+      $hid = [string]$row.handoffId
+      $item.Tag = $hid
       $item.add_Click({ param($sender, $e) Click ("handoff:" + $sender.Tag) })
-      $acked += [string]$row.handoffId
+      $acked += $hid
+      $activeHandoffIds[$hid] = $true
+      $incomingHandoffs += $row
     }
     [void]$menu.Items.Add($item)
     if ($row.line) {
@@ -397,6 +455,34 @@ function Show($line) {
       [void]$menu.Items.Add($dismiss)
     }
   }
+  $script:activeHandoffIds = $activeHandoffIds
+  foreach ($knownId in @($script:notifiedHandoffs.Keys)) {
+    if (-not $activeHandoffIds.ContainsKey($knownId)) {
+      $script:notifiedHandoffs.Remove($knownId)
+    }
+  }
+  $keptPending = New-Object System.Collections.ArrayList
+  $queuedIds = @{}
+  foreach ($queued in $script:pendingHandoffBalloons) {
+    $qid = [string]$queued.id
+    if ($activeHandoffIds.ContainsKey($qid) -and -not $script:notifiedHandoffs.ContainsKey($qid)) {
+      [void]$keptPending.Add($queued)
+      $queuedIds[$qid] = $true
+    }
+  }
+  $script:pendingHandoffBalloons = $keptPending
+  foreach ($row in $incomingHandoffs) {
+    $hid = [string]$row.handoffId
+    if (-not $script:notifiedHandoffs.ContainsKey($hid) -and -not $queuedIds.ContainsKey($hid)) {
+      $detail = if ($row.line) { [string]$row.line } else { "" }
+      [void]$script:pendingHandoffBalloons.Add(@{ detail = $detail; id = $hid; title = [string]$row.text })
+      $queuedIds[$hid] = $true
+    }
+  }
+  if ($script:activeBalloonHandoffId -and -not $activeHandoffIds.ContainsKey($script:activeBalloonHandoffId)) {
+    $script:activeBalloonHandoffId = $null
+  }
+  FlushNextHandoffBalloon
   if ($acked.Count -gt 0) {
     $ackJson = (@{ ack = $acked } | ConvertTo-Json -Compress)
     [Console]::Out.WriteLine($ackJson)
