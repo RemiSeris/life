@@ -15,77 +15,14 @@ import { admittedPort, SCOPE } from "./auth";
 import { createStatusReads, setupLines } from "./status-reads";
 import {
   answerSetupAsk,
-  certificateRetryMsOf,
-  certificateStateOf,
   hourly,
-  isPickOverdueOf,
-  isSignUpDueOf,
-  originToWriteOf,
-  publicKeyShaOf,
   randomNameOf,
   readWebAddressState,
   startWebAddress,
-  strangersOf,
   webAddressRoutes,
   webAddressStatus,
 } from "./web-address";
-
-const DAY = 86_400_000;
-
-test("the web address becomes the origin only when none is set: never over his own, a tunnel's, or a connector turned off", () => {
-  const web = "https://k7p2m9x4qa.hostedbyme.app";
-  expect(originToWriteOf(undefined, web)).toBe(web);
-  expect(originToWriteOf({}, web)).toBe(web);
-  expect(
-    originToWriteOf({ off: true, origin: "https://life.example.com" }, web)
-  ).toBeNull();
-  expect(
-    originToWriteOf({ origin: "https://life.example.com" }, web)
-  ).toBeNull();
-  expect(originToWriteOf({ off: true }, web)).toBeNull();
-});
-
-test("a certificate is due at two thirds of its life, and a warning within 10 days of its end", () => {
-  const notBefore = new Date("2026-12-01T00:00:00Z");
-  const notAfter = new Date(notBefore.getTime() + 90 * DAY);
-  const at = (days: number) => new Date(notBefore.getTime() + days * DAY);
-  expect(certificateStateOf({ notAfter, notBefore }, at(59))).toEqual({
-    isDue: false,
-    isEnding: false,
-  });
-  expect(certificateStateOf({ notAfter, notBefore }, at(60)).isDue).toBe(true);
-  expect(certificateStateOf({ notAfter, notBefore }, at(81)).isEnding).toBe(
-    true
-  );
-});
-
-test("the transparency watch names only the certificates whose key isn't this Mac's", () => {
-  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
-  const ours = publicKeyShaOf(
-    privateKey.export({ format: "pem", type: "pkcs8" }).toString()
-  );
-  expect(ours).toHaveLength(64);
-  expect(
-    strangersOf(
-      [
-        { id: "1", not_before: "2026-12-02T00:00:00Z", pubkey_sha256: ours },
-        {
-          id: "2",
-          not_before: "2026-12-02T00:00:00Z",
-          pubkey_sha256: "0".repeat(64),
-        },
-        // His own domain's older certificate, from before he added it: not a stranger.
-        {
-          id: "3",
-          not_before: "2026-01-01T00:00:00Z",
-          pubkey_sha256: "0".repeat(64),
-        },
-      ],
-      ours,
-      Date.parse("2026-12-01T00:00:00Z")
-    )
-  ).toEqual(["2"]);
-});
+import { isPickOverdueOf } from "./web-address-rules";
 
 test("the phone's proof route takes his app's token only, never an agent's or none", async () => {
   const verify: Verify = (token) => {
@@ -149,19 +86,6 @@ test("a random name has the relay's shape: 10 of a-z and 2-7", () => {
   expect(randomNameOf()).toHaveLength(10);
 });
 
-test("a proof waits for setup's pick; with no pick an hour on, the random name is taken", () => {
-  const proof = { attestation: "a", challenge: "c", keyId: "k" };
-  const at = new Date("2026-12-09T10:00:00Z");
-  const later = (minutes: number) => new Date(at.getTime() + minutes * 60_000);
-  const state = { proof, proofAt: at.toISOString() };
-  expect(isPickOverdueOf(state, later(59))).toBe(false);
-  expect(isPickOverdueOf(state, later(60))).toBe(true);
-  expect(isPickOverdueOf({ ...state, isPicked: true }, later(120))).toBe(false);
-  expect(isPickOverdueOf({ proofAt: at.toISOString() }, later(120))).toBe(
-    false
-  );
-});
-
 // Regression case: web-address-first-proof-time (a phone sending a fresh proof on each open never holds the fallback off).
 test("a second proof keeps the first proof's time, so the fallback still comes an hour after the first", async () => {
   const verify: Verify = () =>
@@ -190,33 +114,6 @@ test("a second proof keeps the first proof's time, so the fallback still comes a
   } finally {
     now.mockRestore();
   }
-});
-
-// Regression case: web-address-certificate-soon (a failed first certificate waited an hour, while setup said it finishes by itself).
-test("a first certificate that failed is tried again within minutes, doubling, then left to the hourly check", () => {
-  expect([0, 1, 2, 3, 4, 5].map(certificateRetryMsOf)).toEqual([
-    60_000,
-    120_000,
-    240_000,
-    480_000,
-    960_000,
-    null,
-  ]);
-});
-
-// Regression case: web-address-signup-retry (a picked name whose sign-up failed waited for the phone's next proof).
-test("a picked name with its proof and no address is signed up again by the hourly check", () => {
-  const proof = { attestation: "a", challenge: "c", keyId: "k" };
-  expect(isSignUpDueOf({ isPicked: true, proof })).toBe(true);
-  expect(isSignUpDueOf({ isPicked: false, proof })).toBe(false);
-  expect(isSignUpDueOf({ isPicked: true })).toBe(false);
-  expect(
-    isSignUpDueOf({
-      address: "k7p2m9x4qa.hostedbyme.app",
-      isPicked: true,
-      proof,
-    })
-  ).toBe(false);
 });
 
 const url = "http://127.0.0.1:46201/web-address";
@@ -758,14 +655,65 @@ test("web-address-change: replay a lost reservation, repair a healthy single-nam
   }
 });
 
-test("only replace the managed connector origin", () => {
-  const next = "https://new.example.org";
-  const old = "https://old.example.org";
-  expect(originToWriteOf({ origin: old }, next, old)).toBe(next);
-  expect(originToWriteOf({ origin: old, off: true }, next, old)).toBeNull();
-  expect(
-    originToWriteOf({ origin: "https://personal.example.org" }, next, old)
-  ).toBeNull();
+test("a cert with a missing TLS key is treated as uncovered so address replacement and renewal recreate the key", async () => {
+  const original = "abcdef2345.hostedbyme.app";
+  const address = "garden.hostedbyme.app";
+  const saved = seedRefusalState({ address: original, pick: "abcdef2345" });
+  const mod = await import("./web-address");
+  const key = join(dir, "tls.key");
+  const makeCert = (names: string[]) => {
+    const result = Bun.spawnSync(
+      [
+        "openssl",
+        "req",
+        "-new",
+        "-x509",
+        "-key",
+        key,
+        "-days",
+        "90",
+        "-subj",
+        `/CN=${original}`,
+        "-addext",
+        `subjectAltName=${names.map((n) => "DNS:" + n).join(",")}`,
+      ],
+      { stderr: "pipe" }
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(result.stderr.toString());
+    }
+    return result.stdout.toString();
+  };
+  using relay = spyOn(mod, "askRelay").mockResolvedValue({
+    address,
+    name: "garden",
+  });
+  using fetchSpy = spyOn(globalThis, "fetch").mockResolvedValue(
+    new Response("[]")
+  );
+  using _settingsSpy = spyOn(
+    await import("../../core/settings"),
+    "setSettings"
+  ).mockImplementation(() => undefined);
+  using issue = spyOn(Client.prototype, "auto").mockImplementation(() =>
+    Promise.resolve(makeCert([original, address]))
+  );
+  try {
+    writePrivate(certPath, "stale cert without key");
+    await rm(key, { force: true });
+    expect(await answerSetupAsk({ name: "garden", op: "change" })).toEqual({
+      done: `https://${address}`,
+    });
+    expect(issue).toHaveBeenCalledTimes(1);
+    expect(relay).toHaveBeenCalledTimes(1);
+
+    await rm(key, { force: true });
+    await hourly();
+    expect(issue).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls.length).toBeLessThanOrEqual(2);
+  } finally {
+    await restoreAddress(saved);
+  }
 });
 
 test("pre-pair custom choice stays local and a conflict leaves the proof for the next pick", async () => {
