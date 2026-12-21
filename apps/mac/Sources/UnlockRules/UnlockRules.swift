@@ -16,14 +16,18 @@ public enum UnlockRules {
         case challenge, grant, install, remove, repair
     }
 
-    /// The right with our rule after Apple's password rule (so ours can never block it) and `k-of-n` 1, so one rule
-    /// allowing is enough. Nil when the right holds any other rule (a managed Mac): `k-of-n` 1 would turn "all of
-    /// them" into "any one".
+    /// The right with our rule appended last, so Apple's password rule (and any other) still runs first and ours can
+    /// never block it. A stock right (only the password rule) gets `k-of-n` 1, so one rule allowing is enough; a right
+    /// already in "any one rule allows" (`k-of-n` 1, another app's plug-in beside the password rule) keeps every rule
+    /// and its order. Nil without the password rule, or when the right needs all of several rules (a managed Mac):
+    /// `k-of-n` 1 would turn "all of them" into "any one".
     public static func rightWithOurs(_ right: [String: Any]) -> [String: Any]? {
-        let rules = (right["rule"] as? [String]) ?? [passwordRule]
-        guard rules.filter({ $0 != rule }) == [passwordRule] else { return nil }
+        let others = ((right["rule"] as? [String]) ?? [passwordRule]).filter { $0 != rule }
+        guard others.contains(passwordRule), others == [passwordRule] || right["k-of-n"] as? Int == 1 else {
+            return nil
+        }
         var out = right
-        out["rule"] = [passwordRule, rule]
+        out["rule"] = others + [rule]
         out["k-of-n"] = 1
         return out
     }
@@ -41,7 +45,7 @@ public enum UnlockRules {
         guard let text = String(data: input, encoding: .utf8) else { return nil }
         let hex = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard hex.count.isMultiple(of: 2), hex.allSatisfy(\.isHexDigit) else { return nil }
-        var bytes = [UInt8]()
+        var bytes: [UInt8] = []
         var index = hex.startIndex
         while index < hex.endIndex {
             let next = hex.index(index, offsetBy: 2)
@@ -62,10 +66,13 @@ public enum UnlockRules {
         return out
     }
 
-    /// Whether the dangerous state holds: our rule is in the right while its plug-in can't load (a missing or broken
-    /// bundle makes macOS run a no-op that lets an empty password in).
+    /// Whether a dangerous state holds with our rule in the right: its plug-in can't load (a missing or broken bundle
+    /// makes macOS run a no-op that lets an empty password in), or the right beside other rules is no longer `k-of-n` 1
+    /// (another app rewrote it), so every rule must pass and his password alone would no longer unlock.
     public static func isDangerous(right: [String: Any], isBundleSound: Bool) -> Bool {
-        ((right["rule"] as? [String]) ?? []).contains(rule) && !isBundleSound
+        let rules = (right["rule"] as? [String]) ?? []
+        guard rules.contains(rule) else { return false }
+        return !isBundleSound || (rules.count > 1 && right["k-of-n"] as? Int != 1)
     }
 
     /// Bytes as lower-case hex.
