@@ -80,6 +80,7 @@ export const fakeReleaseIo = (
       return { code: 0, stderr: "", stdout: "" };
     },
     readPrTitles: (): Map<number, string> => new Map(),
+    readIsPrepareSucceeded: (): boolean => false,
     readPublished: (): string[] => ["v0.9.0"],
     readReleaseRun: (): undefined => undefined,
     readRemoteTag: (): { status: "absent" } => ({ status: "absent" }),

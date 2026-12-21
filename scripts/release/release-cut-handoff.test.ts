@@ -133,7 +133,7 @@ describe("promote.sh lock retention", () => {
 
 describe("release publication TestFlight handoff", () => {
   it(
-    "triggers onPublished once on new tag publication, ignores legacy pending.json and failed workflows, and respects owner pause",
+    "triggers enqueuePilots once on new tag publication, ignores legacy pending.json and failed workflows, and respects owner pause",
     async () => {
       using dir = testWorkspace();
       const run = initRepo(dir.path);
@@ -148,7 +148,7 @@ describe("release publication TestFlight handoff", () => {
           mails.push(subject);
           return true;
         },
-        onPublished: (info): Promise<void> => {
+        enqueuePilots: (info): Promise<void> => {
           triggered.push({ commit: info.commit, version: info.version });
           return Promise.resolve();
         },
@@ -197,7 +197,7 @@ describe("release publication TestFlight handoff", () => {
       expect(await resumePromotionIfPublished(io)).toBeUndefined();
       expect(triggered).toHaveLength(1);
 
-      // Owner-paused release still triggers onPublished without lifting owner pause.
+      // Owner-paused release still triggers enqueuePilots without lifting owner pause.
       const pausedPath = join(io.common, "life-promotion-paused");
       await writeFile(pausedPath, "");
       run("tag", "v0.10.1");
@@ -237,17 +237,17 @@ describe("release publication TestFlight handoff", () => {
       expect(triggered).toHaveLength(2);
 
       published.push("v0.12.0");
-      const onPublished = io.onPublished;
-      io.onPublished = () => Promise.resolve("pending" as const);
+      const enqueuePilots = io.enqueuePilots;
+      io.enqueuePilots = () => Promise.resolve("pending" as const);
       await resumePromotionIfPublished(io);
       expect(triggered).toHaveLength(2);
-      io.onPublished = onPublished;
+      io.enqueuePilots = enqueuePilots;
       await resumePromotionIfPublished(io);
       await resumePromotionIfPublished(io);
       expect(triggered).toHaveLength(3);
       expect(triggered[2]).toStrictEqual({ commit: head, version: "v0.12.0" });
 
-      // Unexpected onPublished throw does NOT prevent promotion from resuming and alerts owner.
+      // Unexpected enqueuePilots throw does NOT prevent promotion from resuming and alerts owner.
       io.readReleaseRun = () => undefined;
       run("tag", "v0.12.1");
       await startRelease(io);
@@ -257,7 +257,7 @@ describe("release publication TestFlight handoff", () => {
         token: tokenFrom(launches[3]?.brief),
         version: "v0.13.0",
       });
-      io.onPublished = (): Promise<void> =>
+      io.enqueuePilots = (): Promise<void> =>
         Promise.reject(new Error("corrupt state"));
       published.push("v0.13.0");
       expect(await resumePromotionIfPublished(io)).toStrictEqual({

@@ -47,7 +47,7 @@ export interface DeliveryIo {
   ) => Promise<T>;
 }
 
-export interface VerifiedPublishedTag {
+export interface VerifiedReleaseTag {
   commit: string;
   notesBody: string;
   previous: string | undefined;
@@ -65,6 +65,7 @@ export type EnqueueResult =
     }
   | { blockedBy: string; outcome: "blocked-by-unsettled"; version: string }
   | { error: string; outcome: "failed"; version: string }
+  | { outcome: "not-ready"; version: string }
   | { outcome: "queued"; version: string }
   | { outcome: "skipped"; version: string }
   | { outcome: "unsupported-platform"; version: string };
@@ -133,10 +134,14 @@ const assertAncestorIn = (
 
 const assertRemoteReleaseTag = (
   io: Pick<DeliveryIo, "readRemoteTagDetails">,
-  version: string,
-  expectedCommit: string,
-  published: string[]
+  args: {
+    expectedCommit: string;
+    isPublicationRequired: boolean;
+    published: string[];
+    version: string;
+  }
 ): RemoteTagDetails => {
+  const { expectedCommit, isPublicationRequired, published, version } = args;
   if (!MINOR_TAG_RE.test(version)) {
     throw new Error(
       `Expected a public minor release tag vX.Y.0, got ${version}`
@@ -145,7 +150,7 @@ const assertRemoteReleaseTag = (
   if (!COMMIT_SHA_RE.test(expectedCommit)) {
     throw new Error(`Expected a 40-hex commit SHA for ${version}`);
   }
-  if (!published.includes(version)) {
+  if (isPublicationRequired && !published.includes(version)) {
     throw new Error(
       `Release ${version} is not a published public GitHub release`
     );
@@ -158,12 +163,12 @@ const assertRemoteReleaseTag = (
   const remote = io.readRemoteTagDetails(version);
   if (remote === undefined || !remote.isAnnotated) {
     throw new Error(
-      `Published tag ${version} on origin is missing or not annotated`
+      `Release tag ${version} on origin is missing or not annotated`
     );
   }
   if (remote.peeledCommit !== expectedCommit) {
     throw new Error(
-      `Published tag ${version} on origin points to ${remote.peeledCommit}, expected ${expectedCommit}`
+      `Release tag ${version} on origin points to ${remote.peeledCommit}, expected ${expectedCommit}`
     );
   }
   return remote;
@@ -209,21 +214,25 @@ const assertExpectedTagMessage = (
 };
 
 /**
- * Verifies that `version` is an immutable, published minor release tag on `origin` and locally, pointing to exact
- * promoted production commit `expectedCommit`, with safe audit and approved notes. When `worktreeDir` is supplied,
- * also verifies clean detached HEAD equality and runs `verifiedNotes()` directly against the pinned checkout.
+ * Verifies that `version` is an immutable minor release tag on `origin` and locally, not superseded by a newer
+ * published release, pointing to exact promoted production commit `expectedCommit`, with safe audit and approved
+ * notes. The external hop also requires its publication (`isPublicationRequired`); internal Pilots delivery does not,
+ * since its trigger already required an approved run or publication. The previous tag is the newest published one
+ * before it. When `worktreeDir` is supplied, also verifies clean detached HEAD equality and runs `verifiedNotes()`
+ * directly against the pinned checkout.
  */
-export const verifyPublishedReleaseTag = (
+export const verifyReleaseTag = (
   io: Pick<DeliveryIo, "cwd" | "fetchTag" | "readRemoteTagDetails">,
   args: {
     expectedCommit: string;
+    isPublicationRequired: boolean;
     published: string[];
     version: string;
     worktreeDir?: string;
   }
-): VerifiedPublishedTag => {
+): VerifiedReleaseTag => {
   const { expectedCommit, published, version, worktreeDir } = args;
-  const remote = assertRemoteReleaseTag(io, version, expectedCommit, published);
+  const remote = assertRemoteReleaseTag(io, args);
   const gitDir = worktreeDir ?? io.cwd;
   ensureLocalTag(io, gitDir, version);
 
@@ -327,7 +336,7 @@ export const verifyPublishedReleaseTag = (
 export const resolveBaselineCommit = (
   cwd: string,
   state: TestFlightState,
-  verified: VerifiedPublishedTag
+  verified: VerifiedReleaseTag
 ): {
   baselineCommit: string | undefined;
   bootstrapBaseline: TestFlightState["bootstrapBaseline"];

@@ -9,7 +9,7 @@ import {
   TEST_TIMEOUT_MS,
 } from "./test-support/testflight-delivery-fixture";
 import {
-  enqueueTestFlightOnPublication,
+  enqueuePilotsDelivery,
   needsTestFlightWorker,
   runExternalDelivery,
   runTestFlightDelivery,
@@ -46,7 +46,8 @@ describe("TestFlight automated enqueue and iOS baseline", () => {
       });
 
       // v0.10.0 has ios: false -> skipped, no queue, bootstrapBaseline saved as v0.9.0
-      const skipped = await enqueueTestFlightOnPublication(fx.io, {
+      const skipped = await enqueuePilotsDelivery(fx.io, {
+        isPrepareSucceeded: false,
         commit: v10Commit,
         previous: "v0.9.0",
         published: ["v0.9.0", "v0.10.0"],
@@ -73,7 +74,8 @@ describe("TestFlight automated enqueue and iOS baseline", () => {
       expect(mainCommit).not.toBe(v11Commit);
 
       fx.published.push("v0.11.0");
-      const queued = await enqueueTestFlightOnPublication(fx.io, {
+      const queued = await enqueuePilotsDelivery(fx.io, {
+        isPrepareSucceeded: false,
         commit: v11Commit,
         previous: "v0.10.0",
         published: [...fx.published],
@@ -147,7 +149,8 @@ describe("TestFlight automated enqueue and iOS baseline", () => {
       expect(await needsTestFlightWorker(repo.common, fx.io.now())).toBe(false);
 
       // Re-running enqueue for same version is a no-op duplicate guard
-      const rerun = await enqueueTestFlightOnPublication(fx.io, {
+      const rerun = await enqueuePilotsDelivery(fx.io, {
+        isPrepareSucceeded: false,
         commit: v11Commit,
         previous: "v0.10.0",
         published: [...fx.published],
@@ -180,7 +183,8 @@ describe("TestFlight automated enqueue and iOS baseline", () => {
       const fx = makeDeliveryFixture(repo, {
         published: ["v0.9.0", "v0.10.0"],
       });
-      await enqueueTestFlightOnPublication(fx.io, {
+      await enqueuePilotsDelivery(fx.io, {
+        isPrepareSucceeded: false,
         commit: v10Commit,
         previous: "v0.9.0",
         published: [...fx.published],
@@ -203,7 +207,8 @@ describe("TestFlight automated enqueue and iOS baseline", () => {
       fx.io.changedPlatforms = () =>
         Promise.reject(new Error(`diff broke with ${FAKE_API_KEY}`));
 
-      const failed = await enqueueTestFlightOnPublication(fx.io, {
+      const failed = await enqueuePilotsDelivery(fx.io, {
+        isPrepareSucceeded: false,
         commit: v11Commit,
         previous: "v0.10.0",
         published: [...fx.published],
@@ -237,7 +242,8 @@ describe("TestFlight automated enqueue and iOS baseline", () => {
         return Promise.resolve({ ios: true, mac: true, windows: false });
       };
 
-      const nextQueued = await enqueueTestFlightOnPublication(fx.io, {
+      const nextQueued = await enqueuePilotsDelivery(fx.io, {
+        isPrepareSucceeded: false,
         commit: v12Commit,
         previous: "v0.11.0",
         published: [...fx.published],
@@ -269,19 +275,24 @@ describe("TestFlight immutable tag and safety refusals", () => {
         version: "v0.10.0",
       });
 
-      // 1. Unpublished tag
+      // 1. Unpublished and not approved: nothing recorded, so approval or publication can still enqueue it.
       const fx = makeDeliveryFixture(repo, { published: ["v0.9.0"] });
-      const unpub = await enqueueTestFlightOnPublication(fx.io, {
+      const unpub = await enqueuePilotsDelivery(fx.io, {
         commit: promoted,
+        isPrepareSucceeded: false,
         previous: "v0.9.0",
         published: ["v0.9.0"],
         version: "v0.10.0",
       });
-      expect(unpub.outcome).toBe("failed");
+      expect(unpub).toStrictEqual({ outcome: "not-ready", version: "v0.10.0" });
+      expect(
+        (await readTestFlightState(join(repo.common, RELEASE_DIR_NAME))).attempt
+      ).toBeUndefined();
       expect(fx.publishCalls).toHaveLength(0);
 
       // 2. Non-minor tag
-      const nonMinor = await enqueueTestFlightOnPublication(fx.io, {
+      const nonMinor = await enqueuePilotsDelivery(fx.io, {
+        isPrepareSucceeded: false,
         commit: promoted,
         previous: "v0.9.0",
         published: ["v0.9.0", "v0.9.1"],
@@ -298,7 +309,8 @@ describe("TestFlight immutable tag and safety refusals", () => {
           peeledCommit: "b".repeat(40),
         }),
       });
-      const mismatchRes = await enqueueTestFlightOnPublication(mismatched.io, {
+      const mismatchRes = await enqueuePilotsDelivery(mismatched.io, {
+        isPrepareSucceeded: false,
         commit: promoted,
         previous: "v0.9.0",
         published: ["v0.9.0", "v0.10.0"],
@@ -317,7 +329,8 @@ describe("TestFlight immutable tag and safety refusals", () => {
       const strayFx = makeDeliveryFixture(repo, {
         published: ["v0.9.0", "v0.11.0"],
       });
-      const strayRes = await enqueueTestFlightOnPublication(strayFx.io, {
+      const strayRes = await enqueuePilotsDelivery(strayFx.io, {
+        isPrepareSucceeded: false,
         commit: strayMain,
         previous: "v0.9.0",
         published: ["v0.9.0", "v0.11.0"],
@@ -330,7 +343,8 @@ describe("TestFlight immutable tag and safety refusals", () => {
         platform: "win32",
         published: ["v0.9.0", "v0.10.0"],
       });
-      const winRes = await enqueueTestFlightOnPublication(winFx.io, {
+      const winRes = await enqueuePilotsDelivery(winFx.io, {
+        isPrepareSucceeded: false,
         commit: promoted,
         previous: "v0.9.0",
         published: ["v0.9.0", "v0.10.0"],
@@ -365,7 +379,8 @@ describe("TestFlight immutable tag and safety refusals", () => {
         },
         published: ["v0.9.0", "v0.10.0"],
       });
-      await enqueueTestFlightOnPublication(fx.io, {
+      await enqueuePilotsDelivery(fx.io, {
+        isPrepareSucceeded: false,
         commit: c1,
         previous: "v0.9.0",
         published: [...fx.published],

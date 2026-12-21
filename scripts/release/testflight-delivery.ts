@@ -1,6 +1,7 @@
-// Automated signing-Mac TestFlight delivery for newly published minor releases:
+// Automated signing-Mac TestFlight delivery for new public minor releases:
 //   bun scripts/release/testflight-delivery.ts run | needs-worker | status
-// Enqueues Pilots delivery (then the external hop, `testflight-external.ts`) only when iOS inputs changed since the last confirmed Pilots delivery
+// Enqueues internal Pilots delivery once the tag's release run is approved (its prepare job succeeded) or the release is
+// published; the external hop (`testflight-external.ts`) waits for publication. Delivers only when iOS inputs changed since the last confirmed Pilots delivery
 // (bootstrapping from the previous audited public tag), signs from an isolated detached worktree pinned to the
 // verified release tag commit on the trusted release lane, writes a durable attempted receipt before upload,
 // reconciles uncertain uploads against ASC, detects duplicate manual deliveries, and alerts on failure while
@@ -8,7 +9,7 @@
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 
-import { clock } from "@life/server/src/core/clock";
+import { clock, HOUR } from "@life/server/src/core/clock";
 import { gitOut } from "@life/server/src/core/git";
 
 import { inHeavyLane } from "../gates/heavy-lane";
@@ -18,7 +19,11 @@ import type { RemoteTagDetails } from "./release-notes";
 import { readPublished, readRemoteTagDetailsIn } from "./release-notes";
 import { changedPlatforms } from "./release-platforms";
 import { archiveExportAndPublish } from "./testflight";
-import { deliverExternally, owesExternalDelivery } from "./testflight-external";
+import {
+  deliverExternally,
+  externalWindowEndOf,
+  owesExternalDelivery,
+} from "./testflight-external";
 import {
   adoptManualConfirmation,
   alertFailureOnce,
@@ -44,12 +49,12 @@ import type {
   DeliveryIo,
   EnqueueResult,
   RunDeliveryResult,
-  VerifiedPublishedTag,
+  VerifiedReleaseTag,
 } from "./testflight-verify";
 import {
   resolveBaselineCommit,
   stateDirOf,
-  verifyPublishedReleaseTag,
+  verifyReleaseTag,
 } from "./testflight-verify";
 
 const JSON_INDENT = 2;
@@ -106,14 +111,16 @@ const existingEnqueueDecision = async (
 };
 
 /**
- * Called by the promoter when a newly cut public minor release tag is confirmed published.
- * Verifies the immutable tag & publication, checks iOS changes against the last confirmed Pilots delivery
+ * Called by the promoter while a newly cut public minor release tag waits: once its release run's prepare job
+ * succeeded (the owner approved it) or it is published. Before then it records nothing ("not-ready").
+ * Verifies the immutable tag, checks iOS changes against the last confirmed Pilots delivery
  * (bootstrapping from the previous audited public tag), and enqueues delivery without uploading inline.
  */
-const enqueueTestFlightOnPublication = async (
+const enqueuePilotsDelivery = async (
   io: DeliveryIo,
   input: {
     commit: string;
+    isPrepareSucceeded: boolean;
     previous: string | undefined;
     published: string[];
     version: string;
@@ -121,6 +128,9 @@ const enqueueTestFlightOnPublication = async (
 ): Promise<EnqueueResult> => {
   if (io.platform !== "darwin") {
     return { outcome: "unsupported-platform", version: input.version };
+  }
+  if (!input.isPrepareSucceeded && !input.published.includes(input.version)) {
+    return { outcome: "not-ready", version: input.version };
   }
   const stateDir = stateDirOf(io.common);
   const state = await readTestFlightState(stateDir);
@@ -139,10 +149,11 @@ const enqueueTestFlightOnPublication = async (
     version: input.version,
   };
 
-  let verified: VerifiedPublishedTag;
+  let verified: VerifiedReleaseTag;
   try {
-    verified = verifyPublishedReleaseTag(io, {
+    verified = verifyReleaseTag(io, {
       expectedCommit: input.commit,
+      isPublicationRequired: false,
       published: input.published,
       version: input.version,
     });
@@ -267,8 +278,9 @@ const deliverQueuedAttempt = async (
   );
   if (manualMatch !== undefined) {
     try {
-      verifyPublishedReleaseTag(io, {
+      verifyReleaseTag(io, {
         expectedCommit: attempt.commit,
+        isPublicationRequired: false,
         published: io.readPublished(),
         version: attempt.version,
       });
@@ -322,8 +334,9 @@ const deliverQueuedAttempt = async (
   const uploaded: { attempt?: DeliveryAttempt } = {};
   try {
     await io.withPinnedWorktree(attempt.commit, async (worktreeDir) => {
-      const verified = verifyPublishedReleaseTag(io, {
+      const verified = verifyReleaseTag(io, {
         expectedCommit: attempt.commit,
+        isPublicationRequired: false,
         published: io.readPublished(),
         version: attempt.version,
         worktreeDir,
@@ -457,6 +470,17 @@ const needsTestFlightWorker = async (
   return attempt.status === "failed" ? attempt.alertedAt === undefined : true;
 };
 
+const isPublishedIn = (
+  io: Pick<DeliveryIo, "readPublished">,
+  version: string
+): boolean => {
+  try {
+    return io.readPublished().includes(version);
+  } catch {
+    return false;
+  }
+};
+
 /**
  * Sends the latest release build on to the external group (`testflight-external.ts`) and mails once per outcome,
  * folding it into the "is on TestFlight" mail when Pilots confirmed in this same pass. Runs under the TestFlight claim.
@@ -479,13 +503,49 @@ const runExternalDelivery = async (
     }
     return;
   }
+  // Pilots get the build at the approved tag; the external group only once GitHub publishes it. Unpublished (or
+  // unreadable) is no failure: the next pass looks again, within the same 24 hours. In its last hour, mail once.
+  if (!isPublishedIn(io, entry.version)) {
+    const windowEnd = externalWindowEndOf(entry);
+    if (confirmedNow) {
+      io.mail(
+        `Life ${entry.version} is on TestFlight`,
+        `Build ${entry.buildNumber} is valid and in Pilots. The pilots' external group follows once the release is published. ${update}`
+      );
+    } else if (
+      entry.external?.alertedAt === undefined &&
+      windowEnd - io.now().getTime() <= HOUR &&
+      io.mail(
+        `Life ${entry.version} is still unpublished`,
+        `Build ${entry.buildNumber} is in Pilots, but the GitHub release is not published. Unless it is published by ${new Date(windowEnd).toISOString()}, the pilots' external group will not get this build on its own: add it in App Store Connect once the release is published.`
+      )
+    ) {
+      const nowIso = io.now().toISOString();
+      const updated = {
+        ...entry,
+        external: {
+          ...entry.external,
+          alertedAt: nowIso,
+          error: "Release not yet published",
+          updatedAt: nowIso,
+        },
+      };
+      await writeTestFlightState(stateDir, {
+        ...state,
+        confirmed: appendConfirmedDelivery(state.confirmed, updated),
+        lastConfirmed: updated,
+      });
+    }
+    return;
+  }
   const external = await deliverExternally(
     {
       now: io.now,
       runAsc: io.runAsc,
       verifyRelease: (release): void => {
-        verifyPublishedReleaseTag(io, {
+        verifyReleaseTag(io, {
           expectedCommit: release.commit,
+          isPublicationRequired: true,
           published: io.readPublished(),
           version: release.version,
         });
@@ -645,11 +705,11 @@ export type {
   DeliveryIo,
   EnqueueResult,
   RunDeliveryResult,
-  VerifiedPublishedTag,
+  VerifiedReleaseTag,
 } from "./testflight-verify";
-export { verifyPublishedReleaseTag } from "./testflight-verify";
+export { verifyReleaseTag } from "./testflight-verify";
 export {
-  enqueueTestFlightOnPublication,
+  enqueuePilotsDelivery,
   needsTestFlightWorker,
   realDeliveryIo,
   runExternalDelivery,

@@ -8,7 +8,7 @@ import {
   TEST_TIMEOUT_MS,
 } from "./test-support/testflight-delivery-fixture";
 import {
-  enqueueTestFlightOnPublication,
+  enqueuePilotsDelivery,
   needsTestFlightWorker,
   runExternalDelivery,
   runTestFlightDelivery,
@@ -58,7 +58,8 @@ describe("TestFlight durable receipt and ASC reconciliation", () => {
         published: ["v0.9.0", "v0.10.0"],
       });
 
-      await enqueueTestFlightOnPublication(fx.io, {
+      await enqueuePilotsDelivery(fx.io, {
+        isPrepareSucceeded: false,
         commit: c1,
         previous: "v0.9.0",
         published: [...fx.published],
@@ -283,7 +284,8 @@ describe("TestFlight duplicate manual delivery detection", () => {
       const fx = makeDeliveryFixture(repo, {
         published: ["v0.9.0", "v0.10.0"],
       });
-      const enqueued = await enqueueTestFlightOnPublication(fx.io, {
+      const enqueued = await enqueuePilotsDelivery(fx.io, {
+        isPrepareSucceeded: false,
         commit: c1,
         previous: "v0.9.0",
         published: [...fx.published],
@@ -332,7 +334,8 @@ describe("TestFlight duplicate manual delivery detection", () => {
         published: ["v0.9.0", "v0.10.0"],
       });
 
-      await enqueueTestFlightOnPublication(fx.io, {
+      await enqueuePilotsDelivery(fx.io, {
+        isPrepareSucceeded: false,
         commit: c1,
         previous: "v0.9.0",
         published: [...fx.published],
@@ -591,7 +594,8 @@ describe("A release build's hop to the pilots' external group", () => {
         confirmed: [manual],
         manualAttempts: [],
       });
-      const adopted = await enqueueTestFlightOnPublication(fx.io, {
+      const adopted = await enqueuePilotsDelivery(fx.io, {
+        isPrepareSucceeded: false,
         commit: manual.commit,
         previous: "v0.9.0",
         published: [...fx.published],
