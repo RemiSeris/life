@@ -37,7 +37,10 @@ import {
   voiceServer,
   voiceStore,
 } from "../../test-data/store-fixtures";
-import { CUT_BY_RESTART } from "../../wire/main-session-wire";
+import {
+  CUT_BY_RESTART,
+  WAKE_ALREADY_ASKED,
+} from "../../wire/main-session-wire";
 import { tickIfOn } from "../agent-service-cycle";
 import { defaultWorkerOf, readWorkerBrief } from "../assignments/role-agents";
 import { readsServerOf } from "../registered-agent-tools/agent-tool-mcp";
@@ -49,6 +52,7 @@ import {
   saveSpokenAndForwardedOwnerAsksCursor,
 } from "../store/agent-service-writes";
 import { readUnsentThreadPushes } from "../store/thread-push-queue";
+import { blankThreadEntries } from "../store/thread-writes";
 import {
   asgOf,
   callAgentToolOf,
@@ -1469,5 +1473,315 @@ describe("Hey Life from the voice feed to the phone relay", () => {
     expect(c.pushes.mock.calls.map(([p]) => p.kind)).toEqual([
       "thread.answered",
     ]);
+  });
+});
+
+describe("hey-life-send-tap: his tap sends a wake's live words once", () => {
+  const TAP_KEY = "8d3c1f2a-0b4e-4c5d-9e6f-7a8b9c0d1e2f";
+  /** A pendant ask said `saidAgoMs` before now: of wake `wakeStart`, or with no matched wake mark (`null`). */
+  const pendantAsk = (
+    words: string,
+    saidAgoMs: number,
+    wakeStart: string | null,
+    extra: Record<string, unknown> = {}
+  ) => {
+    n += 1;
+    return ask(
+      {
+        at: new Date(Date.now() - saidAgoMs).toISOString(),
+        quote: `hey Life, ${words}`,
+        ref: `job-tap${n}:0@x`,
+      },
+      {
+        agent: AGENT_SERVICE_ID,
+        confidence: "high",
+        conversation: `conv_tap${n}`,
+        turns: [0],
+        ...(wakeStart === null ? {} : { wakeStart }),
+        ...extra,
+      },
+      "watch",
+      "heard its wake"
+    ).id;
+  };
+  /** His tap 10 s after a wake: answered at once. Its entry, the wake's start, and the push spies. */
+  const tapped = async (wakeAgoMs = 10_000, tappedAgoMs = 0) => {
+    const d = agentServiceOf();
+    const pushes = spyOn(push, "notifyPhone").mockResolvedValue(true);
+    const heyLife = spyOn(push, "notifyHeyLife").mockResolvedValue(true);
+    const wakeStart = new Date(Date.now() - wakeAgoMs).toISOString();
+    const answer = askLife(
+      d.s.agentService,
+      {
+        key: TAP_KEY,
+        wakeStart,
+        words: "add test oat milk",
+        wroteAt: new Date(Date.now() - tappedAgoMs).toISOString(),
+      },
+      () => undefined
+    );
+    const ref = await d.toldMain(1);
+    d.s.fake.hear(ref, { kind: "words", text: "Added." });
+    d.s.fake.exit(ref, true);
+    await answer;
+    await settle();
+    const entry =
+      d.s.agentService.db
+        .query<{ id: number; wake_start: string }, [string]>(
+          "select id, wake_start from thread_entry where ask_key = ?"
+        )
+        .get(TAP_KEY) ?? undefined;
+    return {
+      ...d,
+      entry,
+      heyLife,
+      restore: () => {
+        pushes.mockRestore();
+        heyLife.mockRestore();
+      },
+      wakeStart,
+    };
+  };
+
+  test("the pendant's own ask of the tapped wake (he kept talking) opens no second entry, and the Live Activity follows the tap", async () => {
+    const t = await tapped();
+    try {
+      expect(t.entry?.wake_start).toBe(t.wakeStart);
+      expect(t.heyLife.mock.calls[0]?.[0]).toEqual({
+        asked: "add test oat milk",
+        phase: { answering: { entry: t.entry?.id ?? 0 } },
+        wakeStart: t.wakeStart,
+      });
+      const later = pendantAsk(
+        "add test oat milk and also bread",
+        10_000,
+        t.wakeStart
+      );
+      await t.receive();
+      await settle();
+      expect(t.entryOf(later)).toBeNull();
+      expect(t.s.fake.said).toHaveLength(1);
+      // Its outcome reaches the Live Activity like a spoken ask's.
+      expect(t.heyLife.mock.calls.some(([s]) => "answered" in s.phase)).toBe(
+        true
+      );
+      expect(
+        readSpokenAndForwardedOwnerAsksCursor(t.s.agentService.db).waiting
+      ).not.toContain(later);
+    } finally {
+      t.restore();
+    }
+  });
+
+  test("the pendant's ask of the tapped wake holds by its wake alone, even with Life's clock 10 s behind his phone's", async () => {
+    // His phone stamped the wake 2 s and the tap 10 s ahead of Life's clock: the span (wake to the tap, never after
+    // Life got it) closes before the wake starts, so only the same wake can hold it.
+    const t = await tapped(-2000, -10_000);
+    try {
+      const later = pendantAsk(
+        "add test oat milk and bread",
+        -3000,
+        t.wakeStart
+      );
+      await t.receive();
+      await settle();
+      expect(t.entryOf(later)).toBeNull();
+      expect(t.s.fake.said).toHaveLength(1);
+    } finally {
+      t.restore();
+    }
+  });
+
+  test("an ask of a second wake in the same phone ask, and one with no wake mark, said before the tap, open nothing", async () => {
+    const t = await tapped();
+    try {
+      const second = pendantAsk(
+        "text test person I'm late",
+        5000,
+        new Date(Date.now() - 5000).toISOString()
+      );
+      const unmarked = pendantAsk("and buy test bread", 4000, null);
+      await t.receive();
+      await settle();
+      expect(t.entryOf(second)).toBeNull();
+      expect(t.entryOf(unmarked)).toBeNull();
+      expect(t.s.fake.said).toHaveLength(1);
+    } finally {
+      t.restore();
+    }
+  });
+
+  test("a different ask said after the tap, and a press inside the tapped span, still run", async () => {
+    const t = await tapped();
+    try {
+      const after = pendantAsk("water test plants", -2000, null);
+      const press = pendantAsk("note test idea", 5000, null, {
+        trigger: "press",
+      });
+      await t.receive();
+      await t.toldMain(2);
+      expect(t.entryOf(after)?.id).toBeNumber();
+      expect(t.entryOf(press)?.id).toBeNumber();
+    } finally {
+      t.restore();
+    }
+  });
+
+  test("a marked wake's end of the tapped wake shows nothing, and a deleted tap still holds its wake", async () => {
+    const t = await tapped();
+    try {
+      blankThreadEntries(
+        t.s.agentService.db,
+        [t.entry?.id ?? 0],
+        [],
+        new Date().toISOString()
+      );
+      n += 1;
+      const end = ask(
+        { at: t.wakeStart, quote: "", ref: `wake:job-tapend${n}` },
+        {
+          agent: AGENT_SERVICE_ID,
+          confidence: "none",
+          markedWakeEnd: "noRequest",
+          wakeStart: t.wakeStart,
+        },
+        "watch",
+        "marked wake ended: noRequest"
+      ).id;
+      const spoken = pendantAsk("add test oat milk", 9000, t.wakeStart);
+      await t.receive();
+      await settle();
+      expect(t.entryOf(end)).toBeNull();
+      expect(t.entryOf(spoken)).toBeNull();
+      expect(t.s.fake.said).toHaveLength(1);
+    } finally {
+      t.restore();
+    }
+  });
+
+  test("a second tap of the same wake asks nothing again", async () => {
+    const t = await tapped();
+    try {
+      const again = await askLife(
+        t.s.agentService,
+        {
+          key: "2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d",
+          wakeStart: t.wakeStart,
+          words: "add test oat milk",
+        },
+        () => undefined
+      );
+      expect(again).toMatchObject({
+        entry: t.entry?.id,
+        code: "wake_already_asked",
+        kind: "error",
+        what: WAKE_ALREADY_ASKED,
+      });
+      expect(t.s.fake.said).toHaveLength(1);
+    } finally {
+      t.restore();
+    }
+  });
+
+  test("a tap that reached Life late holds only what he said up to his tap: a new ask in between still runs", async () => {
+    // He tapped offline 50 s ago on a wake 60 s ago; Life got the tap just now.
+    const t = await tapped(60_000, 50_000);
+    try {
+      const between = pendantAsk("water test plants", 30_000, null);
+      const before = pendantAsk("add test oat milk", 55_000, null);
+      await t.receive();
+      await t.toldMain(2);
+      expect(t.entryOf(between)?.id).toBeNumber();
+      expect(t.entryOf(before)).toBeNull();
+    } finally {
+      t.restore();
+    }
+  });
+
+  test("talk just before the tapped wake (its first turn starts earlier) still belongs to the tap", async () => {
+    const t = await tapped();
+    try {
+      const pretalk = pendantAsk("so, add test oat milk", 15_000, t.wakeStart);
+      await t.receive();
+      await settle();
+      expect(t.entryOf(pretalk)).toBeNull();
+      expect(t.s.fake.said).toHaveLength(1);
+    } finally {
+      t.restore();
+    }
+  });
+
+  for (const [what, mark] of [
+    ["with no wake mark", () => null],
+    [
+      "matched to another wake of the same ask",
+      () => new Date(Date.now() - 12_000).toISOString(),
+    ],
+  ] as const) {
+    test(`a tap after a pendant ask of its span landed (${what}) asks nothing again`, async () => {
+      const d = agentServiceOf();
+      const pushes = spyOn(push, "notifyPhone").mockResolvedValue(true);
+      const heyLife = spyOn(push, "notifyHeyLife").mockResolvedValue(true);
+      try {
+        const wakeStart = new Date(Date.now() - 20_000).toISOString();
+        const spokenId = pendantAsk("water test plants", 12_000, mark());
+        await d.receive();
+        await d.toldMain(1);
+        const answer = await askLife(
+          d.s.agentService,
+          {
+            key: "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f",
+            wakeStart,
+            words: "water test plants",
+            wroteAt: new Date().toISOString(),
+          },
+          () => undefined
+        );
+        expect(answer).toMatchObject({
+          code: "wake_already_asked",
+          entry: d.entryOf(spokenId)?.id,
+        });
+        expect(d.s.fake.said).toHaveLength(1);
+      } finally {
+        pushes.mockRestore();
+        heyLife.mockRestore();
+      }
+    });
+  }
+
+  test("a tap after the spoken ask of its wake already landed asks nothing again", async () => {
+    const d = agentServiceOf();
+    const pushes = spyOn(push, "notifyPhone").mockResolvedValue(true);
+    const heyLife = spyOn(push, "notifyHeyLife").mockResolvedValue(true);
+    try {
+      const wakeStart = new Date(Date.now() - 20_000).toISOString();
+      const spokenId = pendantAsk("water test plants", 20_000, wakeStart);
+      await d.receive();
+      await d.toldMain(1);
+      const answer = await askLife(
+        d.s.agentService,
+        {
+          key: "1f2e3d4c-5b6a-4978-8a9b-0c1d2e3f4a5b",
+          wakeStart,
+          words: "water test plants",
+        },
+        () => undefined
+      );
+      expect(answer).toMatchObject({
+        entry: d.entryOf(spokenId)?.id,
+        code: "wake_already_asked",
+        kind: "error",
+        what: WAKE_ALREADY_ASKED,
+      });
+      expect(d.s.fake.said).toHaveLength(1);
+      expect(
+        d.s.agentService.db
+          .query("select 1 from thread_entry where wake_start is not null")
+          .all()
+      ).toEqual([]);
+    } finally {
+      pushes.mockRestore();
+      heyLife.mockRestore();
+    }
   });
 });

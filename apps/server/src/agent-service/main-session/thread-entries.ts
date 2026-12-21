@@ -1,5 +1,7 @@
-import { clock } from "../../core/clock";
+import { SPOKEN_KEY } from "../../agent-service-reads/thread-reads";
+import { clock, HOUR } from "../../core/clock";
 import { REPLY_REACTED } from "../../events/events";
+import { spokenAsksOf } from "../../host/owner-requests/life-thread";
 import type { MainSessionAsk } from "../../wire/main-session-wire";
 import type { AgentService } from "../store/agent-service-writes";
 import { queue } from "../store/agent-service-writes";
@@ -18,17 +20,129 @@ import {
 // and unclaim (`agent-turns/run-agent-turn.ts`) and by a steer (`main-session.ts`), in their own transactions; his
 // deletions have their own writer (`thread-deletions.ts`).
 
-/** His ask as a new thread entry, with its files in his order: its id. */
+/** His ask as a new thread entry, with its files in his order: its id. A tap's ask keeps its wake and when he tapped. */
 export const openEntry = (db: AgentService["db"], ask: MainSessionAsk) =>
-  db.transaction(() =>
-    insertThreadEntryWithFiles(db, {
-      askedAt: clock().toISOString(),
+  db.transaction(() => {
+    const askedAt = clock().toISOString();
+    return insertThreadEntryWithFiles(db, {
+      askedAt,
       files: ask.files,
       key: ask.key ?? null,
       screen: ask.screen ? JSON.stringify(ask.screen) : null,
+      ...(ask.wakeStart !== undefined && {
+        wake: { sentAt: ask.wroteAt ?? askedAt, start: ask.wakeStart },
+      }),
       words: ask.words ?? "",
-    })
-  )();
+    });
+  })();
+
+/** How long after a wake its spoken ask may land, at most: the bound of every lookup by a wake's start. */
+const WAKE_ASK_WITHIN_MS = HOUR;
+/** How far before a tapped wake's start a turn of its speech may begin (the wake's own clip jitter). */
+const WAKE_TOLERANCE_MS = 1000;
+
+/** `ms` as Life stores an instant: the index's string bound only; every decision compares numbers. */
+const storedAt = (ms: number) => new Date(ms).toISOString();
+
+/**
+ * The one span rule, both ways: speech said at `saidAt` (ms) belongs to his tap on the wake that started at `start`
+ * when it was said from that wake (less `WAKE_TOLERANCE_MS`) to his tap, `sentAt` (ms, his phone's clock, never after
+ * Life got it): his tap sent it, so the pendant's ask of it opens nothing, and a tap on it after that ask landed asks
+ * nothing again.
+ */
+const isInTappedSpan = (saidAt: number, start: number, sentAt: number) =>
+  start - WAKE_TOLERANCE_MS <= saidAt && saidAt <= sentAt;
+
+/**
+ * Whether two wake starts (ms) are the same "Hey Life": both stamped by his phone, so this needs no clock of Life's
+ * to agree with it, and it holds before the span is read.
+ */
+const isSameWake = (a: number, b: number) =>
+  Math.abs(a - b) <= WAKE_TOLERANCE_MS;
+
+/** When his tap went: when he tapped (`wake_sent_at`), never after Life got it. */
+const tapSentAtOf = (e: { askedAt: string; sentAt: string | null }) =>
+  Math.min(Date.parse(e.sentAt ?? e.askedAt), Date.parse(e.askedAt));
+
+/**
+ * The entry his tap sent from the "Hey Life" bubble that holds pendant speech `said` (its first turn's instant and
+ * matched wake's start, `saidAtOf`), if any: its own wake, else its span. A deleted one counts: what he deleted never
+ * runs again from the pendant. Only taps of the last `WAKE_ASK_WITHIN_MS` are read.
+ */
+export function tappedEntryHolding(
+  db: AgentService["db"],
+  said: { saidAt: string; wakeStart?: string }
+) {
+  const saidAt = saidAtOf(said);
+  if (!Number.isFinite(saidAt)) {
+    return undefined;
+  }
+  return db
+    .query<
+      { askedAt: string; id: number; sentAt: string | null; wakeStart: string },
+      [string]
+    >(
+      "select id, wake_start as wakeStart, wake_sent_at as sentAt, asked_at as askedAt from thread_entry where wake_start is not null and asked_at >= ?"
+    )
+    .all(storedAt(saidAt - WAKE_ASK_WITHIN_MS))
+    .find(
+      (e) =>
+        (said.wakeStart !== undefined &&
+          isSameWake(Date.parse(said.wakeStart), Date.parse(e.wakeStart))) ||
+        isInTappedSpan(saidAt, Date.parse(e.wakeStart), tapSentAtOf(e))
+    )?.id;
+}
+
+/**
+ * The entry that already holds his tap on the wake that started at `wakeStart`, tapped at `sentAt` (ISO): an earlier
+ * tap on that wake (deleted included), or a pendant ask (never a press) of that same wake, or said in that tap's span
+ * whatever wake it matched or none, asked within `WAKE_ASK_WITHIN_MS` of the wake.
+ */
+export function wakeEntryOf(
+  db: AgentService["db"],
+  wakeStart: string,
+  sentAt: string
+) {
+  const start = Date.parse(wakeStart);
+  const tappedAt = Math.min(Date.parse(sentAt), clock().getTime());
+  const near = db
+    .query<
+      { askKey: string | null; id: number; wakeStart: string | null },
+      [string, string]
+    >(
+      "select id, ask_key as askKey, wake_start as wakeStart from thread_entry where asked_at >= ? and asked_at <= ?"
+    )
+    .all(
+      storedAt(start - WAKE_TOLERANCE_MS),
+      storedAt(start + WAKE_ASK_WITHIN_MS)
+    );
+  const tapped = near.find(
+    (e) => e.wakeStart !== null && Date.parse(e.wakeStart) === start
+  );
+  if (tapped) {
+    return tapped.id;
+  }
+  const spoken = near.flatMap((e) =>
+    e.askKey !== null && SPOKEN_KEY.test(e.askKey)
+      ? [{ askKey: e.askKey, id: e.id }]
+      : []
+  );
+  const asks = spokenAsksOf(spoken);
+  return spoken.find((e) => {
+    const a = asks.get(e.askKey);
+    return (
+      a !== undefined &&
+      !a.isPress &&
+      ((a.wakeStart !== undefined &&
+        isSameWake(Date.parse(a.wakeStart), start)) ||
+        isInTappedSpan(saidAtOf(a), start, tappedAt))
+    );
+  })?.id;
+}
+
+/** When a pendant ask's speech was said, as the span rule reads it: its matched wake's start, else its first turn's. */
+export const saidAtOf = (a: { saidAt: string; wakeStart?: string }) =>
+  Date.parse(a.wakeStart ?? a.saidAt);
 
 /**
  * An entry with no words of his that follows his ask `entry` while it stands (not deleted): `checked`, its words and
