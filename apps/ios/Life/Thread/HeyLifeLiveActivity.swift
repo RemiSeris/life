@@ -121,6 +121,24 @@ final class HeyLifeLiveActivity {
                 self.run(self.outside.pushed(content.state, now: .now))
             }
         }
+        // Distinguish deliberate user dismissal (never revive) from an unexpected remote end.
+        Task { [weak self] in
+            for await state in activity.activityStateUpdates {
+                guard let self, self.activity == id else { continue }
+                switch state {
+                case .dismissed:
+                    self.activity = nil
+                    appEvent("hey_life.activity", ["outcome": "dismissed_by_user"])
+                    self.run(self.outside.activityDismissed(id: ask))
+                case .ended:
+                    self.activity = nil
+                    appEvent("hey_life.activity", ["outcome": "ended_remotely"])
+                    self.run(self.outside.activityEnded(id: ask, now: .now))
+                default:
+                    break
+                }
+            }
+        }
     }
 
     private func tokenArrived(_ hex: String, ask: UUID) {
@@ -156,6 +174,7 @@ final class HeyLifeLiveActivity {
                 }
             case .end(let ask, let stays):
                 guard let activity else { continue }
+                if let ask, let current = Self.state(of: activity), current.id != ask.id { continue }
                 self.activity = nil
                 let dismissal: ActivityUIDismissalPolicy =
                     stays.map { .after(Date.now.addingTimeInterval($0)) } ?? .immediate
@@ -183,8 +202,10 @@ final class HeyLifeLiveActivity {
         if UIApplication.shared.applicationState == .active {
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         }
-        // The Mac's push started it first: take it over.
-        if let pushed = Activity<HeyLifeActivityAttributes>.activities.first(where: { $0.content.state.id == ask.id }) {
+        // The Mac's push started it first: take it over only if it is still live (never a remotely ended activity).
+        if let pushed = Activity<HeyLifeActivityAttributes>.activities.first(where: {
+            $0.content.state.id == ask.id && ($0.activityState == .active || $0.activityState == .stale)
+        }) {
             appeared(id: pushed.id, state: pushed.content.state)
             return
         }
