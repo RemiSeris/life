@@ -444,20 +444,63 @@ export async function runT3Turn(
     }
   })();
 
+  const checkNotCancelled = () => {
+    if (active.has(threadId)) {
+      throw new SessionLive(`session ${threadId} runs a turn`);
+    }
+    if (signal?.aborted === true) {
+      throw new PrePromptCancelled("cancelled");
+    }
+  };
+
   if (hostDoors !== undefined && r.client.armMcpDoors) {
-    try {
-      // Arm initially with empty armedRuns (fail closed for delegated children until this turn's runId is adopted).
-      await r.client.armMcpDoors({
+    const armOnce = () =>
+      r.client.armMcpDoors!({
         armedRuns: [],
         doors: hostDoors,
         threadId,
       });
+    try {
+      // Arm initially with empty armedRuns (fail closed for delegated children until this turn's runId is adopted).
+      await armOnce();
     } catch (error) {
+      const reason = whyOf(error);
+      const needsUnload =
+        reason.includes("unload required") ||
+        reason.includes("stray MCP traffic while disarmed");
       disarmT3Tools(threadId);
-      ctx.dirtyThreads.add(threadId);
-      throw new PrePromptCancelled(
-        `the embedded T3 server did not arm the turn's MCP doors: ${whyOf(error)}`
-      );
+      if (needsUnload && (await unload(r.client, threadId))) {
+        checkNotCancelled();
+        try {
+          await r.client.setInstructions({
+            revision: nextRevision(),
+            subject: agent.id,
+            text: ctx.instructionsText,
+            threadId,
+          });
+        } catch (instError) {
+          ctx.dirtyThreads.add(threadId);
+          throw new PrePromptCancelled(
+            `the embedded T3 server did not take the turn's instructions: ${whyOf(instError)}`
+          );
+        }
+        checkNotCancelled();
+        try {
+          armManagedT3Turn(deps, agent, threadId);
+          await armOnce();
+        } catch (retryError) {
+          disarmT3Tools(threadId);
+          ctx.dirtyThreads.add(threadId);
+          throw new PrePromptCancelled(
+            `the embedded T3 server did not arm the turn's MCP doors: ${whyOf(retryError)}`
+          );
+        }
+      } else {
+        ctx.dirtyThreads.add(threadId);
+        throw new PrePromptCancelled(
+          `the embedded T3 server did not arm the turn's MCP doors: ${reason}`
+        );
+      }
     }
   }
 
