@@ -25,11 +25,11 @@ public struct HeyLifeAsks: Equatable, Sendable {
     /// The ask every surface shows: the newest.
     public var shown: HeyLifeState? { asks.last }
 
-    /// A wake this phone posted. Inside the newest ask's join gap (Life would join that speech) it extends that ask;
-    /// otherwise it starts a new one.
+    /// A wake this phone posted. Inside the newest ask's join gap (Life would join that speech) it extends that ask,
+    /// unless his tap already sent it (that ask is done); otherwise it starts a new one, with its own bubble.
     public mutating func heard(_ wake: HeyLifeState.Wake, joinGap: TimeInterval) {
         let joinsUntil = wake.end.addingTimeInterval(joinGap)
-        if var last = asks.last, last.isBeforeEntry, wake.start <= last.joinsUntil {
+        if var last = asks.last, last.isBeforeEntry, last.sent == nil, wake.start <= last.joinsUntil {
             if !last.wakes.contains(where: { Self.isSame($0.start, wake.start) }) { last.wakes.append(wake) }
             last.joinsUntil = min(max(last.joinsUntil, joinsUntil), last.listensUntilAtMost)
             last.phase = .listening
@@ -52,6 +52,15 @@ public struct HeyLifeAsks: Equatable, Sendable {
             let next = Self.phase(of: entry)
             if Self.rank(next) >= Self.rank(asks[index].phase) { asks[index].phase = next }
         }
+    }
+
+    /// Life refused his tap on the wake that started at `wakeStart` because entry `entry` already has it (its spoken
+    /// ask, or an earlier tap): the ask follows that entry, as its reads will say, so the Live Activity does too.
+    public mutating func answering(entry: Int, wakeStart: Date) {
+        guard let index = asks.lastIndex(where: { $0.wakes.contains { Self.isSame($0.start, wakeStart) } }),
+            Self.rank(asks[index].phase) < Self.rank(.answering(entry: entry, step: nil))
+        else { return }
+        asks[index].phase = .answering(entry: entry, step: nil)
     }
 
     /// How far along a phase is: before any entry, under way, then the entry's outcome.
@@ -80,7 +89,8 @@ public struct HeyLifeAsks: Equatable, Sendable {
     /// Re-armed: an ask "Transcribing" because his speech ended (`speechEnded`), with no entry yet and Life's join window
     /// still open, listens again when he speaks on, so its next end cuts and posts again.
     public mutating func heard(level: Double, at: Date, joinGap: TimeInterval) {
-        guard var last = asks.last, at < last.joinsUntil else { return }
+        // A tapped ask is done: his tap sent it, so no sound re-arms it.
+        guard var last = asks.last, last.sent == nil, at < last.joinsUntil else { return }
         let isSpeech = level >= HeyLifeState.speechLevel
         switch last.phase {
         case .listening: break
@@ -109,9 +119,29 @@ public struct HeyLifeAsks: Equatable, Sendable {
     public mutating func heard(words: String, ask: UUID) {
         let words = words.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty, let index = asks.firstIndex(where: { $0.id == ask }),
-            asks[index].phase == .listening || asks[index].phase == .transcribing
+            asks[index].phase == .listening || asks[index].phase == .transcribing, asks[index].sent == nil
         else { return }
         asks[index].words = words
+    }
+
+    /// His tap sent the ask `ask`'s live words as they stand (`HeyLifeState.canSend`): they stop changing, and every
+    /// surface says "Life is answering" until its entry, read by its wake start, moves it on.
+    public mutating func sent(ask: UUID) {
+        guard let index = asks.firstIndex(where: { $0.id == ask }), asks[index].canSend else { return }
+        asks[index].sent = asks[index].words
+        asks[index].level = nil
+    }
+
+    /// What his question row says while the words his tap sent for the wake that started at `wakeStart` are not on
+    /// their way (`held`; nil while they send): they show it, never Life answering. Only an ask his tap sent, before
+    /// its entry.
+    public mutating func sendHeld(_ held: String?, wakeStart: Date) {
+        guard
+            let index = asks.firstIndex(where: { ask in
+                ask.sent != nil && ask.isBeforeEntry && ask.wakes.contains { Self.isSame($0.start, wakeStart) }
+            })
+        else { return }
+        asks[index].sendHeld = held
     }
 
     /// What carried his words stopped while the newest ask still listened (the pendant's link, live listening): what

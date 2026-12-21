@@ -39,6 +39,8 @@ public struct ThreadEntry: Identifiable, Equatable, Sendable, Codable {
     public var code: MainSessionErrorCode?
     /// The interrupted entry these words take up (`LifeThread.continueAsk`).
     public var continues: Int?
+    /// The "Hey Life" wake whose live words these are, sent by his tap on its bubble's Send (`sendHeyLifeWords`).
+    public var wakeStart: Date?
     /// Interrupted while Life worked on it: Continue takes it up, and its words are never sent again.
     public var isInterrupted: Bool { phase == .failed && code == .interrupted && entry != nil }
     /// Interrupted during an active provider block with no alternative: never raw-retried as a fresh ask.
@@ -141,7 +143,8 @@ public final class LifeThread {
     /// The newest ask while no entry of Life's shows it: listening, transcribing, or ended for a reason only the phone
     /// knows, which stays until anything newer lands in the thread. What the thread's bubble and the toast draw.
     public var heyLifeBubble: HeyLifeState? {
-        guard let ask = heyLife.shown, !ask.hasEntry else { return nil }
+        // Once his tap sent the words, his question row stands for them.
+        guard let ask = heyLife.shown, !ask.hasEntry, ask.sent == nil else { return nil }
         guard case .ended = ask.phase, let last = ask.wakes.last?.start else { return ask }
         let isSuperseded = wire.contains { $0.at > last } || pending.contains { $0.at > last }
         return isSuperseded ? nil : ask
@@ -771,7 +774,7 @@ public final class LifeThread {
     /// Submit words or files and preserve the screen for retries.
     @discardableResult public func ask(
         _ text: String, files: [ThreadFile] = [], screen: MainSessionScreen, tap: Bool = false, matter: String? = nil,
-        continues: Int? = nil
+        continues: Int? = nil, wakeStart: Date? = nil
     ) -> UUID? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !files.isEmpty else { return nil }
@@ -779,7 +782,7 @@ public final class LifeThread {
             id: UUID(), at: now(), timeZone: TimeZone.current.identifier, words: text,
             files: files.isEmpty ? nil : files,
             key: UUID().uuidString, phase: .sending, tap: tap ? true : nil, matter: matter, continues: continues,
-            screen: screen)
+            wakeStart: wakeStart, screen: screen)
         promptSuggestion = nil
         keepsBottomOnGrowth = true
         scroll.go(.bottom)
@@ -789,6 +792,16 @@ public final class LifeThread {
         let pairing = currentPairing
         Task { await deliver(entry.id, screen: screen, in: pairing) }
         return entry.id
+    }
+
+    /// His tap on Send in the "Hey Life" bubble: the live words he sees, verbatim, go to Life as his ask now, keyed by
+    /// the wake so Life asks it once (the later spoken ask of that wake opens no entry). Every surface says "Life is
+    /// answering" at once (`HeyLifeAsks.sent`); his question row then follows it like a typed ask.
+    @discardableResult public func sendHeyLifeWords(screen: MainSessionScreen) -> UUID? {
+        guard let shown = heyLife.shown, shown.canSend, let words = shown.words, let wake = shown.wakes.first?.start
+        else { return nil }
+        heyLife.sent(ask: shown.id)
+        return ask(words, screen: screen, wakeStart: wake)
     }
 
     /// Ask about the open item or matter.
@@ -986,7 +999,7 @@ public final class LifeThread {
             let text = try await api.askLife(
                 .ask(
                     e.words, files: e.files ?? [], screen: e.screen ?? screen, tap: e.tap == true, wroteAt: e.at,
-                    phoneChanges: sent, matter: e.matter, continues: e.continues),
+                    phoneChanges: sent, matter: e.matter, continues: e.continues, wakeStart: e.wakeStart),
                 answerKey: e.key
             ) { feed.yield($0) }
             outcome = .success(MainSessionResult(text))
@@ -1025,6 +1038,11 @@ public final class LifeThread {
             // Already received. The network observer resumes this row with its original key.
             answer.connection = .offline
         case .failure(.offline): update(id) { $0.phase = wasStopped ? .stopped : .waiting }
+        case .success(.error(_, let number?, .wakeAlreadyAsked)) where e.wakeStart != nil:
+            // Life already has this wake (its spoken ask, or an earlier tap): that entry's own row shows it, and his
+            // ask follows that entry on every surface.
+            pending.removeAll { $0.id == id }
+            if let wake = e.wakeStart { heyLife.answering(entry: number, wakeStart: wake) }
         case .success(.error(let what, let number, let code)):
             update(id) { ($0.phase, $0.why, $0.code, $0.entry) = (wasStopped ? .stopped : .failed, what, code, number) }
         case .failure(let failure):
@@ -1086,7 +1104,20 @@ public final class LifeThread {
     }
 
     private func update(_ id: UUID, _ change: (inout ThreadEntry) -> Void) {
-        if let at = pending.firstIndex(where: { $0.id == id }) { change(&pending[at]) }
+        guard let at = pending.firstIndex(where: { $0.id == id }) else { return }
+        change(&pending[at])
+        // A tapped wake's words not on their way: every surface says what his row says, never Life answering.
+        if let wake = pending[at].wakeStart {
+            let row = pending[at]
+            let held: String? =
+                switch row.phase {
+                case .sending, .answered: nil
+                case .waiting: "Waiting for a connection"
+                case .failed: row.failure
+                case .stopped: "Stopped"  // GlanceCopy.stopped, outside the Kit
+                }
+            heyLife.sendHeld(held, wakeStart: wake)
+        }
     }
 
     private func save() {

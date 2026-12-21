@@ -358,3 +358,81 @@ private func opens(_ url: URL) -> ScreenLink? {
     #expect(thread.heyLifeBubble == nil)
     #expect(!thread.timeline(calendar: calendar).lines.contains(.spokenWake(id)))
 }
+
+// hey-life-send-tap: his tap on the bubble's Send asks the words he sees, once, keyed by the wake.
+@MainActor @Test func hisTapSendsTheBubblesWordsWithTheWakeAndTheBubbleGivesWayToHisQuestion() async throws {
+    let life = FakeLife()
+    life.asked = { _ in #"{"kind":"reply","entry":9,"text":"Added.","refs":[],"acts":[]}"# }
+    let thread = LifeThread(api: life, cache: nil, now: { t0 })
+    thread.noteSpokenWake(start: t0, end: t0.addingTimeInterval(1))
+    // No words yet: nothing to send.
+    #expect(thread.sendHeyLifeWords(screen: MainSessionScreen()) == nil)
+    let ask = try #require(thread.heyLifeBubble?.id)
+    thread.heardWords("Add test oat milk", ask: ask)
+    #expect(thread.sendHeyLifeWords(screen: MainSessionScreen()) != nil)
+    #expect(thread.heyLifeBubble == nil)
+    #expect(thread.heyLife.shown?.sent == "Add test oat milk")
+    try await until { life.askedRequests.withLock { !$0.isEmpty } }
+    let request = try #require(life.askedRequests.withLock { $0.last })
+    #expect(request.words == "Add test oat milk")
+    #expect(request.wakeStart == MainSessionRequest.instant(t0))
+    // A second tap sends nothing.
+    #expect(thread.sendHeyLifeWords(screen: MainSessionScreen()) == nil)
+}
+
+@MainActor @Test func aTapLifeAlreadyHasForThatWakeLeavesOnlyItsEntry() async throws {
+    let life = FakeLife()
+    life.asked = { _ in
+        #"{"kind":"error","entry":4,"what":"Life already has this request.","code":"wake_already_asked"}"#
+    }
+    let thread = LifeThread(api: life, cache: nil, now: { t0 })
+    thread.noteSpokenWake(start: t0, end: t0.addingTimeInterval(1))
+    thread.heardWords("Water test plants", ask: try #require(thread.heyLifeBubble?.id))
+    #expect(thread.sendHeyLifeWords(screen: MainSessionScreen()) != nil)
+    try await until { life.askedRequests.withLock { !$0.isEmpty } }
+    try await until { thread.entries.isEmpty }
+    // His ask follows the entry Life already has, so the Live Activity does too.
+    #expect(thread.heyLife.shown?.phase == .answering(entry: 4, step: nil))
+}
+
+@MainActor @Test func anotherErrorNamingAnEntryKeepsTheTappedRowWithItsLine() async throws {
+    let life = FakeLife()
+    life.asked = { _ in
+        #"{"kind":"error","entry":4,"what":"Life was interrupted. Continue to check what finished.","code":"interrupted"}"#
+    }
+    let thread = LifeThread(api: life, cache: nil, now: { t0 })
+    thread.noteSpokenWake(start: t0, end: t0.addingTimeInterval(1))
+    thread.heardWords("Water test plants", ask: try #require(thread.heyLifeBubble?.id))
+    #expect(thread.sendHeyLifeWords(screen: MainSessionScreen()) != nil)
+    try await until { thread.entries.first?.phase == .failed }
+    #expect(thread.entries.first?.words == "Water test plants")
+}
+
+@MainActor @Test func aFailedTapSaysWhatItsRowSaysNeverLifeIsAnswering() async throws {
+    let life = FakeLife()
+    life.asked = { _ in
+        #"{"kind":"error","entry":4,"what":"Life was interrupted. Continue to check what finished.","code":"interrupted"}"#
+    }
+    let thread = LifeThread(api: life, cache: nil, now: { t0 })
+    thread.noteSpokenWake(start: t0, end: t0.addingTimeInterval(1))
+    thread.heardWords("Water test plants", ask: try #require(thread.heyLifeBubble?.id))
+    #expect(thread.sendHeyLifeWords(screen: MainSessionScreen()) != nil)
+    try await until { thread.entries.first?.phase == .failed }
+    let row = try #require(thread.entries.first)
+    let shown = HeyLifePresentation(try #require(thread.heyLife.shown))
+    #expect(shown.title == row.failure)
+    #expect(shown.glyph != .answering)
+}
+
+@MainActor @Test func anOfflineTapWaitsAsItsRowSaysNeverLifeIsAnswering() async throws {
+    let life = FakeLife()
+    life.asked = { _ in throw MCPError.offline }
+    let thread = LifeThread(api: life, cache: nil, now: { t0 })
+    thread.noteSpokenWake(start: t0, end: t0.addingTimeInterval(1))
+    thread.heardWords("Water test plants", ask: try #require(thread.heyLifeBubble?.id))
+    #expect(thread.sendHeyLifeWords(screen: MainSessionScreen()) != nil)
+    try await until { thread.entries.first?.phase == .waiting }
+    let shown = HeyLifePresentation(try #require(thread.heyLife.shown))
+    #expect(shown.title == "Waiting for a connection")
+    #expect(shown.glyph != .answering)
+}

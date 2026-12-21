@@ -323,3 +323,64 @@ private func entry(
     #expect(asks.shown?.words == "Book a table for two")
     #expect(HeyLifePresentation(try #require(asks.shown)).words == nil)
 }
+
+// MARK: His tap on Send (hey-life-send-tap)
+
+@Test func aTappedAskNeverReArmsLoudAudioInsideTheJoinGapLeavesItsPhaseAndEndsNothing() throws {
+    var asks = HeyLifeAsks()
+    asks.heard(wake(0), joinGap: 15)
+    let ask = try #require(asks.shown?.id)
+    asks.heard(words: "Add test oat milk", ask: ask)
+    asks.speechEnded(wakeStart: t0)
+    asks.sent(ask: ask)
+    let tapped = try #require(asks.shown)
+    // His tap means the ask is done: loud audio 3 s later, inside Life's join gap, re-arms nothing.
+    asks.heard(level: 0.9, at: t0.addingTimeInterval(7), joinGap: 15)
+    #expect(asks.shown == tapped)
+    #expect(asks.shown?.phase == .transcribing)
+    #expect(asks.shown?.isHearing(at: t0.addingTimeInterval(8)) == false, "no live level or words, no second end")
+    #expect(HeyLifePresentation(try #require(asks.shown)).title == "Life is answering")
+    // A new "Hey Life" inside the gap is a new ask with its own Listening bubble, never the tapped one again.
+    asks.heard(wake(9), joinGap: 15)
+    let next = try #require(asks.shown)
+    #expect(next.id != ask)
+    #expect(next.phase == .listening)
+    #expect(next.sent == nil)
+    #expect(asks.asks.first { $0.id == ask } == tapped)
+}
+
+@Test func histapSendsTheLiveWordsHeSeesAndEverySurfaceSaysLifeIsAnsweringAtOnce() throws {
+    var asks = HeyLifeAsks()
+    asks.heard(wake(0), joinGap: 15)
+    let ask = try #require(asks.shown?.id)
+    // Nothing to send before any words show.
+    #expect(asks.shown?.canSend == false)
+    asks.heard(words: "Add test oat milk", ask: ask)
+    asks.heard(level: 0.8, at: t0.addingTimeInterval(2), joinGap: 15)
+    let before = try #require(asks.shown)
+    #expect(before.canSend)
+    asks.sent(ask: ask)
+    let sent = try #require(asks.shown)
+    #expect(sent.sent == "Add test oat milk")
+    #expect(!sent.canSend)
+    #expect(sent.level == nil)
+    let shown = HeyLifePresentation(sent)
+    #expect(shown.title == "Life is answering")
+    #expect(shown.subline == "“Add test oat milk”")
+    #expect(shown.glyph == .answering)
+    #expect(shown.words == nil)
+    // The away-from-thread toast doesn't say "Listening" for words already sent, and the Live Activity moves at once.
+    #expect(!sent.isToasted(endToasted: nil))
+    #expect(sent.activityStep(after: before, at: t0, now: t0.addingTimeInterval(0.1)) == .update)
+    // He keeps talking: the words he sent stay what was sent; the window closing changes nothing he sees.
+    asks.heard(words: "Add test oat milk and bread", ask: ask)
+    asks.advance(to: t0.addingTimeInterval(20))
+    #expect(asks.shown?.sent == "Add test oat milk")
+    #expect(HeyLifePresentation(try #require(asks.shown)).title == "Life is answering")
+    // A second tap sends nothing more.
+    asks.sent(ask: ask)
+    #expect(asks.shown?.sent == "Add test oat milk")
+    // Life's entry for the tapped words carries the wake's start: it moves the ask on like a spoken one.
+    asks.received([try entry(9, at: 3, wakeStart: 0, answer: "Added.")])
+    #expect(asks.shown?.phase == .answered(entry: 9, firstLine: "Added."))
+}
