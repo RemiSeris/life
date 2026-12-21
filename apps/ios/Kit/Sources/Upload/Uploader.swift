@@ -612,6 +612,10 @@ public actor Uploader {
 
 /// Where uploads stand (`Uploader.status`).
 public struct UploadStatus: Sendable, Equatable {
+    /// Since when uploads have failed, read now, the last read's answer being `was`: kept while they fail, nil once one
+    /// goes through. A "Hey Life" ask waits `HeyLifeEnd.holds` of it before saying so.
+    public func failingSince(was: Date?, now: Date) -> Date? { lastError == nil ? nil : was ?? now }
+
     /// Kept speech stored here the server doesn't have yet.
     public var unsent: Duration
     /// Why speech isn't going, other than the network: the last fragment's failure, or what stopped the last run. The

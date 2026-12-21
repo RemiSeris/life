@@ -4,6 +4,7 @@ import Capture
 import CaptureTypes
 import FieldDictation
 import Foundation
+import Glance
 import Health
 import Library
 import MacLink
@@ -50,6 +51,11 @@ final class SyncStore {
     /// Called whenever `feed.switches?.heyLife`, `heyLifeThreshold`, or `heyLifeModelSha` syncs so the shadow detector
     /// loads, hot-swaps, updates its threshold, or releases its model.
     @ObservationIgnored var onHeyLifeSwitch: ((Bool, Float?, String?, ServerClient?) -> Void)?
+    /// Uploads are failing, sent only before this instant, since the second: a "Hey Life" ask whose words are among
+    /// those not sent ends once that held a while (`HeyLifeAsks.uploadsFailing`). Told on every read while they fail.
+    @ObservationIgnored var onUploadsFailing: ((Date?, Date) -> Void)?
+    /// Since when uploads have failed, read by read (`UploadStatus.failingSince`); nil while they go through.
+    private(set) var uploadsFailingSince: Date?
     /// Called on server forget or pairing change so any cached wake model is cleared.
     @ObservationIgnored var onHeyLifePairingReset: (() -> Void)?
     /// Live conversations waiting, by the feed's reason.
@@ -145,20 +151,36 @@ final class SyncStore {
 
     /// Best-effort live wake hint from the on-phone detector: accelerates uploads while the request finishes and posts
     /// `POST /sources/{sourceId}/wakes` so the voice server cuts on a short pause. Fallback transcript still catches misses.
-    /// `refused`: the voice server turned the mark down (Hey Life is off on the Mac), so no ask comes of it.
-    func wakeTriggered(source: String, start: Date, end: Date, refused: @escaping @MainActor () -> Void) {
+    /// `ended`: no ask comes of this wake, as the voice server says: it turned the mark down (Hey Life is off on the
+    /// Mac, `wakeRefused`), its words wait on something only he can change (`transcriptionOff`), or the Mac is behind
+    /// on them (`macBehind`, a delay, said only if it still holds `HeyLifeEnd.holds` later).
+    func wakeTriggered(
+        source: String, start: Date, end: Date, ended: @escaping @MainActor (HeyLifeEnd) -> Void
+    ) {
         guard feed.switches?.heyLife == true else { return }
         lastWakeHeardAt = .now
         // Keep trailing question + post-speech silence pages bypassing the 15 s background audioGap.
         pressWindowUntil = max(pressWindowUntil, Date.now.addingTimeInterval(25.0))
         if let client {
             Task {
+                let isAccepted: Bool
                 do {
-                    if try await !client.postWake(source: source, start: start, end: end) { refused() }
+                    isAccepted = try await client.postWake(source: source, start: start, end: end)
                 } catch {
                     appEvent("wake.post_failed", ["error": "\(error)"])
+                    run(audio: false)
+                    return
                 }
                 run(audio: false)
+                guard isAccepted else { return ended(.wakeRefused) }
+                do {
+                    let end = try await HeyLifeEnd.confirmed(
+                        read: { try await client.latestTurns().wordless.blockedBy },
+                        wait: { try await Task.sleep(for: .seconds($0)) })
+                    if let end { ended(end) }
+                } catch {
+                    appEvent("wake.blocker_read_failed", ["error": "\(error)"])
+                }
             }
         } else {
             run(audio: false)
@@ -509,6 +531,8 @@ final class SyncStore {
         waiting = (try? await library.waiting()) ?? waiting
         if let uploader = driver?.uploader {
             uploads = (try? await uploader.status()) ?? uploads
+            uploadsFailingSince = uploads?.failingSince(was: uploadsFailingSince, now: .now)
+            if let since = uploadsFailingSince { onUploadsFailing?(uploads?.sentThrough, since) }
             backup = (try? await uploader.backupStatus()) ?? backup
             if let uploads {
                 var failedJobs = 0

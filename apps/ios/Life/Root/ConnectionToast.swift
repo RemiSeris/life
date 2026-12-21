@@ -110,13 +110,17 @@ extension View {
 private struct SpokenListeningToast: ViewModifier {
     private enum Status: Equatable {
         case idle
-        case listening(String)
+        /// A "Hey Life" ask with no entry yet, as its bubble says it: its level left out, which the toast doesn't draw.
+        case heyLife(HeyLifePresentation, id: UUID)
+        /// Its end, said once already: the toast it posted goes by itself.
+        case heyLifeEndSaid
         case working(String?)
     }
 
     @Environment(LifeStore.self) private var life
     @Environment(Toasts.self) private var toasts
     @Environment(OutsideThreadDoor.self) private var door: OutsideThreadDoor?
+    @Environment(\.openURL) private var openURL
 
     private var isAwayFromThread: Bool {
         door?.isTopLayer(nil, in: .life) == false
@@ -124,8 +128,10 @@ private struct SpokenListeningToast: ViewModifier {
 
     private var status: Status {
         guard isAwayFromThread else { return .idle }
-        if let ask = life.thread.heyLifeBeforeEntry {
-            return .listening(HeyLifePresentation(ask).title)
+        if var ask = life.thread.heyLifeBubble {
+            guard ask.isToasted(endToasted: life.thread.heyLifeEndToasted) else { return .heyLifeEndSaid }
+            ask.level = nil
+            return .heyLife(HeyLifePresentation(ask), id: ask.id)
         }
         if let id = life.thread.activityID,
             let entry = life.thread.entries.first(where: { $0.id == id })
@@ -150,14 +156,24 @@ private struct SpokenListeningToast: ViewModifier {
         switch next {
         case .idle:
             toasts.withdraw(.spokenListening)
-        case .listening(let title):
-            let toast = Toast(
+        case .heyLifeEndSaid:
+            break
+        case .heyLife(let shown, let id):
+            // Its own action does what the bubble's does, by the same link; with none, Open goes to the thread.
+            let action =
+                shown.action.map { action in Toast.Action(label: action.label) { openURL(shown.link) } }
+                ?? Toast.Action(label: "Open") { door?.closeAll(in: .life) }
+            var toast = Toast(
                 mark: .wave,
-                title: title,
-                detail: "Hey Life",
-                action: Toast.Action(label: "Open") { door?.closeAll(in: .life) },
+                title: shown.title,
+                detail: shown.glyph == .ended ? nil : shown.subline ?? "Hey Life",
+                action: action,
                 accessibilityID: "toast.spokenListening")
-            toasts.post(toast, about: .spokenListening, stay: .untilWithdrawn)
+            toast.heyLife = shown
+            toast.isActionPill = shown.action != nil
+            // An end is news: said once, then gone; the thread's bubble keeps it.
+            toasts.post(toast, about: .spokenListening, stay: shown.glyph == .ended ? .seconds(8) : .untilWithdrawn)
+            if shown.glyph == .ended { life.thread.heyLifeEndWasToasted(id) }
         case .working(let detail):
             let toast = Toast(
                 mark: .wave,

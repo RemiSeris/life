@@ -5,6 +5,7 @@ import LifeUI
 import LifeWire
 import Capture
 import Foundation
+import Glance
 import Incidents
 import OwnerSettings
 import ServerAPI
@@ -398,39 +399,51 @@ extension IncidentNotifier: UNUserNotificationCenterDelegate {
     }
 }
 
-/// Instant on-phone feedback when the local wake-word detector hears "Hey Life": fires immediately without waiting
-/// for Mac upload/transcription, is replaced as soon as the Mac's real `thread.*` push arrives, and auto-clears
-/// after 25 s so a false alarm never lingers in Notification Center.
+/// A "Hey Life" ask as one local notification, replaced in place as it moves on, when iOS refused the app a Live
+/// Activity (`HeyLifeLiveActivity`): the same words as the bubble (`HeyLifePresentation`). The first sounds; the
+/// next ones replace it quietly. Once Life has an answer or an ended entry, Life's own `thread.*` push says it, so this
+/// one goes (and goes when that push is shown, `willPresent`). Each one goes by itself `HeyLifeActivityStep.endStays`
+/// after the last change it showed, so a false wake never leaves one for good.
 @MainActor
 enum HeyLifeLocalFeedback {
     nonisolated static let id = ThreadNotification.localWakeId
-    private static var autoClearTask: Task<Void, Never>?
+    private static var clearing: Task<Void, Never>?
 
-    static func notify() {
-        if UIApplication.shared.applicationState == .active {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    static func show(_ ask: HeyLifeState, isFirst: Bool) {
+        switch ask.phase {
+        case .answered, .entryEnded:
+            clear()
+            return
+        case .listening, .transcribing, .answering, .ended: break
         }
+        let shown = HeyLifePresentation(ask)
         let content = UNMutableNotificationContent()
-        content.title = "Hey Life request heard"
-        content.body = "Life is listening…"
-        content.sound = .default
-        content.interruptionLevel = .timeSensitive
+        // Listening says what the wake's instant notification always said (the owner's words, 21 Dec 2026).
+        (content.title, content.body) =
+            ask.phase == .listening
+            ? (HeyLifePresentation.heard, HeyLifePresentation.listening) : (shown.title, shown.subline ?? "Hey Life")
+        if isFirst {
+            content.sound = .default
+            content.interruptionLevel = .timeSensitive
+        } else {
+            content.interruptionLevel = .passive
+        }
         content.userInfo = ThreadNotification.localWakeUserInfo
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { _ in
-            // A local wake that could not be shown has no one else to tell.
+            // A local ask that could not be shown has no one else to tell.
         }
-        autoClearTask?.cancel()
-        autoClearTask = Task {
-            try? await Task.sleep(for: .seconds(25))
-            guard !Task.isCancelled else { return }
-            UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
+        clearing?.cancel()
+        // Runs late if the app is suspended: on its next wake, which is the soonest anything of the app's can.
+        clearing = Task {
+            try? await Task.sleep(for: .seconds(HeyLifeActivityStep.endStays))
+            if !Task.isCancelled { clear() }
         }
     }
 
     static func clear() {
-        autoClearTask?.cancel()
-        autoClearTask = nil
+        clearing?.cancel()
+        clearing = nil
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
     }
 }

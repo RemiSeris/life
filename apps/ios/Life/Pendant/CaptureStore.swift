@@ -4,6 +4,7 @@ import LifeWire
 import Capture
 import CoreBluetooth
 import Foundation
+import Glance
 import Incidents
 import MetricKit
 import Observation
@@ -467,6 +468,9 @@ final class CaptureStore {
     @ObservationIgnored var onAudioSaved: (() -> Void)?
     /// Called on every accepted live short press so sync accelerates audio and submits the press immediately.
     @ObservationIgnored var onShortPress: ((ShortPress) -> Void)?
+    /// What carries his live words stopped: the pendant's link dropped (`pendantDropped`), or the Omi's live audio
+    /// ended on a link still up (`liveLost`). A "Hey Life" ask still listening then ends (`HeyLifeAsks.interrupted`).
+    @ObservationIgnored var onLiveWordsLost: ((HeyLifeEnd) -> Void)?
     @ObservationIgnored let heyLifeShadow = HeyLifeShadowDetector()
     @ObservationIgnored private var serverClient: (@Sendable () -> ServerClient?)?
 
@@ -483,6 +487,7 @@ final class CaptureStore {
             sendWantedLight()
             if case .ready = new.connection { catchUp = CatchUpProgress() }
         }
+        if let lost = new.liveWordsLost(after: old) { onLiveWordsLost?(lost) }
         if new.connection != old.connection || new.isOmiLive != old.isOmiLive {
             heyLifeShadow.setConnection(
                 new.connection, kind: new.deviceKind, isOmiLive: new.isOmiLive, client: serverClient?())

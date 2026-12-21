@@ -1,3 +1,4 @@
+import Glance
 import LifeNavigation
 import LifeUI
 import SwiftUI
@@ -77,18 +78,33 @@ struct ToastView: View {
         }
     }
 
-    private var mark: some View {
-        Glyph(toast.mark, size: markSize).foregroundStyle(toast.isDone ? Palette.ok : Palette.muted)
+    @ViewBuilder private var mark: some View {
+        if let heyLife = toast.heyLife {
+            HeyLifeMark(heyLife, size: markSize)
+        } else {
+            Glyph(toast.mark, size: markSize).foregroundStyle(toast.isDone ? Palette.ok : Palette.muted)
+        }
     }
 
-    private var title: some View { Text(toast.title).font(.lineStrong).foregroundStyle(Palette.fg) }
+    /// A "Hey Life" ask's reason reads at reading weight, two lines at most, as its bubble says it.
+    private var isReason: Bool { toast.heyLife?.glyph == .ended }
+
+    private var title: some View {
+        Text(toast.title).font(isReason ? .line : .lineStrong).foregroundStyle(Palette.fg)
+            .lineLimit(isReason ? 2 : nil)
+    }
 
     @ViewBuilder private var detail: some View {
         if let detail = toast.detail { Text(detail).font(.line).foregroundStyle(Palette.muted) }
     }
 
     @ViewBuilder private var actionButton: some View {
-        if let action = toast.action {
+        if let action = toast.action, toast.isActionPill {
+            ActionPill(title: action.label, isFilled: false) {
+                toasts.dismiss(entry.subject)
+                action.run()
+            }
+        } else if let action = toast.action {
             Button(action.label) {
                 toasts.dismiss(entry.subject)
                 action.run()

@@ -31,7 +31,7 @@ public struct HeyLifeAsks: Equatable, Sendable {
         let joinsUntil = wake.end.addingTimeInterval(joinGap)
         if var last = asks.last, last.isBeforeEntry, wake.start <= last.joinsUntil {
             if !last.wakes.contains(where: { Self.isSame($0.start, wake.start) }) { last.wakes.append(wake) }
-            last.joinsUntil = max(last.joinsUntil, joinsUntil)
+            last.joinsUntil = min(max(last.joinsUntil, joinsUntil), last.listensUntilAtMost)
             last.phase = .listening
             asks[asks.count - 1] = last
             return
@@ -71,6 +71,43 @@ public struct HeyLifeAsks: Equatable, Sendable {
             ?? asks.indices.last
         guard let index, asks[index].isBeforeEntry else { return }
         asks[index].phase = .ended(end)
+    }
+
+    /// The pendant's live level at `at` (0 to 1), heard while the newest ask listens: the mark draws it, and from
+    /// `HeyLifeState.speechLevel` on it counts as his speech, which keeps Life's join window open `joinGap` past it,
+    /// never past `HeyLifeState.listensUntilAtMost`.
+    public mutating func heard(level: Double, at: Date, joinGap: TimeInterval) {
+        guard var last = asks.last, last.phase == .listening, at < last.joinsUntil else { return }
+        last.level = min(max(level, 0), 1)
+        if level >= HeyLifeState.speechLevel {
+            last.joinsUntil = min(max(last.joinsUntil, at.addingTimeInterval(joinGap)), last.listensUntilAtMost)
+        }
+        asks[asks.count - 1] = last
+    }
+
+    /// What carried his words stopped while the newest ask still listened (the pendant's link, live listening): what
+    /// he said after it reaches Life only once the pendant syncs. Once listening is over his words are already on
+    /// the phone, so a later stop changes nothing.
+    public mutating func interrupted(_ end: HeyLifeEnd) {
+        guard let last = asks.indices.last, asks[last].phase == .listening else { return }
+        asks[last].phase = .ended(end)
+    }
+
+    /// The phone's uploads have failed `since` (`now`), sent only before `sentThrough`: once that lasted
+    /// `HeyLifeEnd.holds`, the newest ask with no entry ends in `uploadFailed` when some of its words are among those
+    /// not sent (`HeyLifeState.isUnsent`). One failed fragment is not enough.
+    public mutating func uploadsFailing(sentThrough: Date?, since: Date, now: Date) {
+        guard now.timeIntervalSince(since) >= HeyLifeEnd.holds, let last = asks.indices.last,
+            asks[last].isBeforeEntry, asks[last].isUnsent(sentThrough: sentThrough)
+        else { return }
+        asks[last].phase = .ended(.uploadFailed)
+    }
+
+    /// Life has been out of reach `since` (`now`): once that lasted `HeyLifeEnd.holds`, the newest ask with no entry
+    /// ends offline or with the Mac not answering. One failed read is not enough.
+    public mutating func outOfReach(isOffline: Bool, since: Date, now: Date) {
+        guard now.timeIntervalSince(since) >= HeyLifeEnd.holds else { return }
+        ended(isOffline ? .offline : .macNotAnswering)
     }
 
     /// Time passed: a closed join gap ends "Listening", and an ask with no news `HeyLifeState.noNewsAfter` past its

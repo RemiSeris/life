@@ -215,6 +215,9 @@ targets:
         LifeBundleID: $(PHONE_BUNDLE_ID)
         # remote-notification: the server's silent push when a transcript or summary is ready.
         UIBackgroundModes: [bluetooth-central, processing, audio, remote-notification]
+        # A "Hey Life" ask on the Lock Screen and the Dynamic Island (`HeyLifeLiveActivity`), started and updated by the
+        # app alone: no push token is asked for.
+        NSSupportsLiveActivities: true
         BGTaskSchedulerPermittedIdentifiers: [$(PHONE_BUNDLE_ID).processing]
         # Pairing links from the server's Mac (`life://pair?url=…&token=…`), opened from a QR code.
         CFBundleURLTypes:
@@ -249,6 +252,9 @@ targets:
         product: Incidents
       - package: LifeKit
         product: Glance
+      # "Hey Life"'s mark (`HeyLifeMark`), the same view the app draws.
+      - target: LifeUI
+        embed: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(PHONE_BUNDLE_ID).widgets
@@ -333,6 +339,8 @@ targets:
     dependencies:
       - package: LifeKit
         product: ContextMarkdown
+      - package: LifeKit
+        product: Glance
       - package: LifeWire
         product: LifeWire
     settings:

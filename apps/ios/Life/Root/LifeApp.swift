@@ -2,6 +2,7 @@ import LifeNavigation
 import LifeWire
 import AppIntents
 import BackgroundTasks
+import Glance
 import LifeUI
 import Library
 import MacLink
@@ -57,6 +58,8 @@ struct LifeApp: App {
         @ViewBuilder private var catalogOrRoot: some View {
             if OmiUpdateStates.isSelected {
                 OmiUpdateStates()
+            } else if HeyLifeStates.isSelected {
+                HeyLifeStates().stores(of: appDelegate)
             } else if let demo = PendantDemo.selected {
                 PendantDemo(state: demo).stores(of: appDelegate)
             } else if let at = CommandLine.arguments.firstIndex(of: "-catalog") {
@@ -121,8 +124,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             guard let self, let life else { return }
             PhoneSettings.apply(view, life: life, sync: sync, capture: capture, onboarding: onboarding)
         }
+        life.thread.onHeyLifeChange = { [weak self] ask in self?.heyLifeChanged(ask) }
         return life
     }()
+    /// The newest "Hey Life" ask on the Lock Screen and the Dynamic Island, or as a notification.
+    let heyLifeOutside = HeyLifeLiveActivity()
     /// Plays recorded audio and marks it quiet for the Pendant.
     lazy var playback = PlaybackStore(library: library, sync: sync)
     /// The first pairing's questions, in the thread.
@@ -222,21 +228,29 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         capture.heyLifeShadow.setOnWakeCandidate { [weak self, capture, sync] start, end in
             Task { @MainActor in
                 let source = CaptureStore.deviceID
-                sync.wakeTriggered(source: source, start: start, end: end) { [weak self] in
-                    self?.life.thread.endSpokenWake(.wakeRefused, wakeStart: start)
+                sync.wakeTriggered(source: source, start: start, end: end) { [weak self] reason in
+                    self?.life.thread.endSpokenWake(reason, wakeStart: start)
                 }
                 if CaptureStore.pairedKind == .omi {
                     Task { await capture.syncNow() }
                 }
                 if sync.feed.switches?.heyLife == true {
-                    HeyLifeLocalFeedback.notify()
                     if let life = self?.life, life.isPaired {
                         life.noteSpokenWake(start: start, end: end)
+                        // Uploads already failing a while: this ask's words won't go either, until they do.
+                        if let since = sync.uploadsFailingSince {
+                            life.thread.uploadsFailing(sentThrough: sync.uploads?.sentThrough, since: since)
+                        }
                         await life.thread.keepWarm()
                     }
                 }
             }
         }
+        capture.onLiveWordsLost = { [weak self] reason in self?.life.thread.interruptSpokenWake(reason) }
+        sync.onUploadsFailing = { [weak self] sentThrough, since in
+            self?.life.thread.uploadsFailing(sentThrough: sentThrough, since: since)
+        }
+        followThreadCached()
         capture.start(client: { [sync] in sync.client })
         appEvent("app.launch", launch)
         // Titles in Life's faces: a large title (over 24 pt) in DM Sans, every title in cream, never the system's white.
@@ -271,6 +285,48 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             }
         }
         return true
+    }
+
+    /// The newest "Hey Life" ask moved: outside Life it follows, and the pendant's level is heard only while it listens.
+    private func heyLifeChanged(_ ask: HeyLifeState?) {
+        heyLifeOutside.follow(ask)
+        guard ask?.phase == .listening else {
+            capture.heyLifeShadow.setOnLevel(nil)
+            return
+        }
+        let thread = life.thread
+        let heard: @Sendable (Double, Date) -> Void = { level, at in
+            Task { @MainActor in thread.heardLevel(level, at: at) }
+        }
+        capture.heyLifeShadow.setOnLevel(heard)
+    }
+
+    /// Life's thread pushes are alerts, which never wake the app: the notification extension pings once it kept the
+    /// pushed entry (`AppGroup.pingThreadCached`), and the app, running in the background on the pendant, reads the
+    /// thread again while a "Hey Life" ask waits, so the ask (and its Live Activity) ends where Life's did.
+    private func followThreadCached() {
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(), observer,
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                let app = Unmanaged<AppDelegate>.fromOpaque(observer).takeUnretainedValue()
+                Task { @MainActor in await app.threadCached() }
+            },
+            AppGroup.threadCachedPing as CFString, nil, .deliverImmediately)
+    }
+
+    private func threadCached() async {
+        guard let ask = life.thread.heyLife.shown, !Self.isSettled(ask) else { return }
+        appEvent("hey_life.thread_cached", ["state": ask.hasEntry ? "entry" : "noEntry"])
+        await life.refreshItems()
+    }
+
+    private static func isSettled(_ ask: HeyLifeState) -> Bool {
+        switch ask.phase {
+        case .answered, .entryEnded: true
+        case .listening, .transcribing, .answering, .ended: false
+        }
     }
 
     /// Starts noting where the phone is, at launch in the foreground or a background relaunch. Fixes and visits go
