@@ -137,7 +137,8 @@ struct DraftCard: View {
             card: card.ref, draft: draft, recipient: card.recipient, context: context, delivery: delivery,
             note: card.note, isHandEdited: card.isHandEdited, isSending: state == .sending,
             isRedrafting: isRedrafting, edit: edit, thumbnails: life.draftThumbnails,
-            openChat: opensChat, section: context == .card && isDuoSplitPane ? .outgoing : .all,
+            openChat: opensChat,
+            section: context == .card && (isDuoSplitPane || card.activeVisual != nil) ? .outgoing : .all,
             isGuessed: card.isGuessed)
     }
 
@@ -371,6 +372,12 @@ extension DraftCard {
             switch self {
             case .request(let card): card.draft
             case .page(let draft, _, _, _): draft.draft
+            }
+        }
+        var activeVisual: LifeBlock.Visual? {
+            switch self {
+            case .request(let card): card.activeVisual
+            case .page: nil
             }
         }
         var options: [RequestForOwner.Option] {

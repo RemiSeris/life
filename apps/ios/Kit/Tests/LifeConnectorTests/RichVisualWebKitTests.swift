@@ -442,3 +442,77 @@ import Testing
         #expect(delegate.links == ["matter_aaaaaaaaaaaa"])
     }
 #endif
+
+@Test internal func lossyVisualDecodesValidMalformedOversizedAndNormalizesRefs() throws {
+    struct Envelope: Decodable {
+        @LifeBlock.LossyVisual var visual: LifeBlock.Visual?
+    }
+
+    let valid = try JSONDecoder().decode(
+        Envelope.self,
+        from: Data(
+            """
+            {"visual":{"html":"<div class='card'>€600</div>","fallback":"€600","refs":["life:matter_aaaaaaaaaaaa","msg:whatsapp|1"]}}
+            """.utf8)
+    )
+    #expect(valid.visual?.html == "<div class='card'>€600</div>")
+    #expect(valid.visual?.fallback == "€600")
+    #expect(valid.visual?.refs == ["matter_aaaaaaaaaaaa", "msg:whatsapp|1"])
+
+    let absent = try JSONDecoder().decode(Envelope.self, from: Data("{}".utf8))
+    #expect(absent.visual == nil)
+
+    let malformed = try JSONDecoder().decode(Envelope.self, from: Data(#"{"visual":123}"#.utf8))
+    #expect(malformed.visual == nil)
+
+    let oversized = try JSONDecoder().decode(
+        Envelope.self,
+        from: Data(
+            """
+            {"visual":{"html":"\(String(repeating: "a", count: 64_001))","fallback":"ok"}}
+            """.utf8)
+    )
+    #expect(oversized.visual == nil)
+}
+
+@Test internal func requestForOwnerVisualDraftAndHandEditSuppression() throws {
+    let baseJSON = """
+        {
+          "ref": "dec_aaaaaaaaaaaa",
+          "kind": "request",
+          "group": "agent question",
+          "asker": "agent",
+          "title": "Check bonus",
+          "question": "Send this correction before signing?",
+          "context": "Four employees at €150 each.",
+          "cardVersion": "0123456789abcdef",
+          "clips": [],
+          "likelyPeople": [],
+          "links": [],
+          "ridesOn": {"matterIds": [], "matters": 0, "observations": 0, "pages": 0},
+          "options": [
+            {"id": "send", "label": "Send reply", "outgoing": true},
+            {"id": "drop", "label": "Drop it", "plainNo": true}
+          ],
+          "draft": {"to": "Helene", "channel": "mail", "text": "Bonjour Madame"},
+          "visual": {
+            "html": "<div class='card'>€600</div>",
+            "fallback": "4 x €150 = €600",
+            "refs": ["life:matter_aaaaaaaaaaaa"]
+          }
+        }
+        """
+    let card = try JSONDecoder().decode(RequestForOwner.self, from: Data(baseJSON.utf8))
+    #expect(card.visual?.html == "<div class='card'>€600</div>")
+    #expect(card.visual?.refs == ["matter_aaaaaaaaaaaa"])
+    #expect(card.activeVisual != nil)
+    #expect(!card.hasMatterEndingOption)
+
+    let editedJSON = baseJSON.replacingOccurrences(
+        of: #""cardVersion": "0123456789abcdef","#,
+        with: #""cardVersion": "0123456789abcdef", "changed": ["edit:hand"],"#
+    )
+    let edited = try JSONDecoder().decode(RequestForOwner.self, from: Data(editedJSON.utf8))
+    #expect(edited.visual != nil)
+    #expect(edited.activeVisual == nil)
+}
