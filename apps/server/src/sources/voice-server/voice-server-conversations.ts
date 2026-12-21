@@ -1,8 +1,69 @@
+import { DAY } from "../../core/clock";
 import type { Store } from "./voice-store";
 import type { VoiceTurn, VoiceTurnRow } from "./voice-turns";
 import { LIVE, nameOf, voiceTurnOf } from "./voice-turns";
 
 // The live conversations Life lists by who spoke or when, each with what its label needs (`conversationLabel`).
+
+export interface LiveConversationRef {
+  endedAt: string;
+  id: string;
+  startedAt: string;
+  state: string;
+}
+
+/** Whether conversation `id` is present in the store and live (not dictation, silence or retired), plus its state. */
+export const conversationMetaOf = (
+  store: Store,
+  id: string
+): { id: string; isLive: boolean; state: string } | null => {
+  const row = store.db
+    .query<
+      { id: string; kind: string; state: string; successor: string | null },
+      [string]
+    >("select id, kind, successor, state from conversations where id = ?")
+    .get(id);
+  if (!row) {
+    return null;
+  }
+  return {
+    id: row.id,
+    isLive:
+      row.successor === null &&
+      (row.kind === "conversation" || row.kind === "imported"),
+    state: row.state,
+  };
+};
+
+/**
+ * The most recent live conversation (`LIVE`: never dictation, silence or retired) that started at or before `at` and
+ * ended within `maxAgeMs` before `at` (default 24 h: covers same-day and midnight-crossing speech before nightly
+ * units exist). Compares instants numerically in SQLite so offsets and midnight edges stay exact.
+ */
+export function latestLiveConversationBefore(
+  store: Store,
+  at: string,
+  {
+    isExcluded,
+    maxAgeMs = DAY,
+  }: { isExcluded?: (id: string) => boolean; maxAgeMs?: number } = {}
+): LiveConversationRef | undefined {
+  const atMs = Date.parse(at);
+  if (!Number.isFinite(atMs)) {
+    return undefined;
+  }
+  // Keep old recordings out of the prompt path. Offsets can differ across midnight.
+  const recent = store.db
+    .query<LiveConversationRef, [string, string]>(
+      `select c.id, c.start_at as startedAt, c.end_at as endedAt, c.state
+       from conversations c where ${LIVE}
+       and julianday(c.start_at) <= julianday(?)
+       and julianday(c.end_at) >= julianday(?)
+       order by julianday(c.end_at) desc, julianday(c.start_at) desc, c.id desc`
+    )
+    .all(new Date(atMs).toISOString(), new Date(atMs - maxAgeMs).toISOString());
+  return recent.find((row) => isExcluded?.(row.id) !== true);
+}
 
 /**
  * The live conversations (`c`) matching `rest` (a `where` tail and `order by`), each with the names of the people other

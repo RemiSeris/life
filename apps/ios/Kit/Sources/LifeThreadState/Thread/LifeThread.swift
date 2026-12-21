@@ -652,7 +652,9 @@ public final class LifeThread {
     public func heardWords(_ words: String, ask: UUID) { heyLife.heard(words: words, ask: ask) }
 
     /// His speech after the wake at `wakeStart` ended (`HeyLifeAsks.speechEnded`).
-    public func speechEnded(wakeStart: Date) { heyLife.speechEnded(wakeStart: wakeStart) }
+    public func speechEnded(wakeStart: Date, at end: Date? = nil) {
+        heyLife.speechEnded(wakeStart: wakeStart, at: end)
+    }
 
     /// The pendant's live level (0 to 1) now, while an ask listens (`HeyLifeAsks.heard(level:at:joinGap:)`).
     public func heardLevel(_ level: Double, at: Date) {
@@ -778,12 +780,12 @@ public final class LifeThread {
     /// Submit words or files and preserve the screen for retries.
     @discardableResult public func ask(
         _ text: String, files: [ThreadFile] = [], screen: MainSessionScreen, tap: Bool = false, matter: String? = nil,
-        continues: Int? = nil, wakeStart: Date? = nil
+        continues: Int? = nil, wakeStart: Date? = nil, at: Date? = nil
     ) -> UUID? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !files.isEmpty else { return nil }
         let entry = ThreadEntry(
-            id: UUID(), at: now(), timeZone: TimeZone.current.identifier, words: text,
+            id: UUID(), at: at ?? now(), timeZone: TimeZone.current.identifier, words: text,
             files: files.isEmpty ? nil : files,
             key: UUID().uuidString, phase: .sending, tap: tap ? true : nil, matter: matter, continues: continues,
             wakeStart: wakeStart, screen: screen)
@@ -802,10 +804,26 @@ public final class LifeThread {
     /// the wake so Life asks it once (the later spoken ask of that wake opens no entry). Every surface says "Life is
     /// answering" at once (`HeyLifeAsks.sent`); his question row then follows it like a typed ask.
     @discardableResult public func sendHeyLifeWords(screen: MainSessionScreen) -> UUID? {
-        guard let shown = heyLife.shown, shown.canSend, let words = shown.words, let wake = shown.wakes.first?.start
+        guard let shown = heyLife.shown, shown.canSend,
+            let words = shown.words?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !words.isEmpty, let wake = shown.wakes.first?.start
         else { return nil }
-        heyLife.sent(ask: shown.id)
-        return ask(words, screen: screen, wakeStart: wake)
+        heyLife.sent(ask: shown.id, words: words)
+        return ask(words, screen: screen, wakeStart: wake, at: nil)
+    }
+
+    /// His speech for the ask `ask` ended at `speechEnd` and the paired computer verified `words` as his
+    /// (`HeyLifeLiveWords.verifiedWords`): those words, never the bubble's live ones, go as his ask even if live
+    /// preview words never arrived, so Life answers without waiting for the recording. Written at `speechEnd`: the
+    /// pendant's ask of what he said up to there opens no entry, and what he says after it comes on its own (a
+    /// continuation, which steers the turn). Only while `ask` still waits on that exact active speech end with nothing
+    /// sent yet: he spoke on during verification, tapped, or Life already has it, and nothing goes.
+    @discardableResult public func sendHeyLifeWords(_ words: String, ask id: UUID, speechEnd: Date) -> UUID? {
+        let words = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let shown = heyLife.shown, shown.id == id, !words.isEmpty, let wake = shown.wakes.first?.start,
+            heyLife.sentVerified(ask: id, words: words, speechEnd: speechEnd)
+        else { return nil }
+        return ask(words, screen: MainSessionScreen(), wakeStart: wake, at: speechEnd)
     }
 
     /// Ask about the open item or matter.
