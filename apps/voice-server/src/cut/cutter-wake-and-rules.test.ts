@@ -117,6 +117,163 @@ test("a wake needs a proven pause after the greeting, even when the phone stops 
   });
 });
 
+test("his speech ending after a wake closes its block at once, with no pause proven", () => {
+  // The phone sent nothing past the fragment (sent 4 s): no 2 s pause is proven.
+  const close = (speechEnd: number | undefined, open = [span(0, 4)]) =>
+    blockFrom(open, 0, 4000, 4000, 8000, [], {
+      end: 1500,
+      start: 1000,
+      ...(speechEnd !== undefined && { speechEnd }),
+    });
+  expect(close(undefined).last).toBeNull();
+  // Not yet: the fragment holds kept speech only to 4 s.
+  expect(close(4500).last).toBeNull();
+  expect(close(3200)).toEqual({ last: 0, onSilence: false, wakeAt: null });
+  // Pre-wake speech still goes first as its own block, then the wake's, which closes at the fragment reaching it.
+  const open = [span(0, 4), span(5, 3), span(8, 3)];
+  const marked = { end: 6200, speechEnd: 7500, start: 5500 };
+  expect(blockFrom(open, 0, 8000, 8000, 9000, [], marked).last).toBe(0);
+  expect(blockFrom(open, 1, 8000, 8000, 9000, [], marked).last).toBe(1);
+  // His kept speech ended before the speech end: a later fragment starting past it never closes the wake's block.
+  expect(
+    blockFrom([span(0, 3), span(3.5, 2)], 0, 5500, 5500, 9000, [], {
+      end: 1500,
+      speechEnd: 3200,
+      start: 1000,
+    }).last
+  ).toBeNull();
+  // Without a greeting in the block, a speech end closes nothing.
+  expect(
+    blockFrom([span(0, 4)], 0, 4000, 4000, 8000, [], {
+      end: 9500,
+      speechEnd: 3000,
+      start: 9000,
+    }).last
+  ).toBeNull();
+});
+
+test("a speech end is taken only for the wake the server holds", async () => {
+  const postEnd = async (
+    app: ReturnType<typeof h.build>,
+    start: number,
+    at: number,
+    source = CUTTER_SOURCE
+  ): Promise<unknown> =>
+    (
+      await app.request(`/sources/${source}/wakes/speech-end`, {
+        body: JSON.stringify({
+          speechEnd: new Date(at).toISOString(),
+          start: new Date(start).toISOString(),
+        }),
+        headers: { ...CUTTER_AUTH, "Content-Type": "application/json" },
+        method: "POST",
+      })
+    ).json();
+  setSwitches(h.env.db, { heyLife: true });
+  const app = h.build();
+  const greeting = (pieceA.map.segments[1]?.[0] ?? 0) + 500;
+  try {
+    expect((await h.putFragment(app, pieceA)).status).toBe(200);
+    // No wake held yet.
+    expect(await postEnd(app, greeting, greeting + 2000)).toEqual({
+      accepted: false,
+    });
+    expect(
+      await (
+        await postWake(app, CUTTER_SOURCE, greeting, greeting + 1000)
+      ).json()
+    ).toEqual({
+      accepted: true,
+    });
+    // Another wake, another source, or an end before the wake: refused.
+    expect(await postEnd(app, greeting + 5000, greeting + 6000)).toEqual({
+      accepted: false,
+    });
+    expect(await postEnd(app, greeting, greeting + 2000, "other")).toEqual({
+      accepted: false,
+    });
+    expect(await postEnd(app, greeting, greeting - 1)).toEqual({
+      accepted: false,
+    });
+    // The phone heard on but sent through only the fragment's end: no pause is proven, so the wake's block waits...
+    await h.report(app, lastEndOf(pieceA) + 10_000, lastEndOf(pieceA));
+    await app.s.worker.work();
+    expect(h.jobs()).toHaveLength(0);
+    // ...until his speech end, inside the fragment, closes it.
+    expect(await postEnd(app, greeting, lastEndOf(pieceA) - 200)).toEqual({
+      accepted: true,
+    });
+    await app.s.worker.work();
+    expect(h.jobs()).toMatchObject([{ endedOnSilence: false }]);
+  } finally {
+    await app.s.worker.stop();
+  }
+});
+
+test("a wake posted again drops the speech end it had", async () => {
+  setSwitches(h.env.db, { heyLife: true });
+  const app = h.build();
+  const greeting = (pieceA.map.segments[1]?.[0] ?? 0) + 500;
+  const wake = async (): Promise<unknown> =>
+    (await postWake(app, CUTTER_SOURCE, greeting, greeting + 1000)).json();
+  try {
+    expect(await wake()).toEqual({ accepted: true });
+    expect(
+      await (
+        await app.request(`/sources/${CUTTER_SOURCE}/wakes/speech-end`, {
+          body: JSON.stringify({
+            speechEnd: new Date(lastEndOf(pieceA) - 200).toISOString(),
+            start: new Date(greeting).toISOString(),
+          }),
+          headers: { ...CUTTER_AUTH, "Content-Type": "application/json" },
+          method: "POST",
+        })
+      ).json()
+    ).toEqual({ accepted: true });
+    expect(await wake()).toEqual({ accepted: true });
+    await h.report(app, lastEndOf(pieceA) + 10_000, lastEndOf(pieceA));
+    expect((await h.putFragment(app, pieceA)).status).toBe(200);
+    await app.s.worker.work();
+    expect(h.jobs()).toHaveLength(0);
+  } finally {
+    await app.s.worker.stop();
+  }
+});
+
+test("a speech end that comes before its fragment closes the block when the fragment lands", async () => {
+  setSwitches(h.env.db, { heyLife: true });
+  const app = h.build();
+  const greeting = (pieceA.map.segments[1]?.[0] ?? 0) + 500;
+  try {
+    expect(
+      await (
+        await postWake(app, CUTTER_SOURCE, greeting, greeting + 1000)
+      ).json()
+    ).toEqual({ accepted: true });
+    expect(
+      await (
+        await app.request(`/sources/${CUTTER_SOURCE}/wakes/speech-end`, {
+          body: JSON.stringify({
+            speechEnd: new Date(lastEndOf(pieceA) - 200).toISOString(),
+            start: new Date(greeting).toISOString(),
+          }),
+          headers: { ...CUTTER_AUTH, "Content-Type": "application/json" },
+          method: "POST",
+        })
+      ).json()
+    ).toEqual({ accepted: true });
+    await app.s.worker.work();
+    expect(h.jobs()).toHaveLength(0);
+    // No pause proven: the phone heard on, sent through the fragment's end only.
+    await h.report(app, lastEndOf(pieceA) + 10_000, lastEndOf(pieceA));
+    expect((await h.putFragment(app, pieceA)).status).toBe(200);
+    await app.s.worker.work();
+    expect(h.jobs()).toMatchObject([{ endedOnSilence: false }]);
+  } finally {
+    await app.s.worker.stop();
+  }
+});
+
 test("a wake on a later fragment splits pre-wake fragments into their own job", async () => {
   setSwitches(h.env.db, { heyLife: true });
   const app = h.build();
