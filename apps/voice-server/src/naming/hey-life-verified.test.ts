@@ -330,6 +330,50 @@ describe("hey-life-verified: owner filtering and voice verdict", () => {
     ).toEqual({ why: "no_clean_sample" });
   });
 
+  it("verifies owner-only continuations without a second wake phrase while still rejecting bystanders", () => {
+    const cont = heardOf(
+      [turn("0", 0, 2.5)],
+      said(0, "My voice I meant please")
+    );
+    const sampled = heyLifeCandidatesOf(cont, { continuation: true });
+    expect("why" in sampled).toBe(false);
+    if (!("why" in sampled)) {
+      expect(
+        heyLifeOwnerTextOf(
+          cont.turns,
+          sampled,
+          [embedding(HIS, 2.5)],
+          voices("him and clara"),
+          { continuation: true }
+        )
+      ).toEqual({ text: "My voice I meant please" });
+      expect(
+        heyLifeOwnerTextOf(
+          cont.turns,
+          sampled,
+          [embedding(CLARA, 2.5)],
+          voices("him and clara"),
+          { continuation: true }
+        )
+      ).toEqual({ why: "not_his" });
+    }
+    // A leading unowned or short unsampled word ("Don't") must not silently disappear in continuation mode.
+    const leadingShort = heardOf(
+      [turn("0", 0, 0.7), turn("0", 0.9, 3.2)],
+      [spokenWord(0.1, "Don't"), ...said(1.0, "send that email")]
+    );
+    expect(heyLifeCandidatesOf(leadingShort, { continuation: true })).toEqual({
+      why: "no_clean_sample",
+    });
+    const leadingUnowned = heardOf(
+      [turn("0", 1.5, 4.0)],
+      [spokenWord(0.1, "Don't"), ...said(1.6, "send that email")]
+    );
+    expect(heyLifeCandidatesOf(leadingUnowned, { continuation: true })).toEqual(
+      { why: "words_outside_turns" }
+    );
+  });
+
   it("refuses a stranger-like turn, and passes his short turn at the lone-profile bar", () => {
     // 0.55 to him, 0.83 to the strangers: more like them.
     const near = (h: number, s: number) =>

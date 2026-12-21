@@ -862,9 +862,22 @@ public final class LifeThread {
         _ words: String, ask id: UUID, speechEnd: Date, audioStart: Date? = nil, audioEnd: Date? = nil
     ) -> UUID? {
         let words = words.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let shown = heyLife.shown, shown.id == id, !words.isEmpty, let wake = shown.activeWakeStart else {
+        guard let shown = heyLife.shown, shown.id == id, !words.isEmpty else {
             return nil
         }
+        if shown.isContinuation == true {
+            let start = audioStart ?? shown.activeStartedAt ?? speechEnd
+            let end = max(start, audioEnd ?? speechEnd)
+            let key = UUID().uuidString
+            guard
+                heyLife.sentVerifiedContinuation(
+                    ask: id, words: words, speechEnd: speechEnd, audioStart: start, audioEnd: end, localKey: key)
+            else { return nil }
+            // Stamp the continuation interval's own `[start, end]` as `wakeStart`/`wroteAt` so it steers the active
+            // turn without colliding with the root wake AND deduplicates the host's later batch continuation span.
+            return ask(words, screen: MainSessionScreen(), wakeStart: start, speechStart: start, at: end, key: key)
+        }
+        guard let wake = shown.activeWakeStart else { return nil }
         let start = audioStart ?? wake
         let end = max(start, audioEnd ?? speechEnd)
         let key = UUID().uuidString
