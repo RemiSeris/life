@@ -40,8 +40,6 @@ export const NOT_VERIFIED = [
 ] as const;
 export type NotVerified = (typeof NOT_VERIFIED)[number];
 
-/** A word belongs to the turn its middle falls in, give or take this (seconds): turn and word times come from two models. */
-const WORD_SLACK = 0.25;
 /** Maximum pause (seconds) between adjacent words of one anchored wake phrase ("Hey" ... "Life"). */
 const WAKE_WORD_GAP_S = 1;
 /** How far before `from` the Mac's dictation still holds the audio: the preview's own slack (`SPAN_SLACK_MS`). */
@@ -151,20 +149,17 @@ export function heyLifeSamplesOf(
     return { why: "no_speech" };
   }
   const turnOf = (w: { end: number; start: number }) => {
-    const middle = (w.start + w.end) / 2;
-    // A neighbouring turn's timing slack must never absorb a different speaker's word.
-    // Use slack only in a gap. Ambiguous coverage stays on the ordinary spoken path.
-    for (const margin of [0, WORD_SLACK]) {
-      let match: number | null = null;
-      for (const [index, turn] of heard.turns.entries()) {
-        if (middle >= turn.start - margin && middle <= turn.end + margin) {
-          if (match !== null) return null;
-          match = index;
-        }
+    // A word belongs to a turn only when its own span strictly overlaps that single verified turn.
+    // Disjoint words outside verified audio and words straddling two turns stay on the ordinary
+    // spoken path so bystander speech can never be attached to the owner's turn.
+    let match: number | null = null;
+    for (const [index, turn] of heard.turns.entries()) {
+      if (w.end > turn.start && w.start < turn.end) {
+        if (match !== null) return null;
+        match = index;
       }
-      if (match !== null) return match;
     }
-    return null;
+    return match;
   };
   const owned: number[] = [];
   for (const w of words) {
@@ -238,6 +233,34 @@ export function heyLifeVerdictOf(
     : "not_his";
 }
 
+/** Numeric diagnostics for `words_outside_turns` (counts and milliseconds only, never words). */
+function outsideStatsOf(heard: Pick<Heard, "turns" | "words">): {
+  maxGapMs: number;
+  outsideCount: number;
+} {
+  let outsideCount = 0;
+  let maxGapS = 0;
+  for (const w of heard.words) {
+    if (w.text.trim() === "") continue;
+    let overlaps = 0;
+    let nearest = Number.POSITIVE_INFINITY;
+    for (const t of heard.turns) {
+      if (w.end > t.start && w.start < t.end) {
+        overlaps += 1;
+        nearest = 0;
+      } else {
+        const gap = w.end <= t.start ? t.start - w.end : w.start - t.end;
+        if (gap < nearest) nearest = gap;
+      }
+    }
+    if (overlaps !== 1) {
+      outsideCount += 1;
+      if (Number.isFinite(nearest) && nearest > maxGapS) maxGapS = nearest;
+    }
+  }
+  return { maxGapMs: Math.round(maxGapS * 1000), outsideCount };
+}
+
 /**
  * His words from the pendant's `from`..`to` (epoch ms), heard and checked on this computer alone, at interactive
  * priority; never MAI. `{ text }` only when verified as his. The Mac's dictation is checked again before any voice
@@ -253,7 +276,8 @@ export async function hearVerifiedHeyLife(
   const start = performance.now();
   const told = (
     answer: { text: string } | { why: NotVerified } | Unanswered,
-    turns: number
+    turns: number,
+    extra: Record<string, number> = {}
   ) => {
     record(db, "hey_life.verified", {
       ...("text" in answer
@@ -261,6 +285,7 @@ export async function hearVerifiedHeyLife(
         : "why" in answer
           ? { verified: false, why: answer.why }
           : { error: answer.error, verified: false }),
+      ...extra,
       ms: Math.round(performance.now() - start),
       turns,
     });
@@ -281,7 +306,11 @@ export async function hearVerifiedHeyLife(
   }
   const sampled = heyLifeSamplesOf(said.heard);
   if ("why" in sampled) {
-    return told(sampled, turns);
+    return told(
+      sampled,
+      turns,
+      sampled.why === "words_outside_turns" ? outsideStatsOf(said.heard) : {}
+    );
   }
   const embedded = await embedRanges(
     config,
