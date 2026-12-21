@@ -127,13 +127,17 @@ struct Dictating: ViewModifier {
         run.dictation.prepareRecoveredAudio = { pcm in
             currentMode == .appleOnDevice ? pcm : try DictationRecording.encodeOggOpus(pcm16kMono: pcm)
         }
+        // Apple first; his paired computer once when Apple can't hear it (`AppleThenHost`, his ruling of 21 Dec 2026).
+        let fallbackClient: ServerClient? = sync.client
         let appleBegin: Dictation.Begin = DictationCapture.run(
             library: library, sync: sync, encoding: .pcm16kMono,
-            recovery: recoveryContext(for: .appleOnDevice)
-        ) {
-            try await AppleSpeechDictation.live.checkAvailability()
-        }
-        let appleWords: Dictation.Words = { pcm in try await AppleSpeechDictation.live.transcribe(pcm16kMono: pcm) }
+            recovery: recoveryContext(for: .appleOnDevice),
+            preflight: AppleThenHost.preflight(client: fallbackClient) {
+                try await AppleSpeechDictation.live.checkAvailability()
+            })
+        let appleWords: Dictation.Words = AppleThenHost.fieldWords(
+            client: fallbackClient, encode: { try DictationRecording.encodeOggOpus(pcm16kMono: $0) },
+            apple: { try await AppleSpeechDictation.live.hear(pcm16kMono: $0) })
         // Pin both the previews and the final to the same pairing, including retries.
         let client: ServerClient = (mode == .pairedHost || mode == .remote) ? (sync.client ?? .unpaired) : .unpaired
         let hostTarget: ServerClient.DictationTarget = target == .field ? .field : .composer
