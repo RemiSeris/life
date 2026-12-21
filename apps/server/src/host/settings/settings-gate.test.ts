@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import { join } from "node:path";
 
+import * as catalog from "../../agent-service-reads/agent-choices";
 import { rowsOf } from "../../core/jsonl";
 import { PREFERENCE_DEFAULTS } from "../../core/preferences";
 import type { Settings } from "../../core/settings";
@@ -825,5 +826,87 @@ test("list and calendar access are checked independently on both hosts, only on 
   } finally {
     google.mockRestore();
     apple.mockRestore();
+  }
+});
+
+test("Ask Life inherits setup and only changes through a confirmed catalog choice", async () => {
+  const agent = { instanceId: "codex", model: "small" };
+  const key = "agentService.roleSelections";
+  const choices = spyOn(catalog, "readAgentChoices").mockReturnValue({
+    at: "2026-01-01T10:00:00Z",
+    instances: [
+      {
+        instanceId: "codex",
+        driver: "codex",
+        label: "Codex",
+        models: [{ id: "small", name: "Small", options: [] }],
+      },
+    ],
+  });
+  try {
+    setSettings({ agentService: { setupProvider: "codex" } });
+    const v = await readSettingsView({ section: "agents" }, () =>
+      Promise.resolve(new Map())
+    );
+    const role = v.settings.find((s) => s.key === key);
+    expect(role?.label).toBe("Ask Life model");
+    expect(role?.choices).toEqual([
+      { label: "Use ChatGPT from setup", value: null },
+      { label: "Codex · Small", value: { main: agent } },
+    ]);
+    expect(
+      v.settings.find((s) => s.key === "agentService.defaultSelection")
+        ?.choices?.[0]?.label
+    ).toBe("ChatGPT from setup");
+    await expect(
+      changeSetting([{ key, value: { main: agent } }], "test", "tap")
+    ).rejects.toThrow("Are you sure?");
+    await set(key, role?.choices?.[1]?.value);
+    const changed = await readSettingsView({ key }, () =>
+      Promise.resolve(new Map())
+    );
+    expect(changed.settings[0]?.caption).toContain("Codex · Small");
+    expect(readSettings().agentService?.roleSelections).toEqual({
+      main: agent,
+    });
+    await expect(
+      changeSetting([{ key, value: null }], "test", "tap")
+    ).rejects.toThrow("Are you sure?");
+    choices.mockReturnValue({
+      at: "2026-01-01T11:00:00Z",
+      instances: [
+        {
+          instanceId: "codex",
+          driver: "codex",
+          label: "Codex",
+          models: [
+            {
+              id: "small",
+              name: "Small",
+              options: [
+                {
+                  id: "effort",
+                  type: "select",
+                  label: "Effort",
+                  role: "reasoning",
+                  values: [{ id: "medium", label: "Medium" }],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+    const inherited = await readSettingsView({ key }, () =>
+      Promise.resolve(new Map())
+    );
+    expect(inherited.settings[0]?.choices?.[1]).toEqual({
+      label: "Codex · Small · Default effort",
+      value: { main: agent },
+    });
+    await set(key, null);
+    expect(readSettings().agentService).toEqual({ setupProvider: "codex" });
+  } finally {
+    choices.mockRestore();
   }
 });
