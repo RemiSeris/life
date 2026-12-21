@@ -901,11 +901,15 @@ const agentsReadinessFromRowsOf = (engine, overview) => {
     (r) => r.instanceId === (engine === "codex" ? "codex" : "claudeAgent")
   );
   if (match !== undefined && match.enabled && match.signedIn && match.ready) {
+    const effectiveName =
+      overview?.askLife.source !== "unset"
+        ? overview?.askLife.effective
+        : undefined;
     return status !== undefined && status !== ""
       ? { detail: status, kind: "not_ready", label: "Not ready" }
       : {
           kind: "ready",
-          label: `✓ ${overview?.askLife.effective ?? match.label}`,
+          label: `✓ ${effectiveName ?? match.label}`,
         };
   }
   if (match !== undefined) {
@@ -930,6 +934,20 @@ const agentsReadinessOf = (engine, overview) => {
   const status = overview?.askLife.status ?? overview?.agents.status;
   // Follow the server's effective agent selection first whenever `aiOverview` is available.
   if (overview !== undefined) {
+    if (
+      overview.askLife.source === "unset" &&
+      overview.askLife.effective === "Off"
+    ) {
+      return {
+        detail:
+          status ??
+          (overview.askLife.configured !== ""
+            ? overview.askLife.configured
+            : "Agents are turned off."),
+        kind: "not_ready",
+        label: "Not ready",
+      };
+    }
     if (
       overview.askLife.source === "memory_only" ||
       (engine === "openrouter" && overview.askLife.hasNoAccount === true)

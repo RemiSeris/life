@@ -31,8 +31,16 @@ public final class WebAddressPicker {
     private let supervisor: Supervisor
     private let progress: SetupProgress?
     /// The name the gateway keeps for this Mac (the random one, or a pick waiting on the phone), without its domain; nil
-    /// once this Mac has its address, or while the gateway doesn't say: then there is nothing to pick and the step is skipped.
+    /// once this Mac has a permanent address, or while the gateway doesn't say.
     public var shown: String?
+    /// The assigned address (`https://<name>.hostedbyme.app`), even before its certificate is ready; nil until signed up.
+    public var currentAddress: String?
+    /// The assigned address once its certificate is valid (`expires != nil`); nil while still provisioning.
+    public var readyAddress: String?
+    /// Whether the current random address can still be renamed once via `changeWebAddress`.
+    public var canChange = false
+    /// A one-time rename currently finishing on the relay/certificate.
+    public var pendingName: String?
     /// His own name rather than the shown one.
     public var isOwn = false
     public var name = ""
@@ -42,6 +50,8 @@ public final class WebAddressPicker {
     public var passed: Set<WebAddressPickLine.Stage> = []
     /// The relay's refusal of the name he picked, at Continue: he picks another.
     public var refused: String?
+    /// Requested replacement URL while renaming an existing random address, so reading the old address never masquerades as success.
+    private var requestedRenameAddress: String?
     private var checking: Task<Void, Never>?
 
     public init(
@@ -79,8 +89,25 @@ public final class WebAddressPicker {
         }
         lastReadFailed = false
         supervisor.report(nil, for: .webAddress)
-        shown = answer.name.map { $0.replacing(suffix, with: "") }
-        if let address = answer.readyAddress, phase != .picking { phase = .ready(address: address) }
+        currentAddress = answer.address
+        readyAddress = answer.readyAddress
+        canChange = answer.canChange == true
+        pendingName = answer.pendingName
+        if let address = answer.address {
+            let label =
+                address
+                .replacing("https://", with: "")
+                .replacing(suffix, with: "")
+            shown = canChange && pendingName == nil && !label.isEmpty ? label : nil
+            let renameMatches =
+                requestedRenameAddress == nil || answer.readyAddress == requestedRenameAddress
+            if let ready = answer.readyAddress, pendingName == nil, renameMatches, !canChange || phase != .picking {
+                requestedRenameAddress = nil
+                phase = .ready(address: ready)
+            }
+        } else {
+            shown = answer.name.map { $0.replacing(suffix, with: "") }
+        }
         return true
     }
 
@@ -98,6 +125,7 @@ public final class WebAddressPicker {
         name = ""
         check = .none
         refused = nil
+        requestedRenameAddress = nil
     }
 
     static let checkDebounce: Duration = .milliseconds(450)
@@ -157,10 +185,58 @@ public final class WebAddressPicker {
         }
     }
 
-    /// Continue: the gateway takes the name (none: the shown one), each stage ticking as it passes, then its answer: the
-    /// address, a wait for the phone's proof, or a refusal, which brings him back to pick another.
+    /// Continue: when an address already exists, keeping it finishes cleanly without calling `pickName`, while a new
+    /// custom name calls `changeWebAddress` (`op: "change"`). Before registration, calls `pickWebAddress`.
     public func pick() async {
         stop()
+        if currentAddress != nil {
+            if !isOwn || name.isEmpty {
+                requestedRenameAddress = nil
+                phase = readyAddress.map { .ready(address: $0) } ?? .later
+                return
+            }
+            passed = []
+            phase = .making
+            requestedRenameAddress = "https://\(name)\(suffix)"
+            guard let status else {
+                phase = .later
+                return
+            }
+            var gotRefused = false
+            await status.changeWebAddress(name) { [self] line in
+                switch line {
+                case .stage(let s): passed.insert(s)
+                case .done(let address):
+                    currentAddress = address
+                    readyAddress = address
+                    canChange = false
+                    pendingName = nil
+                    requestedRenameAddress = nil
+                    phase = .ready(address: address)
+                case .waiting: phase = .waiting
+                case .refused(let why):
+                    gotRefused = true
+                    refused = why
+                    check = .none
+                    phase = .picking
+                case .error: phase = .later
+                }
+            }
+            if phase == .making { phase = .later }
+            if phase == .later || gotRefused {
+                await read()
+                if gotRefused {
+                    if pendingName != nil {
+                        // Temporary refusal (e.g. "too many requests") retains pendingName on the server.
+                        phase = .later
+                    } else {
+                        requestedRenameAddress = nil
+                    }
+                }
+            }
+            return
+        }
+        requestedRenameAddress = nil
         passed = []
         phase = .making
         let end = progress?.start(.webAddressPick, at: .address)
@@ -191,11 +267,18 @@ public final class WebAddressPicker {
     }
 }
 
-/// The gateway's three web address asks (`/web-address`): what the picker reads, checks and picks through.
+/// The gateway's web address asks (`/web-address`): what the picker reads, checks, picks and renames through.
 public protocol WebAddressGateway: Sendable {
     func webAddress() async -> WebAddressStatus?
     func checkWebAddress(_ name: String) async -> WebAddressCheck?
     func pickWebAddress(_ name: String?, _ line: @escaping @MainActor (WebAddressPickLine) -> Void) async
+    func changeWebAddress(_ name: String, _ line: @escaping @MainActor (WebAddressPickLine) -> Void) async
+}
+
+extension WebAddressGateway {
+    public func changeWebAddress(_ name: String, _ line: @escaping @MainActor (WebAddressPickLine) -> Void) async {
+        await line(.error("Renaming is not supported here."))
+    }
 }
 
 extension Status: WebAddressGateway {}

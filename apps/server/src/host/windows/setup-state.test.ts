@@ -689,23 +689,29 @@ describe("windows-setup-codex-management", (): void => {
   });
 });
 
-test("windows-answered-page: a refresh dropping the current step still advances toward pairing", () => {
+test("windows-answered-page: pair immediately follows AI, address is outside-only, and a refresh dropping a trailing step advances cleanly", () => {
   S.app = { started: true };
   S.ai = "codex";
+  S.current = "ai";
+  expect(nextStep()).toBe("pair");
+  expect(live()).not.toContain("address");
   S.current = "far";
   S.ints = [{ id: "ai", howFarBack: { picked: "sample" } }];
   expect(live()).not.toContain("far");
   expect(nextStep()).toBe("backup");
   S.hasBackup = true;
-  expect(nextStep()).toBe("address");
+  expect(nextStep()).toBeNull();
   S.current = "backup";
   S.backupKey = "sample";
-  expect(nextStep()).toBe("address");
+  expect(nextStep()).toBeNull();
   S.backupKey = null;
   expect(live()).not.toContain("backup");
-  expect(nextStep()).toBe("address");
+  expect(nextStep()).toBeNull();
+  // Explicitly opening outside-only `address` keeps it live and active.
+  S.explicitStep = "address";
   S.current = "address";
-  expect(nextStep()).toBe("pair");
+  expect(live()).toContain("address");
+  expect(stepNow()).toBe("address");
 });
 
 test("choosing local stops cloud first and stays local if activation fails", async () => {
@@ -1029,6 +1035,47 @@ describe("D4 independent AI readiness follows effective agent selection", () => 
       );
       expect(customAgent?.memory.kind).toBe("ready");
       expect(customAgent?.agents).toEqual({ kind: "ready", label: "✓ Codex" });
+
+      // 3. Disabled agent service (`source: "unset", effective: "Off"`) must never claim ready even with a signed-in Claude row.
+      AGENTS.rows = [
+        {
+          enabled: true,
+          instanceId: "claudeAgent",
+          label: "Claude",
+          ready: true,
+          signedIn: true,
+        },
+      ];
+      const agentsOff = aiReadinessOf(
+        {
+          ai: "claude",
+          app: {
+            aiOverview: {
+              agents: {
+                configured: "Agents are turned off",
+                effective: "Off",
+              },
+              askLife: {
+                configured: "Agents are turned off",
+                effective: "Off",
+                source: "unset",
+              },
+              at: "2026-12-21T22:30:00Z",
+              memory: { provider: "Claude" },
+            },
+            started: true,
+          },
+          flows: { ai: { done: true, running: false } },
+          settings: { engine: "claude" },
+        },
+        { state: "working" }
+      );
+      expect(agentsOff?.memory.kind).toBe("ready");
+      expect(agentsOff?.agents).toEqual({
+        detail: "Agents are turned off",
+        kind: "not_ready",
+        label: "Not ready",
+      });
     } finally {
       AGENTS.rows = savedRows;
     }

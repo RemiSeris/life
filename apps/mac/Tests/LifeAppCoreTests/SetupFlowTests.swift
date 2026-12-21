@@ -6,26 +6,39 @@ import Testing
 
 @testable import LifeAppCore
 
-/// A made-up gateway for the web address: the name it shows and the lines a pick streams.
+/// A made-up gateway for the web address: the name it shows and the lines a pick or change streams.
 struct SetupReplayGateway: WebAddressGateway {
     var name: String? = "k3f9q2m7xa.hostedbyme.app"
     var lines: [WebAddressPickLine] = []
+    var changeLines: [WebAddressPickLine]?
     var isReachable = true
+    var currentAddress: String?
     var readyAddress: String?
+    var canChange = false
+    var pendingName: String?
 
     func webAddress() async -> WebAddressStatus? {
         guard isReachable else { return nil }
-        let address = readyAddress.map { #""\#($0)""# } ?? "null"
+        let addressVal = currentAddress ?? readyAddress
+        let address = addressVal.map { #""\#($0)""# } ?? "null"
         let expires = readyAddress == nil ? "null" : #""2027-01-01T00:00:00Z""#
         let name = name.map { #""\#($0)""# } ?? "null"
+        let pending = pendingName.map { #""\#($0)""# } ?? "null"
         return try? JSONDecoder().decode(
-            WebAddressStatus.self, from: Data(#"{"address":\#(address),"expires":\#(expires),"name":\#(name)}"#.utf8))
+            WebAddressStatus.self,
+            from: Data(
+                #"{"address":\#(address),"canChange":\#(canChange),"expires":\#(expires),"name":\#(name),"pendingName":\#(pending)}"#
+                    .utf8))
     }
 
     func checkWebAddress(_ name: String) async -> WebAddressCheck? { nil }
 
     func pickWebAddress(_ name: String?, _ line: @escaping @MainActor (WebAddressPickLine) -> Void) async {
         for each in lines { await line(each) }
+    }
+
+    func changeWebAddress(_ name: String, _ line: @escaping @MainActor (WebAddressPickLine) -> Void) async {
+        for each in (changeLines ?? lines) { await line(each) }
     }
 }
 
@@ -128,36 +141,32 @@ struct SetupReplayGateway: WebAddressGateway {
         #expect(replay.defaults.string(forKey: Setup.keptStep) == "pair")
     }
 
-    @Test("setup-backup-address-pair: saving the key lands on address when a name is available, then pairing")
-    func savedBackupLeadsToAddressThenPairing() async throws {
-        let replay = try Replay()
+    @Test(
+        "setup-backup-closing: saving the key on the last step transitions cleanly to the closing state without bouncing to address"
+    )
+    func savedBackupLeadsToClosingState() async throws {
+        let replay = try Replay(paired: true)
         defer { replay.supervisor.stop() }
         await replay.supervisor.refresh()
         replay.defaults.set("backup", forKey: Setup.keptStep)
         let setup = replay.setup()
-        await setup.address.read()
         setup.backupKey = "sample"
         setup.hasBackup = true
-        #expect(setup.step == .backup && setup.live.contains(.address))
-        await setup.finishSavedKey()
-        #expect(setup.backupKey == nil && setup.step == .address && setup.canGoBack)
-        setup.savedKey()  // A repeated tap cannot advance past address.
-        let reopened = replay.setup()
-        await reopened.refresh()
-        #expect(setup.step == .address && reopened.step == .address)
-        setup.advance()
-        #expect(setup.step == .pair)
+        #expect(setup.step == .backup && !setup.live.contains(.address))
+        setup.savedKey()
+        #expect(setup.backupKey == nil && setup.closingState == .connected)
+        setup.savedKey()  // A repeated tap is a no-op.
+        #expect(setup.closingState == .connected)
     }
 
-    @Test("setup-flow-order: steps come in the catalog's order, an answered one skipped, and the place is kept")
+    @Test("setup-flow-order: pair follows ai, address is outside-only, answered steps skip, and the place is kept")
     func stepsInOrderSkippedAndKept() async throws {
         let replay = try Replay()
         let setup = replay.setup()
         defer { replay.supervisor.stop() }
         await replay.supervisor.refresh()
-        await setup.address.read()
-        // Started: "you" is answered; "power" is outside first-run (chosen on YouStep). Not answered yet: AI, far, backup.
-        #expect(setup.live == [.computer, .ai, .langs, .sources, .messaging, .far, .backup, .address, .pair])
+        // Started: "you" is answered; "address" and "power" are outside first-run. Pair immediately follows AI.
+        #expect(setup.live == [.computer, .ai, .pair, .langs, .sources, .messaging, .far, .backup])
         #expect(setup.step == .computer && !setup.canGoBack)
         setup.advance()
         #expect(setup.step == .ai && setup.canGoBack)
@@ -170,40 +179,210 @@ struct SetupReplayGateway: WebAddressGateway {
     }
 
     @Test(
-        "setup-flow-explicit-step: a step opened from outside stays though answered; the address is skipped without a name"
+        "setup-flow-explicit-step: a step opened from outside stays though answered; outside-only address opens explicitly"
     )
-    func explicitStepStaysAndAddressSkips() async throws {
+    func explicitStepStaysAndAddressOpensFromOutside() async throws {
         let replay = try Replay()
         let setup = replay.setup(gateway: SetupReplayGateway(name: nil))
         await replay.supervisor.refresh()
-        await setup.address.read()
         #expect(!setup.live.contains(.address) && !setup.live.contains(.you))
         setup.jump(to: .you)
         #expect(setup.step == .you && setup.live.contains(.you))
+        setup.jump(to: .address)
+        #expect(setup.step == .address && setup.live.contains(.address))
         setup.pause()
-        #expect(!setup.live.contains(.you))
+        #expect(!setup.live.contains(.address) && !setup.live.contains(.you))
     }
 
     @Test(
-        "setup-phone-pairs: pairing on the final pairing step finishes setup even with a pending address name")
-    func phonePairingFinishesWithoutBouncingBackToAddress() async throws {
-        for hasName in [true, false] {
+        "setup-phone-pairs: pairing confirms immediately into You're connected without waiting on address reads or auto-closing"
+    )
+    func phonePairingConfirmsIntoConnectedState() async throws {
+        for isReachable in [true, false] {
             let replay = try Replay()
             replay.replies["pair --link"] = (0, "https://example.test/pair?code=ABC123\n", "")
             let setup = replay.setup(
-                step: .pair, gateway: SetupReplayGateway(name: hasName ? "k3f9q2m7xa.hostedbyme.app" : nil))
+                step: .pair,
+                gateway: SetupReplayGateway(
+                    name: nil,
+                    isReachable: isReachable,
+                    currentAddress: isReachable ? "https://k3f9q2m7xa.hostedbyme.app" : nil,
+                    readyAddress: nil,
+                    canChange: isReachable
+                ))
             await replay.supervisor.refresh()
-            await setup.ensureAddressLoaded()
             setup.enterPair()
             try await eventually { setup.pairingCode == "ABC123" }
             #expect(setup.qr != nil && !setup.pairedAtEntry)
             replay.info = try answer(paired: true, wanted: [])
             await setup.refresh()
-            #expect(setup.paired && !setup.canGoBack)
-            try await eventually { replay.closed == 1 }
+            // Pairing confirms immediately into `.connected`, hides QR, clears keptStep, and NEVER auto-closes.
+            #expect(setup.paired && setup.closingState == .connected && !setup.canGoBack)
+            #expect(setup.qr == nil && replay.closed == 0)
             #expect(replay.defaults.string(forKey: Setup.keptStep) == nil)
             #expect(replay.defaults.stringArray(forKey: Setup.keptTicked) == nil)
+            // Uncertified address must never claim remote-ready.
+            #expect(setup.address.readyAddress == nil)
+            // Explicit Done closes the window.
+            setup.finish()
+            #expect(replay.closed == 1)
         }
+    }
+
+    @Test("setup-pair-later: deferring pairing shows Almost ready, keeps setup resumable, and never claims connected")
+    func pairLaterStaysIncompleteAndResumable() async throws {
+        let replay = try Replay()
+        replay.replies["pair --link"] = (0, "https://example.test/pair?code=ABC123\n", "")
+        let setup = replay.setup(step: .pair)
+        await replay.supervisor.refresh()
+        setup.enterPair()
+        try await eventually { setup.pairingCode == "ABC123" }
+        setup.pairLater()
+        #expect(!setup.paired && setup.closingState == .pairLater && setup.qr == nil)
+        #expect(replay.defaults.string(forKey: Setup.keptStep) == "pair")
+        setup.closeForNow()
+        #expect(replay.closed == 1 && replay.defaults.string(forKey: Setup.keptStep) == "pair")
+        // Reopening resumes at .pair.
+        let reopened = replay.setup()
+        await reopened.refresh()
+        #expect(reopened.step == .pair && reopened.closingState == nil)
+    }
+
+    @Test(
+        "web-address-change-after-random: Settings AddressStep renames an existing random address via changeWebAddress")
+    func addressPickerRenamesExistingRandomAddressViaChange() async throws {
+        let replay = try Replay()
+        await replay.supervisor.refresh()
+        defer { replay.supervisor.stop() }
+        let gateway = SetupReplayGateway(
+            name: nil,
+            lines: [.error("must not call pickName when already registered")],
+            changeLines: [.done(address: "https://garden.hostedbyme.app")],
+            currentAddress: "https://k3f9q2m7xa.hostedbyme.app",
+            readyAddress: "https://k3f9q2m7xa.hostedbyme.app",
+            canChange: true
+        )
+        let picker = WebAddressPicker(supervisor: replay.supervisor) { gateway }
+        await picker.read()
+        #expect(picker.currentAddress == "https://k3f9q2m7xa.hostedbyme.app" && picker.canChange)
+        #expect(picker.shown == "k3f9q2m7xa")
+        // Keeping the existing random address does not call pickWebAddress or error.
+        await picker.pick()
+        #expect(picker.phase == .ready(address: "https://k3f9q2m7xa.hostedbyme.app"))
+        // Picking a custom name routes through changeWebAddress (`op: "change"`).
+        picker.phase = .picking
+        picker.pickOwn()
+        picker.name = "garden"
+        await picker.pick()
+        #expect(picker.phase == .ready(address: "https://garden.hostedbyme.app"))
+
+        // Failed rename followed by reading the old certified random address MUST NOT masquerade as success.
+        let failedGateway = SetupReplayGateway(
+            name: nil,
+            lines: [],
+            changeLines: [.error("gateway timeout")],
+            currentAddress: "https://k3f9q2m7xa.hostedbyme.app",
+            readyAddress: "https://k3f9q2m7xa.hostedbyme.app",
+            canChange: true
+        )
+        let failedPicker = WebAddressPicker(supervisor: replay.supervisor) { failedGateway }
+        await failedPicker.read()
+        failedPicker.pickOwn()
+        failedPicker.name = "garden"
+        await failedPicker.pick()
+        #expect(failedPicker.phase == .later)
+        #expect(failedPicker.canChange)
+
+        // Interrupted rename with pendingName beside the old certified address stays out of `.ready(oldAddress)`.
+        let pendingGateway = SetupReplayGateway(
+            name: nil,
+            lines: [],
+            changeLines: [.error("lost reply")],
+            currentAddress: "https://k3f9q2m7xa.hostedbyme.app",
+            readyAddress: "https://k3f9q2m7xa.hostedbyme.app",
+            canChange: true,
+            pendingName: "garden"
+        )
+        let pendingPicker = WebAddressPicker(supervisor: replay.supervisor) { pendingGateway }
+        await pendingPicker.read()
+        pendingPicker.pickOwn()
+        pendingPicker.name = "garden"
+        await pendingPicker.pick()
+        #expect(pendingPicker.phase == .later)
+        #expect(pendingPicker.pendingName == "garden")
+
+        // Temporary refusal ("too many requests") where the server retains pendingName refreshes and stays out of `.picking`.
+        let tempRefusedGateway = SetupReplayGateway(
+            name: nil,
+            lines: [],
+            changeLines: [.refused(why: "too many requests")],
+            currentAddress: "https://k3f9q2m7xa.hostedbyme.app",
+            readyAddress: "https://k3f9q2m7xa.hostedbyme.app",
+            canChange: true,
+            pendingName: "garden"
+        )
+        let tempRefusedPicker = WebAddressPicker(supervisor: replay.supervisor) { tempRefusedGateway }
+        await tempRefusedPicker.read()
+        tempRefusedPicker.pickOwn()
+        tempRefusedPicker.name = "garden"
+        await tempRefusedPicker.pick()
+        #expect(tempRefusedPicker.phase == .later)
+        #expect(tempRefusedPicker.pendingName == "garden")
+        #expect(tempRefusedPicker.refused == "too many requests")
+
+        // Definitive refusal ("name not free") where the server clears pendingName returns cleanly to `.picking`.
+        let defRefusedGateway = SetupReplayGateway(
+            name: nil,
+            lines: [],
+            changeLines: [.refused(why: "name not free")],
+            currentAddress: "https://k3f9q2m7xa.hostedbyme.app",
+            readyAddress: "https://k3f9q2m7xa.hostedbyme.app",
+            canChange: true,
+            pendingName: nil
+        )
+        let defRefusedPicker = WebAddressPicker(supervisor: replay.supervisor) { defRefusedGateway }
+        await defRefusedPicker.read()
+        defRefusedPicker.pickOwn()
+        defRefusedPicker.name = "taken"
+        await defRefusedPicker.pick()
+        #expect(defRefusedPicker.phase == .picking)
+        #expect(defRefusedPicker.pendingName == nil)
+        #expect(defRefusedPicker.refused == "name not free")
+    }
+
+    @Test("d5-agents-off-never-claims-ready: disabled agent service stays notReady even with a signed-in Claude row")
+    func disabledAgentServiceNeverClaimsReady() async throws {
+        let replay = try Replay(started: true, paired: true)
+        defer { replay.supervisor.stop() }
+        replay.info = try JSONDecoder().decode(
+            Info.self,
+            from: Data(
+                """
+                {"started":true,"phonePaired":true,"openAtLogin":true,"updateChecks":true,"restartAfterSeconds":5,\
+                "nightlyEveryMinutes":60,"gatewayCommand":["gateway"],"nightlyCommand":["night"],"supervised":[],\
+                "status":{"url":"http://127.0.0.1:1/","key":"k"},\
+                "aiOverview":{"at":"2026-12-21T22:30:00Z","memory":{"provider":"Claude"},\
+                "agents":{"configured":"Agents are turned off","effective":"Off"},\
+                "askLife":{"configured":"Agents are turned off","effective":"Off","source":"unset"}},\
+                "setup":{"firstRunPages":["computer","you","ai","pair"],"outsidePages":["ai","agents","pair"],\
+                "languages":[{"code":"en","name":"English"}],"farAnswers":["a","b","c"],\
+                "aiPicks":[{"id":"claude","name":"Claude","line":"l","fig":"f"}],\
+                "addressSuffix":".hostedbyme.app","automationActs":[]}}
+                """.utf8))
+        replay.replies["agent-service providers"] = (
+            0,
+            """
+            [{"instanceId":"claudeAgent","label":"Claude","enabled":true,"ready":true,"signedIn":true,\
+            "canAddAccount":false,"canInstall":false,"canRemove":false,"canSignIn":false,"canSignOut":true,"canUpdate":false}]
+            """,
+            ""
+        )
+        let setup = replay.setup(step: .ai)
+        defer { setup.pause() }
+        await setup.refresh()
+        setup.ai = .claude
+        await setup.readAgents()
+        #expect(setup.aiReadiness?.agents == .notReady("Agents are turned off"))
     }
 
     @Test("setup-phone-paired-at-entry: a phone already paired when he comes never closes the window")
@@ -307,7 +486,7 @@ func farKeepsCapturedNextStep() async throws {
         #expect(flow.step == .backup)
         #expect(replay.defaults.string(forKey: Setup.keptStep) == "backup")
         flow.advance()
-        #expect(flow.step == .pair)
+        #expect(flow.closingState == .pairLater)
         flow.jump(to: .far)
         replay.afterWrite = nil
         let refused = ["settings", "set", "backfillFrom", try HelperRead.json("2026-02-01"), "--setup"].joined(
@@ -324,7 +503,7 @@ func farKeepsCapturedNextStep() async throws {
         replay.replies["backup check"] = (0, "{\"ready\":true}", "")
         await flow.readSettings()
         await flow.read(from: "2026-03-01")
-        #expect(flow.step == .pair)
+        #expect(flow.step != .far)
     }
 }
 
@@ -410,30 +589,25 @@ func replayEverySetupPage() async throws {
     await setup.pick(.claude)
     #expect(setup.aiAnswer == "Continue")
     setup.advance()
-    #expect(setup.step == .langs)
-    await setup.retryLanguages()
-    await setup.submitLangs()
-    #expect(setup.step == .sources)
-    await setup.connectOrAdvance()
-    #expect(setup.step == .messaging)
-    setup.advance()
-    #expect(setup.step == .far)
-    await setup.submitFar()
-    #expect(setup.step == .backup)
-    replay.info = try answer(started: true, paired: false, wanted: [])
-    await setup.refresh()
-    await setup.submitBackup()
-    #expect(setup.step == .address)
-    await setup.address.pick()
-    #expect(setup.address.phase == .waiting)
-    setup.advance()
+    // D5: Pair directly follows AI.
     #expect(setup.step == .pair)
     setup.enterPair()
     try await eventually { setup.pairingCode == "fixture-code" }
-    replay.info = try answer(paired: true, wanted: [])
+    replay.info = try answer(started: true, paired: true, wanted: [])
     await setup.refresh()
-    try await eventually { replay.closed == 1 }
-    #expect(replay.closed == 1 && replay.defaults.string(forKey: Setup.keptStep) == nil)
+    #expect(setup.closingState == .connected && replay.closed == 0)
+    #expect(replay.defaults.string(forKey: Setup.keptStep) == nil)
+    // Next useful action opens deferred steps cleanly from the closing screen.
+    #expect(setup.nextUsefulAction?.step == .sources)
+    setup.openFromClosing(.sources)
+    #expect(setup.step == .sources && setup.closingState == nil)
+    // Settings-only AddressStep remains reachable explicitly.
+    setup.jump(to: .address)
+    #expect(setup.step == .address)
+    await setup.address.pick()
+    #expect(setup.address.phase == .waiting)
+    setup.finish()
+    #expect(replay.closed == 1)
     // PowerStep remains reachable from Settings / phone Mac steps after dropping from first-run order.
     setup.jump(to: .power)
     #expect(setup.step == .power)
@@ -1360,7 +1534,7 @@ internal func d4AICapabilityProof() async throws {
             "aiOverview":{"at":"2026-12-21T22:30:00Z","memory":{"provider":"Claude"},\
             "agents":{"configured":"Chosen by you","effective":"Codex"},\
             "askLife":{"configured":"Chosen by you","effective":"Codex","source":"custom"}},\
-            "setup":{"pages":["computer","you","ai","pair"],"outsidePages":["ai","agents","pair"],\
+            "setup":{"firstRunPages":["computer","you","ai","pair"],"outsidePages":["ai","agents","pair"],\
             "languages":[{"code":"en","name":"English"}],"farAnswers":["a","b","c"],\
             "aiPicks":[{"id":"claude","name":"Claude","line":"l","fig":"f"}],\
             "addressSuffix":".hostedbyme.app","automationActs":[]}}

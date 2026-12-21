@@ -77,6 +77,11 @@ extension Setup {
         let overview = supervisor.info?.aiOverview
         // Follow the server's effective agent selection first whenever `aiOverview` is available.
         if let overview {
+            if overview.askLife.source == .unset && overview.askLife.effective == "Off" {
+                return .notReady(
+                    overview.askLife.status ?? overview.agents.status ?? overview.askLife.configured
+                )
+            }
             if overview.askLife.source == .memoryOnly
                 || (engine == "openrouter" && overview.askLife.hasNoAccount == true)
             {
@@ -138,7 +143,9 @@ extension Setup {
             if let status = overview?.askLife.status ?? overview?.agents.status {
                 return .notReady(status)
             }
-            return .ready(overview?.askLife.effective ?? match.label)
+            let effectiveName =
+                overview?.askLife.source != .unset ? overview?.askLife.effective : nil
+            return .ready(effectiveName ?? match.label)
         }
         if let match {
             if !match.enabled {
