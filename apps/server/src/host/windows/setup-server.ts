@@ -33,6 +33,7 @@ import {
 } from "./children";
 import { hasPhoneLink } from "./phone-link";
 import setupHtml from "./setup/index.html" with { type: "file" };
+import setupAgentsJs from "./setup/setup-agents.js" with { type: "file" };
 import setupRunJs from "./setup/setup-run.js" with { type: "file" };
 import setupStateJs from "./setup/setup-state.js" with { type: "file" };
 import setupStepsJs from "./setup/setup-steps.js" with { type: "file" };
@@ -72,6 +73,10 @@ const STATIC: Record<string, { file: string; type: string }> = {
   "/marks/providers/openai.svg": {
     file: openaiMark,
     type: "image/svg+xml",
+  },
+  "/setup-agents.js": {
+    file: setupAgentsJs,
+    type: "text/javascript; charset=utf-8",
   },
   "/setup-whatsapp.js": {
     file: setupWhatsappJs,
