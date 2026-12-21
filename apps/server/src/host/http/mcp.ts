@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { constants, createGzip } from "node:zlib";
 
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { Hono } from "hono";
@@ -103,6 +104,249 @@ export function buildServer(
   return server;
 }
 
+const MIN_GZIP_BYTES = 1024;
+
+/** True when `accept-encoding` explicitly allows `gzip` (or `*`) with q > 0. */
+export function acceptsGzip(header: string | null): boolean {
+  if (header === null || header === "") {
+    return false;
+  }
+  let gzipQ: number | undefined;
+  let wildcardQ: number | undefined;
+  for (const part of header.toLowerCase().split(",")) {
+    const [rawName, ...params] = part.trim().split(";");
+    const name = rawName?.trim();
+    if (name !== "gzip" && name !== "*") {
+      continue;
+    }
+    let q = 1;
+    for (const p of params) {
+      const [k, v] = p.trim().split("=");
+      if (k?.trim() === "q" && v !== undefined) {
+        const parsed = Number(v.trim());
+        q = Number.isFinite(parsed) ? parsed : 0;
+      }
+    }
+    if (name === "gzip") {
+      gzipQ = q;
+    } else {
+      wildcardQ = q;
+    }
+  }
+  return (gzipQ ?? wildcardQ ?? 0) > 0;
+}
+
+const withVaryAcceptEncoding = (headers: Headers) => {
+  const existing = headers.get("vary");
+  if (existing === null || existing === "") {
+    headers.set("vary", "Accept-Encoding");
+    return;
+  }
+  const has = existing
+    .split(",")
+    .some((t) => t.trim().toLowerCase() === "accept-encoding");
+  if (!has) {
+    headers.set("vary", `${existing}, Accept-Encoding`);
+  }
+};
+
+const gzipSseBody = (body: ReadableStream<Uint8Array>) => {
+  const gzip = createGzip();
+  const reader = body.getReader();
+  const pending: Uint8Array[] = [];
+  let closed = false;
+  const isClosed = () => closed;
+  let gzipError: Error | undefined;
+  const closeUpstream = (reason?: unknown) => {
+    closed = true;
+    gzip.destroy();
+    return reader.cancel(reason).catch((error: unknown) => {
+      log("mcp.call", {
+        error: true,
+        refused: error instanceof Error ? error.name : "cancel",
+      });
+    });
+  };
+  gzip.on("data", (chunk: Buffer) => {
+    pending.push(new Uint8Array(chunk));
+  });
+  gzip.on("error", (err) => {
+    gzipError = err;
+    void closeUpstream(err);
+  });
+  const drain = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+    if (pending.length === 0) {
+      return false;
+    }
+    for (const chunk of pending) {
+      controller.enqueue(chunk);
+    }
+    pending.length = 0;
+    return true;
+  };
+  const writeAndFlush = (chunk: Uint8Array) =>
+    new Promise<void>((resolve, reject) => {
+      if (gzipError) {
+        reject(gzipError);
+        return;
+      }
+      if (closed || gzip.destroyed) {
+        resolve();
+        return;
+      }
+      const settle = (err?: Error) => {
+        gzip.off("error", onError);
+        gzip.off("close", onClose);
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+      const onError = (err: Error) => settle(err);
+      const onClose = () => settle(gzipError);
+      gzip.once("error", onError);
+      gzip.once("close", onClose);
+      gzip.write(chunk, (writeErr) => {
+        if (writeErr) {
+          settle(writeErr);
+          return;
+        }
+        if (closed || gzip.destroyed) {
+          settle(gzipError);
+          return;
+        }
+        // Flush each SSE frame immediately so progress notifications never stall.
+        gzip.flush(constants.Z_SYNC_FLUSH, () => settle(gzipError));
+      });
+    });
+  const finishGzip = () =>
+    new Promise<void>((resolve, reject) => {
+      if (gzipError) {
+        reject(gzipError);
+        return;
+      }
+      if (closed || gzip.destroyed) {
+        resolve();
+        return;
+      }
+      const settle = (err?: Error) => {
+        gzip.off("end", onEnd);
+        gzip.off("error", onError);
+        gzip.off("close", onClose);
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      };
+      const onEnd = () => settle();
+      const onError = (err: Error) => settle(err);
+      const onClose = () => settle(gzipError);
+      gzip.once("end", onEnd);
+      gzip.once("error", onError);
+      gzip.once("close", onClose);
+      gzip.end();
+    });
+
+  return new ReadableStream<Uint8Array>({
+    cancel: (reason) => closeUpstream(reason),
+    // Pull-driven so downstream backpressure pauses upstream reads; returns after each flushed SSE chunk.
+    pull: async (controller) => {
+      try {
+        while (!isClosed()) {
+          const { done, value } = await reader.read();
+          if (done) {
+            await finishGzip();
+            if (!isClosed()) {
+              closed = true;
+              drain(controller);
+              controller.close();
+            }
+            return;
+          }
+          if (value.byteLength === 0) {
+            continue;
+          }
+          await writeAndFlush(value);
+          if (gzipError) {
+            throw gzipError;
+          }
+          if (!isClosed() && drain(controller)) {
+            return;
+          }
+        }
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        await closeUpstream(error);
+        try {
+          controller.error(error);
+        } catch {
+          // Stream may already be cancelled/closed by downstream.
+        }
+      }
+    },
+  });
+};
+
+/** Compresses eligible `/mcp` JSON (buffered >= 1 KiB) and SSE (`Z_SYNC_FLUSH` streaming) responses when negotiated. */
+export async function maybeGzipMcpResponse(
+  req: Request,
+  res: Response
+): Promise<Response> {
+  if (
+    req.method === "HEAD" ||
+    res.status === 204 ||
+    res.status === 304 ||
+    res.body === null ||
+    res.headers.has("content-encoding")
+  ) {
+    return res;
+  }
+  const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+  const isSse = contentType.includes("text/event-stream");
+  const isJson =
+    contentType.includes("application/json") ||
+    contentType.includes("text/plain");
+  if (!(isSse || isJson)) {
+    return res;
+  }
+  const headers = new Headers(res.headers);
+  withVaryAcceptEncoding(headers);
+  if (!acceptsGzip(req.headers.get("accept-encoding"))) {
+    return new Response(res.body, {
+      headers,
+      status: res.status,
+      statusText: res.statusText,
+    });
+  }
+  if (isSse) {
+    headers.set("content-encoding", "gzip");
+    headers.delete("content-length");
+    return new Response(gzipSseBody(res.body), {
+      headers,
+      status: res.status,
+      statusText: res.statusText,
+    });
+  }
+  const raw = new Uint8Array(await res.arrayBuffer());
+  if (raw.byteLength < MIN_GZIP_BYTES) {
+    return new Response(raw, {
+      headers,
+      status: res.status,
+      statusText: res.statusText,
+    });
+  }
+  const compressed = Bun.gzipSync(raw);
+  headers.set("content-encoding", "gzip");
+  headers.set("content-length", String(compressed.byteLength));
+  return new Response(compressed, {
+    headers,
+    status: res.status,
+    statusText: res.statusText,
+  });
+}
+
 /**
  * The connector's routes: `/mcp` (behind the port's admission, `admittedPort`), the protected-resource metadata
  * (naming `issuer`) and the icons.
@@ -121,11 +365,14 @@ export function createMcp(issuer: string) {
       scopes_supported: SCOPES,
     });
   const app = new Hono<Admitted>()
-    .all("/mcp", (c) => {
+    .all("/mcp", async (c) => {
       const req = c.req.raw;
       // A call may run for minutes (Ask Life's turn): Bun's longest idle wait, not its 10 s default.
-      (c.env as Bun.Server<undefined> | undefined)?.timeout?.(req, 255);
-      return handler.fetch(req, { authInfo: c.get("auth") });
+      (c.env as Bun.Server<undefined> | undefined)?.timeout(req, 255);
+      return await maybeGzipMcpResponse(
+        req,
+        await handler.fetch(req, { authInfo: c.get("auth") })
+      );
     })
     .all("/.well-known/oauth-protected-resource", resourceMetadata)
     .all("/.well-known/oauth-protected-resource/mcp", resourceMetadata);
