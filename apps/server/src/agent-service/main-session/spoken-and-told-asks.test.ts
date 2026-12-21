@@ -60,7 +60,7 @@ import {
   seeding,
   setup,
 } from "../test-support/test-agent-service";
-import { askLife } from "./main-session";
+import { askLife, cancelMainSessionWake } from "./main-session";
 import { COULD_NOT_START } from "./main-turn-end";
 import {
   AMBIGUOUS_TIMING,
@@ -2005,6 +2005,186 @@ describe("hey-life-send-tap: his tap sends a wake's live words once", () => {
       expect(row?.value).toBe(preGreeting);
       // Wake ownership stays strictly on wakeStart, independent of pre-greeting speechStart.
       expect(wakeEntryOf(d.s.agentService.db, wakeStart, tapEnd)).toBe(entryId);
+    } finally {
+      pushes.mockRestore();
+      heyLife.mockRestore();
+    }
+  });
+
+  test("cancelMainSessionWake blocks both racing verified sends and later batch uploads (including post-cancel turns) without showing a thread row", async () => {
+    const d = agentServiceOf();
+    const pushes = spyOn(push, "notifyPhone").mockResolvedValue(true);
+    const heyLife = spyOn(push, "notifyHeyLife").mockResolvedValue(true);
+    try {
+      const wakeStart = new Date(Date.now() - 10_000).toISOString();
+      const cancelAt = new Date(Date.now() - 8_000).toISOString();
+      const laterTurnAt = new Date(Date.now() - 6_000).toISOString();
+
+      await cancelMainSessionWake(d.s.agentService, wakeStart, cancelAt);
+
+      // Hidden from the visible thread (tombstone is deleted).
+      const visible = d.s.agentService.db
+        .query<{ id: number }, []>(
+          "select id from thread_entry where deleted_at is null"
+        )
+        .all();
+      expect(visible).toHaveLength(0);
+
+      // A racing fast-verified send for the same wake is rejected as already handled.
+      const racing = await askLife(
+        d.s.agentService,
+        {
+          key: "racing-cancel-key",
+          wakeStart,
+          words: "Hey Life cancel me",
+          wroteAt: cancelAt,
+        },
+        () => {}
+      );
+      expect(racing.kind).toBe("error");
+      if (racing.kind === "error") {
+        expect(racing.code).toBe("wake_already_asked");
+      }
+
+      // A later batch upload for the same wake — even with a turn spoken after cancelAt — is dropped.
+      n += 1;
+      ask(
+        {
+          at: wakeStart,
+          quote: "Hey Life cancel me. And more words",
+          ref: `cancel-batch-${n}`,
+        },
+        {
+          agent: AGENT_SERVICE_ID,
+          confidence: "high",
+          conversation: "conv-cancel",
+          turns: [0, 1],
+          turnsSaid: [
+            { at: wakeStart, quote: "Hey Life cancel me." },
+            { at: laterTurnAt, quote: "And more words" },
+          ],
+          wakeStart,
+        },
+        "watch",
+        "heard its wake"
+      );
+      await d.receive();
+      const visibleAfter = d.s.agentService.db
+        .query<{ id: number }, []>(
+          "select id from thread_entry where deleted_at is null"
+        )
+        .all();
+      expect(visibleAfter).toHaveLength(0);
+    } finally {
+      pushes.mockRestore();
+      heyLife.mockRestore();
+    }
+  });
+
+  test("cancelMainSessionWake after a racing verified send still blocks laterWordsOf on batch upload", async () => {
+    const d = agentServiceOf();
+    const pushes = spyOn(push, "notifyPhone").mockResolvedValue(true);
+    const heyLife = spyOn(push, "notifyHeyLife").mockResolvedValue(true);
+    try {
+      const wakeStart = new Date(Date.now() - 10_000).toISOString();
+      const sentAt = new Date(Date.now() - 9_000).toISOString();
+      const cancelAt = new Date(Date.now() - 8_000).toISOString();
+      const laterTurnAt = new Date(Date.now() - 6_000).toISOString();
+
+      // Racing verified send lands first.
+      const pending = askLife(
+        d.s.agentService,
+        {
+          key: "racing-first-key",
+          wakeStart,
+          words: "Hey Life do something",
+          wroteAt: sentAt,
+        },
+        () => {}
+      );
+      await settle();
+
+      // Owner taps Cancel right after: stops the turn and records cancellation.
+      await cancelMainSessionWake(d.s.agentService, wakeStart, cancelAt);
+      await pending;
+
+      // Batch upload arrives with a post-cancel turn in the same span: must NOT run laterWordsOf as a continuation.
+      const beforeCount = d.s.agentService.db
+        .query<{ c: number }, []>(
+          "select count(*) as c from thread_entry where deleted_at is null"
+        )
+        .get()?.c;
+      n += 1;
+      ask(
+        {
+          at: wakeStart,
+          quote: "Hey Life do something. And more words",
+          ref: `cancel-race-batch-${n}`,
+        },
+        {
+          agent: AGENT_SERVICE_ID,
+          confidence: "high",
+          conversation: "conv-cancel-race",
+          turns: [0, 1],
+          turnsSaid: [
+            { at: wakeStart, quote: "Hey Life do something." },
+            { at: laterTurnAt, quote: "And more words" },
+          ],
+          wakeStart,
+        },
+        "watch",
+        "heard its wake"
+      );
+      await d.receive();
+      const afterCount = d.s.agentService.db
+        .query<{ c: number }, []>(
+          "select count(*) as c from thread_entry where deleted_at is null"
+        )
+        .get()?.c;
+      expect(afterCount).toBe(beforeCount);
+    } finally {
+      pushes.mockRestore();
+      heyLife.mockRestore();
+    }
+  });
+
+  test("offline wake cancel retried later with original wroteAt never swallows a second distinct wake", async () => {
+    const d = agentServiceOf();
+    const pushes = spyOn(push, "notifyPhone").mockResolvedValue(true);
+    const heyLife = spyOn(push, "notifyHeyLife").mockResolvedValue(true);
+    try {
+      const wake1 = new Date(Date.now() - 120_000).toISOString();
+      const cancelAt1 = new Date(Date.now() - 118_000).toISOString();
+      const wake2 = new Date(Date.now() - 30_000).toISOString();
+
+      // Wake 1 was cancelled offline at cancelAt1 and only delivered now (2 min later) carrying wroteAt = cancelAt1.
+      await cancelMainSessionWake(d.s.agentService, wake1, cancelAt1);
+
+      // A second distinct wake 90 s later (before reconnect) must still run cleanly.
+      n += 1;
+      ask(
+        {
+          at: wake2,
+          quote: "Hey Life what time is it",
+          ref: `second-wake-${n}`,
+        },
+        {
+          agent: AGENT_SERVICE_ID,
+          confidence: "high",
+          conversation: "conv-second-wake",
+          turns: [0],
+          wakeStart: wake2,
+        },
+        "watch",
+        "heard its wake"
+      );
+      await d.receive();
+      const visible = d.s.agentService.db
+        .query<{ words: string }, []>(
+          "select words from thread_entry where deleted_at is null"
+        )
+        .all();
+      expect(visible.map((r) => r.words)).toEqual(["Hey Life what time is it"]);
     } finally {
       pushes.mockRestore();
       heyLife.mockRestore();

@@ -680,7 +680,13 @@ export const MainSessionAsk = MainSessionAskFields.refine(
 )
   .refine(
     (a) =>
-      isAskOf(a) || !(a.phoneChanges || a.wroteAt || a.matter || a.continues),
+      isAskOf(a) ||
+      !(
+        a.phoneChanges ||
+        (a.wroteAt && !(a.stop === true && a.wakeStart !== undefined)) ||
+        a.matter ||
+        a.continues
+      ),
     {
       message:
         "`phoneChanges`, `wroteAt`, `matter` and `continues` go only with `words` or `files`",
@@ -694,9 +700,13 @@ export const MainSessionAsk = MainSessionAskFields.refine(
         Object.values(rest).every((v) => v === undefined)),
     { message: "`siri` goes only with `words` and a key" }
   )
-  .refine((a) => a.wakeStart === undefined || a.words !== undefined, {
-    message: "`wakeStart` goes only with `words`",
-  })
+  .refine(
+    (a) =>
+      a.wakeStart === undefined || a.words !== undefined || a.stop === true,
+    {
+      message: "`wakeStart` goes only with `words` or `stop`",
+    }
+  )
   .refine((a) => a.speechStart === undefined || a.wakeStart !== undefined, {
     message: "`speechStart` goes only with `wakeStart`",
   });

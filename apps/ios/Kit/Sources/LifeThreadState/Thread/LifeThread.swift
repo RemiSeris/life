@@ -237,6 +237,9 @@ public final class LifeThread {
     private var epoch = 0
     private var currentPairing: (Int, Int) { (generation.current, epoch) }
     private var stopped: Set<UUID> = []
+    /// Active wakes cancelled locally while offline/unreachable (`wakeStart -> original cancel time`), retried on
+    /// reconnect with the original cancellation timestamp so retries never widen the cancelled span.
+    private var pendingWakeCancels: [Date: Date] = [:]
     /// Entries with a call under way: one call each, so a repeat never sends the same ask twice.
     private var flying: Set<UUID> = []
     /// Pairing running `sendWaiting`, so overlapping foreground and reconnect flushes stay strictly in order.
@@ -302,6 +305,7 @@ public final class LifeThread {
         epoch += 1
         deletedIDs.removeAll()
         deletedKeys.removeAll()
+        pendingWakeCancels.removeAll()
         heyLife = HeyLifeAsks()
         for key in traces.keys { endTrace(key, .reset) }
         (
@@ -873,9 +877,40 @@ public final class LifeThread {
             words, screen: MainSessionScreen(), wakeStart: wake, speechStart: start, at: end, key: key)
     }
 
-    /// Stops listening and cancels a local "Hey Life" ask bubble before Life has an entry for it.
+    /// Called synchronously when the owner cancels an active "Hey Life" wake so the app can abort in-flight verification.
+    public var onCancelHeyLife: (@MainActor () -> Void)?
+
+    /// Quietly clears a `.transcribing` wake held by Mac dictation (no error card, no host cancel needed).
+    public func dismissHeldHeyLife(ask id: UUID) {
+        heyLife.dismissHeld(ask: id)
+    }
+
+    /// Stops listening and cancels a local "Hey Life" ask before Life has an entry for it, propagating cancellation to
+    /// the host when an active wake was listening or confirming (and retrying on reconnect if currently offline).
     public func cancelHeyLife(ask id: UUID) {
-        heyLife.cancel(ask: id)
+        onCancelHeyLife?()
+        guard let wakeStart = heyLife.cancel(ask: id) else { return }
+        if pendingWakeCancels[wakeStart] == nil {
+            pendingWakeCancels[wakeStart] = now()
+        }
+        Task { [weak self] in
+            await self?.flushWakeCancels()
+        }
+    }
+
+    private func flushWakeCancels() async {
+        let pairing = currentPairing
+        for (wakeStart, cancelledAt) in Array(pendingWakeCancels) {
+            guard pairing == currentPairing else { return }
+            do {
+                _ = try await api.askLife(.cancelWake(wakeStart, at: cancelledAt), answerKey: nil) { _ in }
+                if pairing == currentPairing {
+                    pendingWakeCancels.removeValue(forKey: wakeStart)
+                }
+            } catch {
+                // Keep queued in `pendingWakeCancels` so `sendWaiting` retries on reconnect.
+            }
+        }
     }
 
     /// Ask about the open item or matter.
@@ -905,6 +940,7 @@ public final class LifeThread {
 
     /// Resume offline and disconnected asks in order.
     public func sendWaiting(screen: MainSessionScreen) async {
+        await flushWakeCancels()
         let pairing = currentPairing
         guard sendingWaitingPairing.map({ $0 == pairing }) != true else { return }
         sendingWaitingPairing = pairing
