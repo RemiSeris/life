@@ -1,0 +1,157 @@
+import { afterEach, expect, test } from "bun:test";
+import { rmSync } from "node:fs";
+import { join } from "node:path";
+
+import { LIFE_STATE_DIR } from "../../core/paths";
+import { readSettings, SETTINGS, writeSettings } from "../../core/settings";
+import type { HostPower, PowerNow } from "./host-platform-contract";
+import {
+  isLeftAsleepOf,
+  liftNeverSleep,
+  neverSleepOf,
+  reconcileNeverSleep,
+  sleepHostNow,
+} from "./never-sleep";
+
+const was = readSettings();
+afterEach(() => {
+  writeSettings(SETTINGS, was);
+  rmSync(join(LIFE_STATE_DIR, "never-sleep.json"), { force: true });
+});
+
+const at = (o: Partial<PowerNow> = {}): PowerNow => ({
+  battery: 80,
+  idleSeconds: 5,
+  isGranted: true,
+  isHeld: false,
+  isHot: false,
+  isOnBattery: false,
+  ...o,
+});
+
+/** A made-up host: what it reads, and every hold and sleep Life asked of it. */
+const fakeHost = (now: PowerNow, refuses = false) => {
+  const acts: string[] = [];
+  const power: HostPower = {
+    grant: () => Promise.resolve(true),
+    hold: (isOn) => {
+      acts.push(isOn ? "hold" : "lift");
+      if (!refuses) {
+        now.isHeld = isOn;
+      }
+      return Promise.resolve(!refuses);
+    },
+    read: () => Promise.resolve({ ...now }),
+    revoke: () => Promise.resolve(),
+    sleepNow: () => {
+      acts.push("sleep");
+      return Promise.resolve();
+    },
+  };
+  return { acts, power };
+};
+
+test("never-sleep-decision: on by default, lifted on a low battery or heat, held again only past the margin", () => {
+  expect(neverSleepOf(true, at())).toBe("on");
+  expect(neverSleepOf(false, at({ isHeld: true }))).toBe("off");
+  expect(neverSleepOf(true, at({ isHot: true, isHeld: true }))).toBe("heat");
+  expect(neverSleepOf(true, at({ isGranted: false }))).toBe("needsGrant");
+  // Held at 11% on battery stays held; at 10% it lifts.
+  expect(
+    neverSleepOf(true, at({ battery: 11, isHeld: true, isOnBattery: true }))
+  ).toBe("on");
+  expect(
+    neverSleepOf(true, at({ battery: 10, isHeld: true, isOnBattery: true }))
+  ).toBe("battery");
+  // Lifted, it waits for more than 20% (or power) so it never flaps at the edge.
+  expect(neverSleepOf(true, at({ battery: 15, isOnBattery: true }))).toBe(
+    "battery"
+  );
+  expect(neverSleepOf(true, at({ battery: 21, isOnBattery: true }))).toBe("on");
+  expect(neverSleepOf(true, at({ battery: 5, isOnBattery: false }))).toBe("on");
+  // On battery with no level read: lifted, never held blind.
+  expect(
+    neverSleepOf(true, at({ battery: null, isHeld: true, isOnBattery: true }))
+  ).toBe("battery");
+  // A desktop has no battery: never lifted for one.
+  expect(neverSleepOf(true, at({ battery: null, isOnBattery: false }))).toBe(
+    "on"
+  );
+});
+
+test("never-sleep-reconcile: holds when wanted, lifts its own hold on a low battery and when turned off", async () => {
+  const host = fakeHost(at());
+  expect(await reconcileNeverSleep(host.power)).toBe("on");
+  expect(await reconcileNeverSleep(host.power)).toBe("on");
+  expect(host.acts).toEqual(["hold"]);
+
+  const low = fakeHost(at({ battery: 9, isHeld: true, isOnBattery: true }));
+  await reconcileNeverSleep(low.power);
+  expect(low.acts).toEqual(["lift"]);
+
+  const off = fakeHost(at());
+  await reconcileNeverSleep(off.power);
+  writeSettings(SETTINGS, { ...readSettings(), host: { neverSleep: false } });
+  await reconcileNeverSleep(off.power);
+  expect(off.acts).toEqual(["hold", "lift"]);
+});
+
+test("never-sleep-not-ours: a hold he set himself is never lifted by Life; one adopted while on is", async () => {
+  writeSettings(SETTINGS, { ...readSettings(), host: { neverSleep: false } });
+  const his = fakeHost(at({ isHeld: true }));
+  await reconcileNeverSleep(his.power);
+  expect(his.acts).toEqual([]);
+
+  // Turned on, the hold already there becomes Life's (no second hold), so the failsafe covers it.
+  writeSettings(SETTINGS, { ...readSettings(), host: { neverSleep: true } });
+  await reconcileNeverSleep(his.power);
+  expect(his.acts).toEqual([]);
+  const low = fakeHost(at({ battery: 8, isHeld: true, isOnBattery: true }));
+  await reconcileNeverSleep(low.power);
+  expect(low.acts).toEqual(["lift"]);
+});
+
+test("never-sleep-no-grant: without macOS' admin rule Life holds and lifts nothing", async () => {
+  const host = fakeHost(at({ isGranted: false }));
+  expect(await reconcileNeverSleep(host.power)).toBe("needsGrant");
+  expect(host.acts).toEqual([]);
+});
+
+test("sleep-now: never sleep is lifted first; a refused lift sleeps nothing and says so", async () => {
+  const host = fakeHost(at({ isHeld: true }));
+  await sleepHostNow(host.power);
+  expect(host.acts).toEqual(["lift", "sleep"]);
+
+  const stuck = fakeHost(at({ isHeld: true }), true);
+  await expect(sleepHostNow(stuck.power)).rejects.toThrow("Not done");
+  expect(stuck.acts).toEqual(["lift"]);
+});
+
+test("sleep-now-stays-asleep: after Sleep now no tick holds again until his own input", async () => {
+  // Idle 120 s when he taps Sleep now.
+  const host = fakeHost(at({ idleSeconds: 120, isHeld: true }));
+  await sleepHostNow(host.power);
+  // Dark wakes: idle time counts on, however long the Mac slept by the wall clock.
+  for (const idle of [120, 136, 149]) {
+    host.power.read = () => Promise.resolve(at({ idleSeconds: idle }));
+    await reconcileNeverSleep(host.power);
+  }
+  expect(host.acts).toEqual(["lift", "sleep"]);
+  // He opens it and types: idle resets, held again.
+  host.power.read = () => Promise.resolve(at({ idleSeconds: 2 }));
+  await reconcileNeverSleep(host.power);
+  expect(host.acts).toEqual(["lift", "sleep", "hold"]);
+  expect(isLeftAsleepOf(undefined, 3600)).toBe(false);
+  expect(isLeftAsleepOf(120, null)).toBe(false);
+});
+
+test("never-sleep-quit: his Quit lifts Life's own hold and leaves his own", async () => {
+  const host = fakeHost(at());
+  await reconcileNeverSleep(host.power);
+  expect(await liftNeverSleep(host.power)).toBe(true);
+  expect(host.acts).toEqual(["hold", "lift"]);
+
+  const his = fakeHost(at({ isHeld: true }));
+  expect(await liftNeverSleep(his.power)).toBe(true);
+  expect(his.acts).toEqual([]);
+});

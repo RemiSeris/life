@@ -28,6 +28,12 @@ public struct SetupSettings: Decodable, Sendable {
     public let engine: String?
     /// Enabled source names.
     public let sources: [String]?
+    /// His host's controls; `neverSleep` set once he answered setup's never sleep step.
+    public let host: Host?
+
+    public struct Host: Decodable, Sendable {
+        public let neverSleep: Bool?
+    }
 }
 
 /// `life voice status` (`voiceStatus`, `host/processes/voice.ts`), the one part setup reads: whether an OpenRouter key is configured.
@@ -171,3 +177,6 @@ public struct AgentSignIn: Decodable, Sendable, Equatable {
     public let fields: [Field]?
     public let terminal: Bool?
 }
+
+/// `life settings never-sleep grant`'s answer: whether macOS' admin rule for never sleep is in place.
+public struct NeverSleepGranted: Decodable, Sendable { public let granted: Bool }
