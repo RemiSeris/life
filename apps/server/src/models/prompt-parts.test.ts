@@ -335,3 +335,19 @@ it("an agent service brief starts with who {{owner}} is and names him, filled", 
   );
   expect(brief).not.toContain("{{");
 });
+
+it("main-session.v21 states the inline-vs-worker latency tradeoff while keeping authority and Matter contracts", () => {
+  const brief = briefText("main-session.v21", [], {
+    answerFirst: "",
+    blockGuide: "",
+    designHelper: "",
+    developerContact: "",
+    recipientRule: "",
+  });
+  expect(brief).toContain("quick 1–2 tool lookups are faster done inline");
+  expect(brief).toContain("waiting more than 15–20 seconds");
+  expect(brief).toContain("Agents bar");
+  expect(brief).toContain("`sendNow`");
+  expect(brief).toContain("`forward_owner_ask_to_agent`");
+  expect(brief).toContain("Always-on pendant wakes");
+});
