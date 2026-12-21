@@ -49,7 +49,9 @@ const nearGuestVec = v([2, 0.9], [3, 0.436]);
 const defaultEmbed = (ranges: [number, number][]) =>
   Response.json({
     embeddings: ranges.map(([s, e]) => ({
-      durationSeconds: Math.min(30, e - s),
+      durationSeconds:
+        (Math.floor(Math.min(e, s + 30) * 16_000) - Math.floor(s * 16_000)) /
+        16_000,
       embedding: ownerVec,
     })),
     ...pin,
@@ -110,6 +112,9 @@ const CandidatesReply = z.object({
       jobId: z.uuid(),
       start: z.number(),
       turnIndex: z.int().min(0),
+      words: z.array(
+        z.object({ end: z.number(), start: z.number(), text: z.string() })
+      ),
     })
   ),
 });
@@ -273,7 +278,7 @@ test("candidates and confirm require device token", async () => {
   const jobId = crypto.randomUUID();
   for (const [path, body] of [
     ["/owner-voice/candidates", { turns: [] }],
-    ["/owner-voice/confirm", { jobId, turnIndex: 0 }],
+    ["/owner-voice/confirm", { end: 8, jobId, start: 2, turnIndex: 0 }],
   ] as const) {
     expect(
       (await post(app, path, body, { Authorization: "Bearer reader" })).status
@@ -341,7 +346,7 @@ test("candidates unions refused turns with 30-day Maybe-you turns, filters every
   });
   const overlapJob = seedJob({
     at: NOW - 10 * MIN,
-    turns: [turn("speaker_0", 0, 6), turn("speaker_1", 3, 8)],
+    turns: [turn("speaker_0", 0, 6), turn("speaker_1", 2.5, 8)],
   });
   const mediaJob = seedJob({
     at: NOW - 10 * MIN,
@@ -439,6 +444,7 @@ test("candidates unions refused turns with 30-day Maybe-you turns, filters every
     jobId: sameConv.jobId,
     start: 20,
     turnIndex: 2,
+    words: [],
   });
   expect(candidates[1]).toEqual({
     day: "2026-12-21",
@@ -446,6 +452,7 @@ test("candidates unions refused turns with 30-day Maybe-you turns, filters every
     jobId: sameConv.jobId,
     start: 10,
     turnIndex: 1,
+    words: [],
   });
   expect(candidates.filter((c) => c.jobId === sameConv.jobId)).toHaveLength(2);
   expect(candidates[2]?.jobId).toBe(tieLong.jobId);
@@ -501,7 +508,12 @@ test("confirm on an existing sample adds owner evidence without re-embedding and
   const sample = insertSample(conversationId, jobId, 0, 6, maybeOwnerVec);
 
   const { app, upkeepCalls } = buildApp();
-  const res = await post(app, "/owner-voice/confirm", { jobId, turnIndex: 0 });
+  const res = await post(app, "/owner-voice/confirm", {
+    end: 8,
+    jobId,
+    start: 2,
+    turnIndex: 0,
+  });
   expect(res.status).toBe(200);
   expect(ConfirmReply.parse(await res.json())).toEqual({
     reason: null,
@@ -536,7 +548,9 @@ test("confirm on an existing sample adds owner evidence without re-embedding and
 
   // Re-confirming an answered turn refuses cleanly.
   const again = await post(app, "/owner-voice/confirm", {
+    end: 8,
     jobId,
+    start: 2,
     turnIndex: 0,
   });
   expect(ConfirmReply.parse(await again.json())).toEqual({
@@ -571,7 +585,12 @@ test("confirm on an expired sample re-embeds via /embed-ranges and treats a job 
   ).toHaveLength(0);
 
   const { app, upkeepCalls } = buildApp();
-  const res = await post(app, "/owner-voice/confirm", { jobId, turnIndex: 0 });
+  const res = await post(app, "/owner-voice/confirm", {
+    end: 11,
+    jobId,
+    start: 4,
+    turnIndex: 0,
+  });
   expect(res.status).toBe(200);
   expect(ConfirmReply.parse(await res.json())).toEqual({
     reason: null,
@@ -616,7 +635,9 @@ test("confirm refuses every refusal reason and writes nothing on refusal", async
     reason: string
   ) => {
     const res = await post(targetApp, "/owner-voice/confirm", {
+      end: 6,
       jobId,
+      start: 0,
       turnIndex: 0,
     });
     expect(res.status).toBe(200);
@@ -658,7 +679,7 @@ test("confirm refuses every refusal reason and writes nothing on refusal", async
     app,
     seedJob({
       at: at10m,
-      turns: [turn("speaker_0", 0, 6), turn("speaker_1", 5, 9)],
+      turns: [turn("speaker_0", 0, 6), turn("speaker_1", 2, 9)],
     }).jobId,
     "overlap"
   );

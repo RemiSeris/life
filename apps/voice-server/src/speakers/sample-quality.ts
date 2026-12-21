@@ -2,6 +2,37 @@ import type { ParsedTranscript } from "@voice/db/schema";
 
 import { RECOGNITION } from "./recognition";
 
+export const IDENTITY_SAMPLE_RATE = 16_000;
+const IDENTITY_MAX_CLIP_SECONDS = 30;
+export const MIN_EVIDENCE_SAMPLES =
+  RECOGNITION.minEvidenceSeconds * IDENTITY_SAMPLE_RATE;
+const MIN_OFFERED_CLIP_SECONDS = 3.05;
+export const MIN_OFFERED_CLIP_SAMPLES = Math.round(
+  MIN_OFFERED_CLIP_SECONDS * IDENTITY_SAMPLE_RATE
+);
+
+/**
+ * Exact 16 kHz sample count Python's `clips_of` slices for `[start, end]`
+ * (`int(min(end, start + 30) * 16000) - int(start * 16000)`).
+ */
+export function identitySampleCount(start: number, end: number): number {
+  if (
+    !(Number.isFinite(start) && Number.isFinite(end)) ||
+    start < 0 ||
+    end <= start
+  ) {
+    return 0;
+  }
+  const startSample = Math.floor(start * IDENTITY_SAMPLE_RATE);
+  const endSample = Math.floor(
+    Math.min(end, start + IDENTITY_MAX_CLIP_SECONDS) * IDENTITY_SAMPLE_RATE
+  );
+  return Math.max(0, endSample - startSample);
+}
+
+export const identityClipSeconds = (start: number, end: number): number =>
+  identitySampleCount(start, end) / IDENTITY_SAMPLE_RATE;
+
 /**
  * The stretch of a turn that may become a voice sample, or null when none may: a turn with a speaker, long enough,
  * overlapping no other speaker. A word the provider stretched past `maxWordSeconds` may hide speech it didn't
@@ -39,6 +70,109 @@ export function sampleRange(
   const best: [number, number] | null =
     first && last ? [first.start, Math.min(last.end, turn.end)] : null;
   return best && best[1] - best[0] >= RECOGNITION.minTurnSeconds ? best : null;
+}
+
+function nonOverlappingSpans(
+  start: number,
+  end: number,
+  others: readonly { end: number; start: number }[]
+): [number, number][] {
+  const spans: [number, number][] = [];
+  let cursor = start;
+  for (const o of others) {
+    if (o.start > cursor) {
+      spans.push([cursor, Math.min(o.start, end)]);
+    }
+    cursor = Math.max(cursor, o.end);
+    if (cursor >= end) {
+      break;
+    }
+  }
+  if (cursor < end) {
+    spans.push([cursor, end]);
+  }
+  return spans;
+}
+
+function cleanSpanRange(
+  [spanStart, spanEnd]: [number, number],
+  turnRange: [number, number],
+  turnWords: { end: number; start: number }[],
+  hasOverlap: boolean
+): [number, number] | null {
+  if (turnWords.length === 0) {
+    return [spanStart, spanEnd];
+  }
+  const inSpan = turnWords.filter(
+    (w) => w.start >= spanStart && w.end <= spanEnd
+  );
+  const run = cleanRunOf(inSpan, RECOGNITION.maxWordSeconds);
+  if (!hasOverlap && run === inSpan && inSpan.length === turnWords.length) {
+    return turnRange;
+  }
+  const first = run?.[0];
+  const last = run?.at(-1);
+  return first && last ? [first.start, Math.min(last.end, spanEnd)] : null;
+}
+
+/**
+ * The longest clean single-speaker stretch of a turn (at least `minSamples` at 16 kHz), or null when none remains:
+ * subtracts intervals overlapped by any other speaker, then takes the longest run of words without a word
+ * stretched past `maxWordSeconds` (`cleanRunOf`). Unlike `sampleRange` (which drops overlapping turns for
+ * automatic background sampling), this cuts an overlapping turn down to its clean single-speaker portion
+ * so the owner can hear and confirm it.
+ */
+export function cleanClipRange(
+  parsed: ParsedTranscript,
+  index: number,
+  minSamples: number = MIN_EVIDENCE_SAMPLES
+): [number, number] | null {
+  const { turns, words } = parsed;
+  const turn = turns[index];
+  if (
+    turn?.speakerId === undefined ||
+    turn.speakerId === null ||
+    turn.speakerId === "" ||
+    identitySampleCount(turn.start, turn.end) < minSamples
+  ) {
+    return null;
+  }
+  const others = turns
+    .filter(
+      (o) =>
+        o.speakerId !== turn.speakerId &&
+        o.start < turn.end &&
+        turn.start < o.end
+    )
+    .toSorted((a, b) => a.start - b.start);
+  const spans = nonOverlappingSpans(turn.start, turn.end, others);
+  if (spans.length === 0) {
+    return null;
+  }
+  const turnWords = words.filter(
+    (w) =>
+      w.start >= turn.start &&
+      w.start < turn.end &&
+      (w.speakerId === null || w.speakerId === turn.speakerId)
+  );
+  let best: [number, number] | null = null;
+  let bestSamples = 0;
+  for (const span of spans) {
+    const candidate = cleanSpanRange(
+      span,
+      [turn.start, turn.end],
+      turnWords,
+      others.length > 0
+    );
+    const samples = candidate
+      ? identitySampleCount(candidate[0], candidate[1])
+      : 0;
+    if (candidate && samples >= minSamples && samples > bestSamples) {
+      best = candidate;
+      bestSamples = samples;
+    }
+  }
+  return best;
 }
 
 /**
