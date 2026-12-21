@@ -114,7 +114,7 @@ export async function readExternalPilot(
     asc
   );
   const builds = page
-    .extend({ data: z.array(item.passthrough()) })
+    .extend({ data: z.array(item.loose()) })
     .parse(
       await read(
         "builds",
