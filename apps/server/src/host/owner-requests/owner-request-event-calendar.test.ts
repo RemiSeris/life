@@ -132,7 +132,12 @@ test("Undo refuses an event of another card or not Life's, removing nothing", as
   );
   expect(
     refused.map((r) => r.status === "rejected" && r.reason.message)
-  ).toEqual(new Array(3).fill("the calendar event is not the one Life wrote"));
+  ).toEqual(
+    Array.from(
+      { length: 3 },
+      () => "the calendar event is not the one Life wrote"
+    )
+  );
   expect(removed).toEqual([]);
   opened.mockRestore();
 });
@@ -147,7 +152,10 @@ test("Undo refuses a line missing its calendar, account or event id", async () =
   expect(
     refused.map((r) => r.status === "rejected" && r.reason.message)
   ).toEqual(
-    new Array(3).fill("Not done: Life doesn't know which calendar holds it.")
+    Array.from(
+      { length: 3 },
+      () => "Not done: Life doesn't know which calendar holds it."
+    )
   );
   expect(opened).not.toHaveBeenCalled();
   opened.mockRestore();

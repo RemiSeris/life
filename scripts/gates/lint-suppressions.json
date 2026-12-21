@@ -6203,9 +6203,6 @@
     "typescript/no-unnecessary-condition": {
       "count": 1
     },
-    "typescript/no-unsafe-assignment": {
-      "count": 1
-    },
     "typescript/no-unsafe-type-assertion": {
       "count": 3
     },
@@ -6850,17 +6847,11 @@
     }
   },
   "apps/server/src/memory/reads/person-now.test.ts": {
-    "typescript/no-unsafe-assignment": {
-      "count": 1
-    },
     "typescript/no-unsafe-type-assertion": {
       "count": 19
     },
     "typescript/strict-boolean-expressions": {
       "count": 2
-    },
-    "unicorn/no-array-fill-with-reference-type": {
-      "count": 1
     }
   },
   "apps/server/src/memory/reads/person-now.ts": {
@@ -7930,9 +7921,6 @@
   "apps/server/src/personal/histories.test.ts": {
     "typescript/no-unsafe-type-assertion": {
       "count": 5
-    },
-    "unicorn/no-array-fill-with-reference-type": {
-      "count": 1
     }
   },
   "apps/server/src/personal/histories.ts": {
@@ -10667,9 +10655,6 @@
       "count": 1
     },
     "typescript/strict-boolean-expressions": {
-      "count": 1
-    },
-    "unicorn/no-array-fill-with-reference-type": {
       "count": 1
     },
     "unicorn/require-post-message-target-origin": {
