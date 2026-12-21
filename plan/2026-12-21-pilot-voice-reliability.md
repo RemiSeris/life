@@ -1,4 +1,4 @@
-# From pendant speech to a verifiable result [IMPLEMENTING]
+# From pendant speech to a verifiable result [REVIEWING]
 
 Created: 2026-12-21
 Updated: 2026-12-21
@@ -36,8 +36,8 @@ Sanitized observations from five screens. Displayed answers are evidence of what
 - [x] Investigate · Trace voice, execution, in-app follow-up, reminders, calendar alerts, diagnostics and the pendant against shipped and development code.
 - [x] Plan · Reconcile overlapping work, priorities, prerequisites, risks and regression checks.
 - [x] Review · One independent Opus 5.5 review of the systemic diagnosis, authority and end-to-end checks.
-- [ ] Implement · Carry out the reviewed changes in parallel by consumer, with synthetic regression checks.
-- [ ] Land · Independently review and land the changes on main.
+- [x] Implement · Carry out the reviewed changes in parallel by consumer, with synthetic regression checks.
+- [x] Land · Independently review and land the changes on main.
 - [ ] Verify · Use intent-verifier on the delivered commits with the exact owner grid plus firmware. Report missing live proof separately.
 
 ## What broke across features
@@ -112,3 +112,11 @@ One independent Opus 5.5 review of 08a2997585 called for reshaping the plan. It 
 Two further synthetic tests per path used the existing handed work fixture in both privacy modes. Three create calls using one quote returned one Matter and two already-open results. A single goal containing all three details reached the correct worker via the forwarded ask and read_matter as data in both modes (18 assertions). Another assignment running first had to yield. No new field or key is needed. A timed assignment survived reopening the store, did nothing early and produced one result and one queued push at the simulated deadline when the fake worker reported it (22 assertions). Neither test establishes real model choice or notification delivery.
 
 The verification order is findings 02 through 11, 13, 14, 12, 15, 16, plus 01 separately. Use the original private grid verbatim at verification. Keep personal details out of the repository. No permission to use personal recordings, enable unverified speech or change send rules.
+
+## Outcome
+
+Six changes reached main. The pendant explains the firmware limit and distinguishes live reception from queued audio (#4271). Ask Life carries the subject of several requests under one goal and requires evidence for claims (#4275). The thread reports interruptions and assignment activity (#4276). Split greetings, speaker refusals and local diagnostic evidence share the wake identifier with the listening UI (#4278). Reminder and calendar results reflect the selected service and the actual write (#4280). Continue and a fresh session get confirmed changes, including a confirmation without the contents of each memory save (#4282).
+
+A further report showed failures on ordinary chat and Continue while an AI account showed signed in. The shipped host uses one line for several run failures. The phone separately reports an unreachable computer. The account list checks sign-in, not whether a model answered. The local turn failure is not a developer run-error event. Without host evidence the original cause remains unknown. No extra data leaves the computer.
+
+On the combined tree, 223 synthetic host checks passed across 13 files, including marked wake endings and the parallel listening work. Prompt exercises used fictional inputs. The earlier prompt also passed the small comparison, so the results do not measure a reliability gain. One broader settings snapshot differed outside this work. Changed-file lint flagged existing nullable checks in the wire file. Phone presentation tests and Swift parsing are partial evidence. Speaker recognition and transcription accuracy on real audio, device layout, live alarms, native Windows behavior and delivery to the affected installation remain unverified. No speaker threshold changed. No old task was replayed.
