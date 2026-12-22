@@ -1,4 +1,5 @@
 import FieldDictation
+import Glance
 import LifeCache
 import LifeActions
 import LifeMessaging
@@ -340,6 +341,20 @@ final class LifeStore {
         }
     }
 
+    /// The recent wake still waiting for its entry, of this pairing only: forgotten once sent, cancelled, answered or ended.
+    func pendingSpokenWake() -> Date? {
+        guard let endpoint = tokens.load()?.endpoint else { return nil }
+        return ThreadNotificationCache.readPendingWake(
+            origin: endpoint.origin, clientID: endpoint.clientID, from: AppGroup.defaults, now: now())?.at
+    }
+
+    /// Shows a wake an earlier run of the app heard, without its sound: he heard it then. Its first words went with that
+    /// run and live words come back only from a "Hey Life" on, so he can send nothing cut short: the recording answers.
+    func takeUpSpokenWake(_ wake: Date) {
+        HeyLifeCue.markPlayed(askID: HeyLifeState.id(wakeStart: wake), kind: .wake)
+        thread.noteSpokenWake(start: wake, end: wake)
+    }
+
     /// Synchronously adopts any `NotificationService`-cached exchange for `pushId` (0 ms handoff before network refresh),
     /// or restores a recent pending spoken wake on a local "Life is listening…" tap.
     func prepareThreadForNotificationTap(pushId: String?, entryId: Int?, calendar: Calendar) {
@@ -353,12 +368,8 @@ final class LifeStore {
                 entries: cached.entries, matchedEntryId: cached.matchedEntryId ?? entryId, calendar: calendar)
             return
         }
-        if pushId == nil, entryId == nil,
-            let wake = ThreadNotificationCache.readPendingWake(
-                origin: endpoint.origin, clientID: endpoint.clientID,
-                from: AppGroup.defaults, now: now())
-        {
-            thread.noteSpokenWake(start: wake.at, end: wake.at)
+        if pushId == nil, entryId == nil, let wake = pendingSpokenWake() {
+            takeUpSpokenWake(wake)
             thread.scroll.go(.bottom)
         }
     }

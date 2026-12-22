@@ -292,6 +292,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 if let life, life.isPaired { await life.thread.keepWarm() }
             }
         }
+        // iOS closed Life mid-ask and its Live Activity still waits: the thread and the composer take the ask up too.
+        if let wake = life.pendingSpokenWake(), heyLifeOutside.isWaiting(for: wake) {
+            life.takeUpSpokenWake(wake)
+        }
         capture.onLiveWordsLost = { [weak self] reason in self?.life.thread.interruptSpokenWake(reason) }
         sync.onUploadsFailing = { [weak self] sentThrough, since in
             self?.life.thread.uploadsFailing(sentThrough: sentThrough, since: since)

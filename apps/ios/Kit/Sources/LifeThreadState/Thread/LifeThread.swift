@@ -178,7 +178,7 @@ public final class LifeThread {
             {
                 invalidateTimeline()
             }
-            if was != nil, isNow == nil { onSpokenWakeSettled?() }
+            if let was, was.id != isNow?.id { onSpokenWakeSettled?() }
             if oldValue.shown != heyLife.shown { onHeyLifeChange?(heyLife.shown) }
             if hasNewSpokenAnswer(since: oldValue.shown) { answersBegun += 1 }
             scheduleHeyLifeChange()
@@ -205,7 +205,7 @@ public final class LifeThread {
     private static func beforeEntry(_ ask: HeyLifeState) -> HeyLifeState? { ask.isBeforeEntry ? ask : nil }
     /// Life's join gap for a spoken ask (`askJoinGapMs` on its thread read): speech within it joins the same ask.
     public var askJoinGap: TimeInterval = 15
-    /// The newest ask no longer waits on its entry: its entry landed or it ended.
+    /// The newest ask no longer waits to be picked up after a relaunch: he sent or cancelled it, its entry landed or it ended.
     @ObservationIgnored public var onSpokenWakeSettled: (() -> Void)?
     /// A new entry that could be the waiting ask's but carries no wake start: counts wakes Life never matched.
     @ObservationIgnored public var traceHeyLife: (([String: String]) -> Void)?
@@ -941,6 +941,8 @@ public final class LifeThread {
         if wakeStart == nil { asksSent += 1 }
         scroll.go(.pin(entry.id))
         save()
+        // Speech past the sent words keeps the ask listening, so its state alone can't say he sent it.
+        if wakeStart != nil { onSpokenWakeSettled?() }
         let pairing = currentPairing
         Task { await deliver(entry.id, screen: screen, in: pairing) }
         return entry.id
