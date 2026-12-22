@@ -1,0 +1,353 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { repoFiles } from "@life/server/src/core/git";
+import { PI_FLASH } from "@life/server/src/core/model-selection";
+import { LIFE_CODE_DIR } from "@life/server/src/core/paths";
+import { readSettings, Settings } from "@life/server/src/core/settings";
+import {
+  HOST_UPDATE_PHASES,
+  readHostUpdateStatus,
+} from "@life/server/src/host/status/host-update-status";
+import {
+  MEMORY_STORE_VERSION,
+  openMemoryStore,
+} from "@life/server/src/memory/index/memory-store";
+import { convertedFileOf } from "@life/server/src/memory/ledger/convert-instructions-v2";
+import { OwnerInstruction } from "@life/server/src/memory/ledger/instructions";
+import { SubmittedRequestEvent } from "@life/server/src/memory/owner-requests/submitted-request-events";
+import { readUserVersion } from "@life/server/src/memory/store/projection";
+import { openStore } from "@life/server/src/sources/voice-server/voice-store";
+import { ROWS } from "@life/server/src/test-data/stored-record-schemas";
+import { z } from "zod";
+
+import { rollbackInputs } from "../packaging/rollback-shape";
+import { testWorkspace } from "../shared/test-workspace";
+
+// Strict, unhobbled, unified data-shape migration gate (.claude/rules/memory.md, "Changing stored data?"):
+// - Category A (additive .optional() fields): frozen shipped fixtures still parse strictly -> passes with zero ceremony.
+// - Category B (derived SQLite user_version bumps): stale stores auto-rebuild cleanly -> passes with zero ceremony.
+// - Category C/D (breaking durable-shape changes without a forward migration step): fails loudly with one unified directive.
+
+const FIXTURE_DIR = join(LIFE_CODE_DIR, "fixtures/migrations/v0.14");
+
+const FrozenRecordsFixture = z.object({
+  generation: z.string(),
+  instructionsV1: z.array(z.record(z.string(), z.unknown())),
+  ownerRequestsPreVisual: z.array(z.record(z.string(), z.unknown())),
+  records: z.record(z.string(), z.unknown()),
+  settings: z.object({
+    current: z.record(z.string(), z.unknown()),
+    legacyFlashOpenRouter: z.record(z.string(), z.unknown()),
+    withOptionalFields: z.record(z.string(), z.unknown()),
+  }),
+});
+
+const FrozenHostUpdateFixture = z.object({
+  closedPhases: z.array(z.string()),
+  generation: z.string(),
+  statuses: z.array(z.record(z.string(), z.unknown())),
+});
+
+const DIRECTIVE =
+  'Follow .claude/rules/memory.md ("Changing stored data? (Unified 5-category flow)"): keep additive fields optional (Category A), or add an ordered forward migration step in the store owner module with backup + parity test (Category C/D) instead of editing frozen shipped fixtures.';
+
+const breakingShapeMessage = (store: string, detail: string) =>
+  `Breaking durable-shape change detected on ${store} (${detail}). ${DIRECTIVE}`;
+
+const checkFrozenRecord = (
+  name: string,
+  schema: z.ZodType,
+  sample: unknown
+): string | undefined => {
+  const parsed = schema.safeParse(sample);
+  return parsed.success
+    ? undefined
+    : breakingShapeMessage(name, parsed.error.issues[0]?.message ?? "invalid");
+};
+
+const missingRollbackInputsOf = (
+  durablePaths: readonly string[],
+  covered: ReadonlySet<string>
+): string[] => durablePaths.filter((p) => !covered.has(p));
+
+describe("unified data-migration gate (strict + unhobbled)", () => {
+  test("every durable schema and migration file is covered by rollback-shape.ts", () => {
+    const covered = new Set(rollbackInputs(LIFE_CODE_DIR));
+    const recordFiles = repoFiles(
+      LIFE_CODE_DIR,
+      ["apps/server/src/records"],
+      [".ts"]
+    ).filter((f) => !f.endsWith(".test.ts"));
+    const requiredDurable = [
+      ...recordFiles,
+      "apps/server/src/core/settings.ts",
+      "apps/server/src/agent-service-reads/agent-service-schema.ts",
+      "apps/server/src/agent-service-reads/agent-service-shape.ts",
+      "apps/server/src/agent-service/store/store-step.ts",
+      "apps/server/src/memory/ledger/convert-instructions-v2.ts",
+      "apps/server/src/memory/ledger/instructions.ts",
+      "apps/server/src/memory/owner-requests/submitted-request-events.ts",
+      "apps/server/src/memory/units/told-life.ts",
+      "apps/server/src/memory/index/memory-store.ts",
+      "apps/server/src/memory/matters/matter-index-schema.ts",
+      "apps/server/src/memory/store/projection.ts",
+      "apps/server/src/sources/voice-server/voice-store.ts",
+      "apps/server/src/sources/archive/archive-store.ts",
+    ];
+    const missing = missingRollbackInputsOf(requiredDurable, covered);
+    expect(
+      missing,
+      missing.length > 0
+        ? breakingShapeMessage(
+            missing.join(", "),
+            "missing from scripts/packaging/rollback-shape.ts"
+          )
+        : undefined
+    ).toStrictEqual([]);
+
+    // Mutation self-test: removing an actual required converter or adding an uncovered durable schema is caught.
+    const withoutConverter = new Set(covered);
+    withoutConverter.delete(
+      "apps/server/src/memory/ledger/convert-instructions-v2.ts"
+    );
+    expect(
+      missingRollbackInputsOf(requiredDurable, withoutConverter)
+    ).toStrictEqual([
+      "apps/server/src/memory/ledger/convert-instructions-v2.ts",
+    ]);
+    expect(
+      missingRollbackInputsOf(["apps/server/src/records/new-store.ts"], covered)
+    ).toStrictEqual(["apps/server/src/records/new-store.ts"]);
+  });
+
+  test("frozen v0.14 records parse strictly or upgrade cleanly through their forward converters", () => {
+    const fixture = FrozenRecordsFixture.parse(
+      JSON.parse(readFileSync(join(FIXTURE_DIR, "records.json"), "utf8"))
+    );
+    const schemaByName = new Map(ROWS.map((r) => [r.name, r.schema]));
+
+    // Every frozen v0.14 record must remain parseable (Category A passes silently; breaking Category C/D fails loudly).
+    const failures: string[] = [];
+    for (const [name, sample] of Object.entries(fixture.records)) {
+      const schema = schemaByName.get(name);
+      if (!schema) {
+        failures.push(
+          breakingShapeMessage(
+            name,
+            "schema removed from stored-record-schemas.ts without retiring its frozen generation"
+          )
+        );
+        continue;
+      }
+      const problem = checkFrozenRecord(`v0.14:${name}`, schema, sample);
+      if (problem !== undefined) {
+        failures.push(problem);
+      }
+    }
+    expect(failures).toStrictEqual([]);
+
+    // Pre-Ask.visual owner request lines (v0.14) parse strictly under current SubmittedRequestEvent.
+    for (const line of fixture.ownerRequestsPreVisual) {
+      const problem = checkFrozenRecord(
+        "v0.14:requests-for-owner.jsonl",
+        SubmittedRequestEvent,
+        line
+      );
+      expect(problem).toBeUndefined();
+    }
+
+    // Frozen v0.14 instructions v1 lines convert cleanly to strict v2 OwnerInstruction lines.
+    const v1Jsonl = `${fixture.instructionsV1.map((l) => JSON.stringify(l)).join("\n")}\n`;
+    const converted = convertedFileOf(v1Jsonl);
+    expect(converted.changed).toBe(fixture.instructionsV1.length);
+    for (const raw of converted.text.trim().split("\n")) {
+      expect(OwnerInstruction.safeParse(JSON.parse(raw)).success).toBe(true);
+    }
+
+    // Frozen v0.14 settings (current, full optional-fields coverage across all 36 v0.14 keys, + legacy Flash OpenRouter) parse/convert strictly.
+    expect(
+      checkFrozenRecord(
+        "v0.14:settings.json",
+        Settings,
+        fixture.settings.current
+      )
+    ).toBeUndefined();
+    expect(
+      checkFrozenRecord(
+        "v0.14:settings.json(optional)",
+        Settings,
+        fixture.settings.withOptionalFields
+      )
+    ).toBeUndefined();
+    // Every top-level key shipped in v0.14 is represented in `withOptionalFields` (future additive optional keys remain zero-ceremony).
+    const coveredSettingsKeys = new Set(
+      Object.keys(fixture.settings.withOptionalFields)
+    );
+    expect(coveredSettingsKeys.size).toBeGreaterThanOrEqual(36);
+    const omittedProblems = Object.keys(Settings.shape)
+      .filter((key) => coveredSettingsKeys.has(key))
+      .map((shippedKey) => {
+        const omitted = Settings.omit({ [shippedKey]: true } as Record<
+          string,
+          true
+        >);
+        return {
+          problem: checkFrozenRecord(
+            `v0.14:settings.json(omit:${shippedKey})`,
+            omitted,
+            fixture.settings.withOptionalFields
+          ),
+          shippedKey,
+        };
+      })
+      .filter(
+        ({ problem }) =>
+          !(
+            problem?.includes("Breaking durable-shape change detected") ?? false
+          )
+      );
+    expect(omittedProblems).toStrictEqual([]);
+    // Category A (additive .optional() field) passes automatically with zero ceremony.
+    const additiveSettings = Settings.extend({
+      futureOptionalFlag: z.boolean().optional(),
+    });
+    expect(
+      checkFrozenRecord(
+        "v0.14:settings.json(additive)",
+        additiveSettings,
+        fixture.settings.withOptionalFields
+      )
+    ).toBeUndefined();
+    // Explicit regression checks for `budget` and `updateChecks` removal.
+    for (const removed of [
+      Settings.omit({ budget: true }),
+      Settings.omit({ updateChecks: true }),
+    ]) {
+      const removedProblem = checkFrozenRecord(
+        "v0.14:settings.json(optional)",
+        removed,
+        fixture.settings.withOptionalFields
+      );
+      expect(removedProblem).toContain(
+        "Breaking durable-shape change detected"
+      );
+      expect(removedProblem).toContain(".claude/rules/memory.md");
+    }
+    using dir = testWorkspace();
+    const legacyPath = join(dir.path, "settings.json");
+    writeFileSync(
+      legacyPath,
+      JSON.stringify(fixture.settings.legacyFlashOpenRouter, null, 2)
+    );
+    const convertedSettings = readSettings(legacyPath);
+    expect(convertedSettings.openrouter).toBeUndefined();
+    expect(convertedSettings.agentService?.defaultSelection?.model).toBe(
+      PI_FLASH
+    );
+
+    // Mutation self-test: tightening or renaming a field on a strict schema immediately trips the gate with DIRECTIVE.
+    const tightened = z
+      .object({
+        from: z.string(),
+        renamedTimezone: z.string(),
+        schemaVersion: z.literal(1),
+      })
+      .strict();
+    const mutatedProblem = checkFrozenRecord(
+      "v0.14:Zone",
+      tightened,
+      fixture.records.Zone
+    );
+    expect(mutatedProblem).toContain("Breaking durable-shape change detected");
+    expect(mutatedProblem).toContain(".claude/rules/memory.md");
+  });
+
+  test("frozen v0.14 watch/voice.sqlite v1 refolds cleanly while preserving Life-owned seen_at and marks", () => {
+    using dir = testWorkspace();
+    const voicePath = join(dir.path, "voice.sqlite");
+    const seed = new Database(voicePath);
+    seed.run(readFileSync(join(FIXTURE_DIR, "watch-voice-v1.sql"), "utf8"));
+    seed.close();
+
+    const { db } = openStore(dir.path);
+    try {
+      expect(
+        db
+          .query<{ seen_at: string }, []>(
+            "select seen_at from refold_turn_seen where job_id = 'job_made_up_1' and turn_index = 0"
+          )
+          .get()?.seen_at
+      ).toBe("2026-10-09T10:00:15.000Z");
+      expect(
+        db
+          .query<{ refs: string }, []>(
+            "select refs from marks where job_id = 'job_made_up_1' and turn_index = 0"
+          )
+          .get()?.refs
+      ).toBe('["ask:made-up-1"]');
+    } finally {
+      db.close();
+    }
+  });
+
+  test("stale derived index.sqlite (old PRAGMA user_version) auto-rebuilds cleanly to MEMORY_STORE_VERSION", () => {
+    using dir = testWorkspace();
+    const indexPath = join(dir.path, "index.sqlite");
+    const stale = new Database(indexPath);
+    stale.run("create table legacy_table (id text primary key)");
+    stale.run("pragma user_version = 1");
+    stale.close();
+
+    const { db, rebuilt } = openMemoryStore(indexPath);
+    try {
+      expect(rebuilt).toBe(true);
+      expect(readUserVersion(db)).toBe(MEMORY_STORE_VERSION);
+      expect(
+        db
+          .query<{ name: string }, []>(
+            "select name from sqlite_master where type = 'table' and name = 'legacy_table'"
+          )
+          .get()
+      ).toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  test("shipped v0.14 /host-update payloads remain readable and keep the closed v0.14 phase set", () => {
+    const fixture = FrozenHostUpdateFixture.parse(
+      JSON.parse(readFileSync(join(FIXTURE_DIR, "host-update.json"), "utf8"))
+    );
+    const closed = new Set(fixture.closedPhases);
+    // Current production phase enum must match the closed v0.14 set exactly (never expand phase; use optional refinement fields).
+    expect([...HOST_UPDATE_PHASES].sort()).toStrictEqual(
+      [...fixture.closedPhases].sort()
+    );
+    // Mutation self-test: expanding the closed phase set with `"migrating"` fails immediately.
+    expect([...HOST_UPDATE_PHASES, "migrating"].sort()).not.toStrictEqual(
+      [...fixture.closedPhases].sort()
+    );
+
+    using dir = testWorkspace();
+    const statusPath = join(dir.path, "status.json");
+    const exercised = new Set<string>();
+    for (const sample of fixture.statuses) {
+      writeFileSync(statusPath, JSON.stringify(sample));
+      const read = readHostUpdateStatus(dir.path, 1_797_948_005_000);
+      expect(
+        read,
+        `v0.14 /host-update sample ${JSON.stringify(sample)}`
+      ).toBeDefined();
+      const phase = read?.status.phase ?? "";
+      expect(closed.has(phase)).toBe(true);
+      exercised.add(phase);
+    }
+    // Every closed phase must be exercised by a frozen sample.
+    expect([...exercised].sort()).toStrictEqual(
+      [...fixture.closedPhases].sort()
+    );
+  });
+});
