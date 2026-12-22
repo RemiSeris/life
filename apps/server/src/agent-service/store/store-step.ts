@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 
 import {
   hasTable,
@@ -11,10 +11,10 @@ import { clock } from "../../core/clock";
 import { log } from "../../core/log";
 import { errorOf } from "../../core/log-line";
 import { AGENT_SERVICE_STORE, LIFE_STATE_DIR } from "../../core/paths";
-import { isAppState } from "../../core/platform";
-import { backUpDb, openWritable } from "../../core/sqlite";
+import { isAppState, isPathInAppState } from "../../core/platform";
+import { backUpDb, openReadOnly, openWritable } from "../../core/sqlite";
 import { RETIRED_RUNTIMES } from "../runtimes/contract";
-import { writing } from "./agent-service-writes";
+import { openAgentServiceStore, writing } from "./agent-service-writes";
 
 // The agent service's store steps (.claude/rules/memory.md): post-v8 schema changes append one numbered step
 // here and bump `STORE_VERSION`. Pre-v8 stores are never auto-migrated at startup: `openAgentServiceStore` refuses
@@ -384,4 +384,107 @@ export function runStoreSteps(
   } finally {
     db.close();
   }
+}
+
+/**
+ * Explicit migration-only entry point for `agent-service.sqlite` (invoked by `life agent-service migrate` during
+ * host startup admission and staged backup restore). Unlike `runStoreSteps`, explicitly refuses unsupported pre-epoch
+ * or future store versions and verifies final `openAgentServiceStore()` + `integrity_check` parity before returning.
+ */
+export function migrateAgentServiceStore(
+  path = AGENT_SERVICE_STORE,
+  state = LIFE_STATE_DIR,
+  options: {
+    baseVersion?: number;
+    staged?: boolean;
+    steps?: readonly StoreStep[];
+  } = {}
+): { fromVersion: number; migrated: boolean; version: number } {
+  const steps = options.steps ?? STORE_STEPS;
+  const baseVersion = options.baseVersion ?? STORE_VERSION - steps.length;
+  if (!existsSync(path)) {
+    return {
+      fromVersion: STORE_VERSION,
+      migrated: false,
+      version: STORE_VERSION,
+    };
+  }
+  // Validate canonical database destination BEFORE opening writable, regardless of --staged or --state flags.
+  const isProtectedLiveStore =
+    isPathInAppState(path) || (options.staged !== true && isAppState(state));
+  const inspect = openReadOnly(path);
+  let fromVersion: number;
+  try {
+    fromVersion = storeVersionOf(inspect);
+  } finally {
+    inspect.close();
+  }
+  if (isProtectedLiveStore) {
+    if (fromVersion !== STORE_VERSION) {
+      throw new Error(
+        `agent-service store is at v${fromVersion}: only Life.app converts its own state`
+      );
+    }
+    return { fromVersion, migrated: false, version: STORE_VERSION };
+  }
+  if (fromVersion < baseVersion) {
+    throw new Error(
+      `${options.staged === true ? "Unsupported restored service store: " : ""}Unsupported agent-service store version ${fromVersion} (minimum supported: ${baseVersion})`
+    );
+  }
+  if (fromVersion > STORE_VERSION) {
+    throw new Error(
+      `${options.staged === true ? "Unsupported restored service store: " : ""}Newer agent-service store version ${fromVersion} (this Life supports ${STORE_VERSION})`
+    );
+  }
+  if (fromVersion < STORE_VERSION) {
+    runStoreSteps(
+      path,
+      options.staged === true ? "" : state,
+      steps,
+      baseVersion
+    );
+  }
+  // Explicitly verify final schema + integrity parity via the real production opener.
+  let verified: Database;
+  try {
+    verified = openAgentServiceStore(path);
+  } catch (error: unknown) {
+    if (options.staged === true) {
+      throw new Error(
+        `Unsupported restored service store: ${errorOf(error).error}`,
+        { cause: error }
+      );
+    }
+    throw error;
+  }
+  try {
+    const integrity = verified
+      .query("pragma integrity_check")
+      .values()
+      .flat()
+      .join(",");
+    if (integrity !== "ok") {
+      throw new Error(
+        `agent-service store integrity check failed: ${integrity}`
+      );
+    }
+    if (options.staged === true) {
+      // Checkpoint and leave staged restore DBs in rollback-journal mode so no -wal/-shm side files remain.
+      verified.run("pragma query_only = 0");
+      verified.run("pragma wal_checkpoint(TRUNCATE)");
+      verified.run("pragma journal_mode = delete");
+    }
+  } finally {
+    verified.close();
+  }
+  if (options.staged === true) {
+    rmSync(`${path}-wal`, { force: true });
+    rmSync(`${path}-shm`, { force: true });
+  }
+  return {
+    fromVersion,
+    migrated: fromVersion !== STORE_VERSION,
+    version: STORE_VERSION,
+  };
 }

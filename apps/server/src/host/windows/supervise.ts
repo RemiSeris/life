@@ -38,6 +38,7 @@ import { openComputerHandoffAction } from "../setup/open-computer-handoff";
 import type { SetupReporter, SupervisorStage } from "../setup/setup-reporting";
 import { createSetupReporter } from "../setup/setup-reporting";
 import { appAnswer } from "../status/app-answer";
+import { runStartupAdmission } from "../status/startup-admission";
 import { publishLinkFailure } from "../status/whatsapp-link-health";
 import {
   onLines,
@@ -495,12 +496,19 @@ export async function superviseCommand(): Promise<number> {
   reporter = createSetupReporter();
   reached("started");
   let reconcileOnMutate = () => undefined;
+  let isSetupAdmitted = () => false;
   // Setup's page, on a port of the system's choosing, its key in the address's fragment.
   publishLinkFailure(undefined);
   const whatsapp = whatsappLive(enableWhatsapp);
   let page: ReturnType<typeof serveSetup> | undefined;
   try {
-    page = serveSetup(runHelper, () => reconcileOnMutate(), reporter, whatsapp);
+    page = serveSetup(
+      runHelper,
+      () => reconcileOnMutate(),
+      reporter,
+      whatsapp,
+      () => isSetupAdmitted()
+    );
     writeFileSync(SETUP_PAGE_FILE, page.url);
     reached("page_served");
   } catch (error) {
@@ -509,16 +517,18 @@ export async function superviseCommand(): Promise<number> {
     return 1;
   }
 
-  // Open setup right away from minimal local state without blocking on full integration/CLI reconciliation.
+  // Open setup from minimal local state only after startup admission completes so unmigrated settings never fail reads.
   const initialSetup = startupSetupOpenerOf({
     onError: failedAt("open_page"),
     onOpened: () => reached("open_page"),
     open: (step) => page.open(step),
     readState: readStartupSetupState,
   });
-  void initialSetup.attemptInitial();
 
   const supervisor = supervisorOf({
+    admit: async () => {
+      await runStartupAdmission();
+    },
     app: () => Promise.resolve(appAnswer()),
     applyOpenAtLogin: (on) => {
       const result = on ? writeRunKey() : removeRunKey();
@@ -568,6 +578,7 @@ export async function superviseCommand(): Promise<number> {
   reconcileOnMutate = () => {
     supervisor.reconcile().catch(failedAt("reconcile"));
   };
+  isSetupAdmitted = () => supervisor.isAdmitted();
 
   const tray = Bun.spawn(
     [

@@ -9,6 +9,7 @@ import { serve } from "./http/server";
 import type { ServeOptions, ServedGateway } from "./http/server";
 import { forgetSignInFiles } from "./owner-requests/sign-in-by-his-word";
 import { readRunning, untilNewCode } from "./processes/running-code";
+import { runStartupAdmission } from "./status/startup-admission";
 import { supervisedJob } from "./watcher/job-status";
 
 // `bun life gateway` (kept running by the app): Life's path in for the phone, Claude, ChatGPT and the app — the connector, the Mac link, the voice server's
@@ -44,13 +45,28 @@ export async function bootGateway(
   options?: ServeOptions,
   probe: () => Promise<string[]> = checks
 ): Promise<ServedGateway | undefined> {
-  const served = serve(options);
+  let actionsProbed = false;
+  let actionsPromise: Promise<void> | undefined;
+  const runActionsOnce = () => {
+    if (actionsProbed) {
+      return;
+    }
+    actionsProbed = true;
+    actionsPromise = sayActions(onEvent, probe);
+  };
+  const served = serve({
+    ...options,
+    onPromoted: () => {
+      options?.onPromoted?.();
+      runActionsOnce();
+    },
+  });
   if (!served) {
     return undefined;
   }
   const promoted = await served.promoted;
   if (promoted) {
-    await sayActions(onEvent, probe);
+    await actionsPromise;
   }
   return served;
 }
@@ -73,6 +89,10 @@ const startGateway = supervisedJob({
   every: 5000,
   name: "gateway.start",
   run: async (onEvent: (event: GatewayEvent) => void) => {
-    await bootGateway(onEvent);
+    await bootGateway(onEvent, {
+      beforePromote: async () => {
+        await runStartupAdmission();
+      },
+    });
   },
 });
