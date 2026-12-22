@@ -13,6 +13,8 @@ import Sparkle
     private(set) var remote: Transaction?
     var candidate: Transaction?
     var size: UInt64 = 0
+    var downloadedBytes: Int = 0
+    var expectedBytes: Int?
     var ready = false
 
     init(root: URL = Files.root) {
@@ -54,12 +56,24 @@ import Sparkle
         if remote != nil { fail() }
     }
 
-    func offer(target: String, notes: String?, eligible: Bool, reply: @escaping (SPUUserUpdateChoice) -> Void) -> UUID {
+    func offer(
+        target: String,
+        notes: String?,
+        eligible: Bool,
+        targetProtocolRange: String? = nil,
+        targetPhoneProtocolRange: String? = nil,
+        reply: @escaping (SPUUserUpdateChoice) -> Void
+    ) -> UUID {
         let old = answer
         generation = UUID(); answer = reply
+        downloadedBytes = 0; expectedBytes = nil
         status = UpdateStatus(
             current: status.current, phase: eligible ? "available" : "desktop", target: target,
-            notes: notes.map { String(decoding: $0.utf16.prefix(1999), as: UTF16.self) })
+            notes: notes.map { String(decoding: $0.utf16.prefix(1999), as: UTF16.self) },
+            targetProtocolRange: targetProtocolRange,
+            targetPhoneProtocolRange: targetPhoneProtocolRange,
+            capabilities: eligible ? ["check", "skip"] : ["check"],
+            lastCheckedAt: Files.now)
         if eligible { rotate() }
         publish()
         old?(.dismiss)
@@ -93,7 +107,16 @@ import Sparkle
     }
 
     func begin(_ tx: Transaction) {
-        remote = tx; status.phase = "waiting"; publish()
+        remote = tx
+        downloadedBytes = 0
+        expectedBytes = nil
+        status.attemptId = tx.id.uuidString.lowercased()
+        status.startedAt = Files.now
+        status.stage = "preparing"
+        status.stageAt = Files.now
+        status.capabilities = ["check"]
+        status.phase = "waiting"
+        publish()
     }
 
     func fail() {
@@ -104,7 +127,8 @@ import Sparkle
                 HelperRead.log(error)
             }
         }
-        status.phase = "failed"; status.offerId = nil; publish()
+        status.phase = "failed"; status.stage = nil; status.progress = nil
+        status.offerId = nil; status.capabilities = ["check"]; publish()
     }
 
     func reset() {

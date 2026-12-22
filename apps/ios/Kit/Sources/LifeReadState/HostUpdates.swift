@@ -3,29 +3,65 @@ import LifeTransport
 import LifeWire
 import Observation
 
-/// Only a version expectation survives launch. There is no stored command to replay.
+/// Only a version expectation and last confirmed progress survive launch. There is no stored command to replay.
 @preconcurrency @MainActor @Observable
 public final class HostUpdates {
     public typealias Exchange = @Sendable (PairingTarget, HostUpdate.Decision?) async throws -> HostUpdate.Response
+
+    public enum DisconnectStage: Sendable, Equatable {
+        case connected
+        case phoneOffline
+        case expectedRestart
+        case waiting(elapsedSeconds: Int)
+        case takingLonger(elapsedSeconds: Int)
+        case prolongedSilence(lastContactAt: Date?)
+    }
+
+    public enum ManualCheckState: Sendable, Equatable {
+        case idle
+        case checking
+        case confirmed
+        case unconfirmed
+    }
+
     private struct Attempt: Codable {
         let origin: URL
         let client: String?
         let version: String
         let current: String
         let began: Date
+        var attemptId: String?
+        var lastStage: String?
+        var lastProgress: HostUpdate.Progress?
+        var coordinatedTwoDevice: Bool?
+    }
+
+    private struct PhoneHandoff: Codable {
+        let origin: URL
+        let client: String?
+        let expectedBuild: String?
+        let openedAt: Date
     }
 
     private let defaults: UserDefaults
     private let key = "life.hostUpdateAttempt"
+    private let handoffKey = "life.hostUpdatePhoneHandoff"
     private var pairing: PairedLife?
     private var attempt: Attempt?
+    private var handoff: PhoneHandoff?
     private var showSuccess = false
+    private var completedWasCoordinated = false
+    private var visitedCompletedVersion: String?
     private var lostSince: Date?
     private var later: (offer: String, until: Date)?
+    public private(set) var lastContactAt: Date?
     public private(set) var phone: PhoneVersionFit?
     public private(set) var status: HostUpdate?
     public private(set) var notice: String?
     public private(set) var sending = false
+    public private(set) var checkingNow = false
+    public private(set) var lastCheckConfirmed = false
+    public private(set) var manualCheckState: ManualCheckState = .idle
     public private(set) var revision = 0
 
     public init(defaults: UserDefaults = .standard) { self.defaults = defaults }
@@ -33,14 +69,21 @@ public final class HostUpdates {
     public func reset() {
         revision += 1
         showSuccess = false
+        completedWasCoordinated = false
+        visitedCompletedVersion = nil
         pairing = nil
         phone = nil
         status = nil
         notice = nil
         lostSince = nil
+        lastContactAt = nil
         later = nil
         sending = false
+        checkingNow = false
+        lastCheckConfirmed = false
+        manualCheckState = .idle
         clearAttempt()
+        clearHandoff()
     }
 
     private func clearAttempt() {
@@ -48,30 +91,166 @@ public final class HostUpdates {
         defaults.removeObject(forKey: key)
     }
 
-    public var expected: String? { attempt?.version }
-    public var lastVersion: String? { status?.current ?? attempt?.current }
-    public var canChoose: Bool {
-        status?.offer != nil && later == nil && !sending && lostSince == nil && attempt == nil
-    }
-    public var inboxWaitingCount: Int {
-        let computer = showsComputerInInbox && canChoose ? 1 : 0
-        switch phone?.advice {
-        case .updateComputer: return 1
-        case .updatePhone, .newerBuild: return computer + 1
-        case nil: return computer
+    private func persistAttempt(_ value: Attempt) {
+        attempt = value
+        do {
+            defaults.set(try JSONEncoder().encode(value), forKey: key)
+        } catch {
+            defaults.removeObject(forKey: key)
         }
     }
 
+    private func clearHandoff() {
+        handoff = nil
+        defaults.removeObject(forKey: handoffKey)
+    }
+
+    private func persistHandoff(_ value: PhoneHandoff) {
+        handoff = value
+        do {
+            defaults.set(try JSONEncoder().encode(value), forKey: handoffKey)
+        } catch {
+            defaults.removeObject(forKey: handoffKey)
+        }
+    }
+
+    public var expected: String? { attempt?.version }
+    public var lastVersion: String? { status?.current ?? attempt?.current }
+    public var lastKnownStage: String? {
+        if let status {
+            return status.phase == .checking ? status.stage : nil
+        }
+        return attempt?.lastStage
+    }
+    public var lastKnownProgress: HostUpdate.Progress? {
+        if let status {
+            return status.progress
+        }
+        return attempt?.lastProgress
+    }
+    public var deviceLabel: String { status?.platform == .windows ? "PC" : "Mac" }
+    public var handoffOpenedAt: Date? { handoff?.openedAt }
+    public var handoffExpectedBuild: String? { handoff?.expectedBuild }
+
+    /// True ONLY when this iPhone itself needs an update (never `.updateComputer`).
+    public var needsPhoneUpdate: Bool {
+        switch phone?.advice {
+        case .updatePhone, .newerBuild: return true
+        default: return false
+        }
+    }
+
+    /// True when the current flow is Step 2 of 2 after a coordinated computer update completed.
+    public var isTwoDeviceStepTwo: Bool {
+        status?.phase == .updated && needsPhoneUpdate && (completedWasCoordinated || showSuccess)
+    }
+
+    public var canChoose: Bool {
+        status?.offer != nil && later == nil && !sending && lostSince == nil && attempt == nil
+    }
+
+    public var isInProgress: Bool {
+        if attempt != nil || sending { return true }
+        guard let status else { return false }
+        return [.downloading, .waiting, .installing, .checking].contains(status.phase)
+    }
+
+    public var hasComputerUpdateAvailable: Bool {
+        guard let status else { return false }
+        return [.available, .desktop].contains(status.phase) && status.deferred != true
+            && (later == nil || status.offer != later?.offer)
+    }
+
+    public var needsRecoveryAttention: Bool {
+        guard let status else { return false }
+        return [.rolledBack, .failed, .manual].contains(status.phase)
+    }
+
+    public var isConfirmedUpToDate: Bool {
+        guard !isInProgress, !needsRecoveryAttention, manualCheckState != .unconfirmed, phone?.advice == nil else {
+            return false
+        }
+        return status?.phase == .current || status?.phase == .updated
+    }
+
+    public var coordination: UpdateCoordination {
+        UpdateCoordination.resolve(
+            phone: phone,
+            hostStatus: status,
+            hasComputerUpdate: hasComputerUpdateAvailable || canChoose
+        )
+    }
+
+    /// Badge discipline: 1 when any decision or genuine recovery action is required (even if both devices need updating),
+    /// 0 while active progress is running (downloading, restarting, migrating, verifying, waiting) or while disconnected.
+    public var inboxWaitingCount: Int {
+        if isInProgress { return 0 }
+        let computerNeedsAction =
+            lostSince == nil && ((showsComputerInInbox && canChoose) || needsRecoveryAttention)
+        let phoneNeedsAction = phone?.advice != nil
+        return (computerNeedsAction || phoneNeedsAction) ? 1 : 0
+    }
+
     public var showsInInbox: Bool { phone?.advice != nil || showsComputerInInbox }
+
     public var showsComputerInInbox: Bool {
         if attempt != nil || sending { return true }
         guard let status else { return false }
         switch status.phase {
         case .current: return false
-        case .updated: return showSuccess
+        case .updated: return showSuccess && visitedCompletedVersion != status.current
         case .available, .desktop: return status.deferred != true && (later == nil || status.offer != later?.offer)
         default: return true
         }
+    }
+
+    public func disconnectStage(at now: Date = Date(), isPhoneOffline: Bool = false) -> DisconnectStage {
+        if isPhoneOffline { return .phoneOffline }
+        guard let lostSince else { return .connected }
+        let elapsed = max(0, Int(now.timeIntervalSince(lostSince)))
+        if elapsed < 15 { return .expectedRestart }
+        if elapsed < 90 { return .waiting(elapsedSeconds: elapsed) }
+        if elapsed < 600 { return .takingLonger(elapsedSeconds: elapsed) }
+        return .prolongedSilence(lastContactAt: lastContactAt)
+    }
+
+    /// Quiet trailing label for the single Settings -> Updates row.
+    public var trailingSettingsSummary: String {
+        if isInProgress { return "Updating…" }
+        if needsRecoveryAttention { return "Needs attention" }
+        if hasComputerUpdateAvailable || phone?.advice != nil { return "Update available" }
+        if isConfirmedUpToDate { return "Up to date" }
+        return "Check"
+    }
+
+    /// Quietly clears the Inbox completion notice after the owner visits the confirmation screen.
+    public func markCompletedVisited() {
+        if let current = status?.current, status?.phase == .updated {
+            visitedCompletedVersion = current
+            showSuccess = false
+        }
+    }
+
+    /// Persists handoff to TestFlight / App Store across app relaunch so return verifies the installed build honestly.
+    public func markPhoneHandoffOpened(expectedBuild: String?, at now: Date = Date()) {
+        guard let pairing else { return }
+        persistHandoff(
+            PhoneHandoff(
+                origin: pairing.origin, client: pairing.clientID, expectedBuild: expectedBuild, openedAt: now))
+    }
+
+    public func phoneHandoffUnfinished(installedBuild: String?) -> Bool {
+        guard let handoff else { return false }
+        if let expected = handoff.expectedBuild, let installedBuild {
+            let unfinished = installedBuild.compare(expected, options: .numeric) == .orderedAscending
+            if !unfinished { clearHandoff() }
+            return unfinished
+        }
+        if !needsPhoneUpdate {
+            clearHandoff()
+            return false
+        }
+        return true
     }
 
     public func follow(_ life: PairedLife, exchange: Exchange) async {
@@ -85,21 +264,36 @@ public final class HostUpdates {
         }
     }
 
-    func refresh(_ life: PairedLife, at now: Date = Date(), exchange: Exchange) async -> Int {
+    private func loadPersisted(for life: PairedLife) {
+        if let data = defaults.data(forKey: key) {
+            do {
+                let saved: Attempt = try JSONDecoder().decode(Attempt.self, from: data)
+                if saved.origin == life.origin, saved.client == life.clientID {
+                    attempt = saved
+                }
+            } catch {
+                clearAttempt()
+            }
+        }
+        if let data = defaults.data(forKey: handoffKey) {
+            do {
+                let saved: PhoneHandoff = try JSONDecoder().decode(PhoneHandoff.self, from: data)
+                if saved.origin == life.origin, saved.client == life.clientID {
+                    handoff = saved
+                }
+            } catch {
+                clearHandoff()
+            }
+        }
+    }
+
+    @discardableResult
+    public func refresh(_ life: PairedLife, at now: Date = Date(), exchange: Exchange) async -> Int {
         guard !Task.isCancelled, !sending else { return 60 }
         if pairing != life {
             if pairing != nil { reset() }
             pairing = life
-            if let data = defaults.data(forKey: key) {
-                do {
-                    let saved: Attempt = try JSONDecoder().decode(Attempt.self, from: data)
-                    if saved.origin == life.origin, saved.client == life.clientID {
-                        attempt = saved
-                    }
-                } catch {
-                    clearAttempt()
-                }
-            }
+            loadPersisted(for: life)
         }
         let began = revision
         let reply = await send(nil, to: life.target, via: exchange)
@@ -110,10 +304,21 @@ public final class HostUpdates {
         }
         switch reply {
         case .status(let fresh, _):
+            lastContactAt = now
             lostSince = nil
             notice = nil
             showSuccess = fresh.phase == .updated && attempt?.version == fresh.current
+            if showSuccess, attempt?.coordinatedTwoDevice == true {
+                completedWasCoordinated = true
+            }
+            let priorCheckedAt = status?.lastCheckedAt
+            let priorOffer = status?.offer
             status = fresh
+            if manualCheckState == .unconfirmed,
+                (fresh.lastCheckedAt != nil && fresh.lastCheckedAt != priorCheckedAt) || fresh.offer != priorOffer
+            {
+                manualCheckState = .idle
+            }
             if let later {
                 if fresh.deferred != true, fresh.offer == later.offer, now < later.until {
                     notice = "Checking reminder…"
@@ -125,14 +330,22 @@ public final class HostUpdates {
             if let attempt, fresh.offer != nil, now.timeIntervalSince(attempt.began) >= 600 {
                 clearAttempt()
             }
-            if let attempt {
-                let matches = fresh.target == attempt.version
+            if var currentAttempt = attempt {
+                let matches =
+                    fresh.target == currentAttempt.version
+                    || (fresh.attemptId != nil && fresh.attemptId == currentAttempt.attemptId)
+                if matches {
+                    if fresh.attemptId != nil { currentAttempt.attemptId = fresh.attemptId }
+                    currentAttempt.lastStage = fresh.phase == .checking ? fresh.stage : nil
+                    currentAttempt.lastProgress = fresh.progress
+                    persistAttempt(currentAttempt)
+                }
                 switch fresh.phase {
-                case .updated where fresh.current == attempt.version && (fresh.target == nil || matches),
-                    .rolledBack where matches && fresh.current == attempt.current,
+                case .updated where fresh.current == currentAttempt.version && (fresh.target == nil || matches),
+                    .rolledBack where matches && fresh.current == currentAttempt.current,
                     .failed where matches, .manual where matches:
                     clearAttempt()
-                case .available where matches && now.timeIntervalSince(attempt.began) < 30:
+                case .available where matches && now.timeIntervalSince(currentAttempt.began) < 30:
                     notice = "Waiting for confirmation…"
                 case .downloading, .waiting, .installing, .checking:
                     if !matches { notice = unconfirmed }
@@ -141,6 +354,7 @@ public final class HostUpdates {
                 }
             }
         case .unavailable where attempt == nil, .inactive where attempt == nil:
+            lastContactAt = now
             status = nil
             lostSince = nil
             notice = nil
@@ -148,8 +362,20 @@ public final class HostUpdates {
         default:
             if lostSince == nil { lostSince = now }
             let elapsed = now.timeIntervalSince(lostSince ?? now)
-            notice = elapsed < 90 ? "Reconnecting to Life…" : "Open Life on your computer and check its version."
-            return elapsed < 90 ? 5 : 60
+            if elapsed < 15 {
+                notice = "Restarting Life…"
+                return 5
+            }
+            if elapsed < 90 {
+                notice = "Waiting for Life to reconnect…"
+                return 5
+            }
+            if elapsed < 600 {
+                notice = "This is taking a little longer"
+                return 15
+            }
+            notice = "We haven’t heard from your \(deviceLabel) yet"
+            return 60
         }
         if let attempt {
             if (0..<600).contains(now.timeIntervalSince(attempt.began)) { return 5 }
@@ -158,26 +384,87 @@ public final class HostUpdates {
         return 60
     }
 
-    private var unconfirmed: String { "Update unconfirmed. Check Life on your computer." }
+    private var unconfirmed: String { "We can’t confirm the update yet. We’ll keep checking." }
+
+    /// Passive status refresh (GET only, never queues a new feed check).
+    public func refreshNow(for life: PairedLife, exchange: Exchange) async {
+        guard !sending else { return }
+        _ = await refresh(life, exchange: exchange)
+    }
+
+    /// Explicit owner-triggered check: posts `{ action: "check" }` when supported and waits up to 12s
+    /// (covering Windows 5s pickup + feed lookup + publish) for a newer `lastCheckedAt` or offer change.
+    public func checkNow(
+        for life: PairedLife,
+        pollAttempts: Int = 13,
+        pollDelayNanoseconds: UInt64 = 1_000_000_000,
+        exchange: Exchange
+    ) async {
+        guard !sending else { return }
+        if pairing != life {
+            _ = await refresh(life, exchange: exchange)
+        }
+        checkingNow = true
+        lastCheckConfirmed = false
+        manualCheckState = .checking
+        defer { checkingNow = false }
+        let beforeCheckedAt = status?.lastCheckedAt
+        let beforeOffer = status?.offer
+        var postedCheck = false
+        if let shown = status, let decision = HostUpdate.Decision(status: shown, action: .check) {
+            let reply = await send(decision, to: life.target, via: exchange)
+            if case .received = reply { postedCheck = true }
+        }
+        if !postedCheck {
+            _ = await refresh(life, exchange: exchange)
+            manualCheckState = .unconfirmed
+            return
+        }
+        for attemptIndex in 0..<max(1, pollAttempts) {
+            if attemptIndex > 0, pollDelayNanoseconds > 0 {
+                do { try await Task.sleep(nanoseconds: pollDelayNanoseconds) } catch {
+                    manualCheckState = .unconfirmed
+                    return
+                }
+            }
+            _ = await refresh(life, exchange: exchange)
+            let updatedCheckedAt = status?.lastCheckedAt
+            if (updatedCheckedAt != nil && updatedCheckedAt != beforeCheckedAt) || status?.offer != beforeOffer {
+                lastCheckConfirmed = true
+                manualCheckState = .confirmed
+                return
+            }
+        }
+        manualCheckState = .unconfirmed
+    }
 
     public func choose(_ action: HostUpdate.Action, status shown: HostUpdate, for life: PairedLife, exchange: Exchange)
         async
     {
-        guard pairing == life, status == shown, canChoose, let version = shown.target,
+        let allowed: Bool
+        switch action {
+        case .update, .later: allowed = canChoose
+        case .skip: allowed = canChoose || (shown.recoveryOffer != nil && !sending && attempt == nil)
+        case .retry: allowed = shown.recoveryOffer != nil && !sending && attempt == nil
+        case .check: allowed = !sending
+        }
+        guard pairing == life, status == shown, allowed,
             let decision = HostUpdate.Decision(status: shown, action: action)
         else { return }
+        let isTwoDevice: Bool
+        if case .computerFirst(thenPhone: true, _) = coordination {
+            isTwoDevice = true
+        } else {
+            isTwoDevice = false
+        }
         sending = true
         revision += 1
         let began = revision
-        if action == .update {
+        if (action == .update || action == .retry), let version = shown.target {
             let pending = Attempt(
-                origin: life.origin, client: life.clientID, version: version, current: shown.current, began: Date())
-            attempt = pending
-            do {
-                defaults.set(try JSONEncoder().encode(pending), forKey: key)
-            } catch {
-                defaults.removeObject(forKey: key)
-            }
+                origin: life.origin, client: life.clientID, version: version, current: shown.current, began: Date(),
+                attemptId: shown.attemptId, coordinatedTwoDevice: isTwoDevice)
+            persistAttempt(pending)
         }
         let reply = await send(decision, to: life.target, via: exchange)
         guard revision == began, pairing == life else { return }
@@ -185,15 +472,17 @@ public final class HostUpdates {
         revision += 1
         switch reply {
         case .received:
-            if action == .later, let offer = shown.offer { later = (offer, Date().addingTimeInterval(30)) }
-            notice = "Request received. Checking Life…"
+            if (action == .later || action == .skip), let offer = shown.offer {
+                later = (offer, Date().addingTimeInterval(30))
+            }
+            notice = action == .update || action == .retry ? "Starting the update…" : "Request received. Checking Life…"
         case .stale, .unavailable:
             clearAttempt()
             status = nil
             notice = "Offer unavailable. Checking Life…"
         default:
             lostSince = Date()
-            notice = "Reconnecting to Life…"
+            notice = "Waiting for Life to reconnect…"
         }
     }
 

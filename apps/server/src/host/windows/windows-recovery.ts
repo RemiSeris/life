@@ -245,20 +245,29 @@ export function takeDecision(folder: string, id: string, now: number) {
   }
   const d = readSmall<{
     offerId?: unknown;
+    recoveryOfferId?: unknown;
     action?: unknown;
     at?: unknown;
   }>(file);
   rmSync(file);
-  if (
+  const action =
     d?.offerId === id &&
+    (d.action === "update" || d.action === "later" || d.action === "skip")
+      ? d.action
+      : d?.recoveryOfferId === id &&
+          (d.action === "retry" || d.action === "skip")
+        ? d.action
+        : undefined;
+  if (
+    d &&
+    action !== undefined &&
     Object.keys(d).length === 3 &&
     typeof d.at === "number" &&
     Number.isSafeInteger(d.at) &&
     now >= d.at &&
-    now - d.at < 60 * SECOND &&
-    (d.action === "update" || d.action === "later")
+    now - d.at < 60 * SECOND
   ) {
-    return d.action;
+    return action;
   }
   return "invalid";
 }
@@ -270,8 +279,8 @@ interface Transaction {
   id: string;
   watcher: number;
 }
-function transaction() {
-  const file = join(dir, "transaction.json");
+function transaction(folder = dir) {
+  const file = join(folder, "transaction.json");
   if (!existsSync(file)) {
     return undefined;
   }
@@ -288,11 +297,11 @@ export function markRefused(asset: FeedAsset) {
     target: asset.Version,
   });
 }
-export function outcome() {
-  const t = transaction();
+export function outcome(folder = dir) {
+  const t = transaction(folder);
   if (!t || ["updated", "rolledBack", "failed"].includes(t.phase)) {
     const failed = readSmall<{ old: string; target: string }>(
-      join(dir, "refused.json")
+      join(folder, "refused.json")
     );
     if (failed?.old === windowsVersion && semver.test(failed.target)) {
       return { phase: "failed", target: failed.target };
@@ -304,16 +313,28 @@ export function outcome() {
   const target = "target" in t ? t.target : undefined;
   switch (t.phase) {
     case "updated": {
-      return windowsVersion === target ? { phase: t.phase, target } : undefined;
-    }
-    case "failed":
-    case "rolledBack": {
-      return "old" in t && windowsVersion === t.old
-        ? { phase: t.phase, target }
+      return windowsVersion === target
+        ? { dataState: "verified", phase: t.phase, target }
         : undefined;
     }
-    case "manual":
+    case "failed": {
+      return "old" in t && windowsVersion === t.old
+        ? { dataState: "untouched", phase: t.phase, target }
+        : undefined;
+    }
+    case "rolledBack": {
+      return "old" in t && windowsVersion === t.old
+        ? { dataState: "restored", phase: t.phase, target }
+        : undefined;
+    }
     case "repairNeeded": {
+      return {
+        phase: "manual",
+        stage: "recovering",
+        target,
+      };
+    }
+    case "manual": {
       return { phase: "manual", target };
     }
     case "prepared":
@@ -323,7 +344,21 @@ export function outcome() {
     case "validating":
     case "restoring":
     case "restarting": {
-      return { phase: "checking", target };
+      const stageMap: Record<string, string> = {
+        migrating: "migrating",
+        preflight: "preparing",
+        restarting: "restarting",
+        restoring: "recovering",
+        validating: "verifying",
+      };
+      return {
+        attemptId: "id" in t ? t.id : undefined,
+        phase: "checking",
+        ...(stageMap[t.phase] === undefined
+          ? {}
+          : { stage: stageMap[t.phase] }),
+        target,
+      };
     }
     default: {
       return { phase: "manual", target };
@@ -384,8 +419,18 @@ export function mayOffer(asset: FeedAsset) {
   }
 }
 
-export function publishWindows(status: object) {
-  writeJsonRetried(join(dir, "status.json"), {
+export function publishWindows(status: object, folder = dir) {
+  const capabilities: ("check" | "retry" | "skip")[] = ["check"];
+  if (
+    "recoveryOfferId" in status &&
+    typeof status.recoveryOfferId === "string"
+  ) {
+    capabilities.push("retry", "skip");
+  } else if ("offerId" in status && typeof status.offerId === "string") {
+    capabilities.push("skip");
+  }
+  writeJsonRetried(join(folder, "status.json"), {
+    capabilities,
     ...status,
     platform: "windows",
     current: windowsVersion,

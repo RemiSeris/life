@@ -3,7 +3,7 @@ import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, win32 } from "node:path";
 
 import { sliceWellFormedOf } from "../../core/clip-words";
-import { HOUR, MIN, SECOND } from "../../core/clock";
+import { HOUR, MIN, realTime, SECOND } from "../../core/clock";
 import { sha256Of } from "../../core/hash";
 import { takeHostUpdateCheck } from "../status/host-update-status";
 import { isUpdateChecksAllowed } from "../status/update-checks-policy";
@@ -352,6 +352,7 @@ interface ActiveOffer {
   prompt: number;
   readyFile?: string;
   offerId?: string;
+  recoveryOfferId?: string;
   remote?: boolean;
   state: TrayUpdate["state"];
 }
@@ -396,6 +397,8 @@ export function updateLoopOf(
   let checking: Promise<void> | undefined;
   let downloading: Promise<void> | undefined;
   let minutes = 0;
+  let lastCheckedAt: number | undefined;
+  const skippedVersions = new Set<string>();
   const { phone } = machine;
   let installing: string | undefined;
   const enabled = () => !phone || phone.enabled();
@@ -434,7 +437,39 @@ export function updateLoopOf(
     if (decision === "later") {
       later(target);
     }
+    if (decision === "skip") {
+      skippedVersions.add(target);
+      withdraw();
+    }
     if (decision === "update" && enabled() && phone.eligible(active.asset)) {
+      active.remote = true;
+      void accept(target);
+    }
+    heartbeat();
+    return true;
+  }
+
+  function takeRecoveryDecision(active: ActiveOffer, target: string): boolean {
+    if (!phone) {
+      return false;
+    }
+    if (active.recoveryOfferId === undefined && phone.eligible(active.asset)) {
+      active.recoveryOfferId = crypto.randomUUID();
+    }
+    const id = active.recoveryOfferId;
+    if (id === undefined) {
+      return false;
+    }
+    const decision = phone.take(id);
+    if (!decision) {
+      return false;
+    }
+    active.recoveryOfferId = undefined;
+    if (decision === "skip") {
+      skippedVersions.add(target);
+      withdraw();
+    }
+    if (decision === "retry" && enabled() && phone.eligible(active.asset)) {
       active.remote = true;
       void accept(target);
     }
@@ -456,8 +491,15 @@ export function updateLoopOf(
       if (requested && active.state === "error") {
         reopen(active);
       }
+      if (active.state === "error" && takeRecoveryDecision(active, target)) {
+        return;
+      }
       phone.publish({
         ...details,
+        ...(active.state === "error" && active.recoveryOfferId !== undefined
+          ? { recoveryOfferId: active.recoveryOfferId }
+          : {}),
+        ...(lastCheckedAt === undefined ? {} : { lastCheckedAt }),
         phase: {
           error: "failed",
           waiting_idle: "waiting",
@@ -471,7 +513,19 @@ export function updateLoopOf(
       if (requested) {
         reopen(active);
       }
-      phone.publish(result);
+      if (
+        (result.phase === "failed" || result.phase === "rolledBack") &&
+        takeRecoveryDecision(active, target)
+      ) {
+        return;
+      }
+      phone.publish({
+        ...result,
+        ...(active.recoveryOfferId === undefined
+          ? {}
+          : { recoveryOfferId: active.recoveryOfferId }),
+        ...(lastCheckedAt === undefined ? {} : { lastCheckedAt }),
+      });
       return;
     }
     if (takePhoneOfferDecision(active, target)) {
@@ -482,6 +536,7 @@ export function updateLoopOf(
     }
     phone.publish({
       ...details,
+      ...(lastCheckedAt === undefined ? {} : { lastCheckedAt }),
       phase: active.offerId === undefined ? "desktop" : "available",
       offerId: active.offerId,
       deferred: active.deferred,
@@ -494,7 +549,14 @@ export function updateLoopOf(
     }
     try {
       const requested = machine.takeCheck?.() === true;
-      const result = phone.result();
+      const rawResult = phone.result();
+      const result =
+        rawResult &&
+        rawResult.target !== undefined &&
+        skippedVersions.has(rawResult.target) &&
+        (rawResult.phase === "failed" || rawResult.phase === "rolledBack")
+          ? undefined
+          : rawResult;
       if (installing !== undefined) {
         phone.publish({ phase: "installing", target: installing });
         return;
@@ -514,7 +576,10 @@ export function updateLoopOf(
           showOnLookup = true;
           void look();
         }
-        phone.publish(result ?? { phase: "current" });
+        phone.publish({
+          ...(lastCheckedAt === undefined ? {} : { lastCheckedAt }),
+          ...(result ?? { phase: "current" }),
+        });
         return;
       }
       publishActiveOffer(offer, requested, result);
@@ -608,7 +673,8 @@ export function updateLoopOf(
       !enabled() ||
       asset === undefined ||
       result?.phase === "checking" ||
-      result?.phase === "manual"
+      result?.phase === "manual" ||
+      (!showOnLookup && skippedVersions.has(asset.Version))
     ) {
       withdraw();
       return;
@@ -665,9 +731,11 @@ export function updateLoopOf(
     checking ??= (async () => {
       try {
         const asset = await machine.check();
+        lastCheckedAt = realTime();
         if (!isBusyOffer()) {
           applyCheckedAsset(asset);
         }
+        heartbeat();
       } catch (error) {
         onError?.(error);
       } finally {
