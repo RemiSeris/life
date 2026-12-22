@@ -553,7 +553,9 @@ func closingStateSurfacesLangsWhenVoiceAbsent() async throws {
 }
 
 @MainActor
-@Test("setup-language-mode-failure-visible: retry reads actual capability and Continue leaves voice unchanged")
+@Test(
+    "setup-language-mode-failure-visible: failed capability read retries on primary CTA and explicit skip leaves voice unchanged"
+)
 func languageFailureHasBothExits() async throws {
     let replay = try Replay()
     let setup = replay.setup(step: .langs)
@@ -561,18 +563,21 @@ func languageFailureHasBothExits() async throws {
     await setup.refresh()
     replay.languageResult = .failure(.decode)
     await setup.readLanguageMode()
-    #expect(setup.languageMode == nil && setup.languageWhy != nil && setup.langsAnswer == "Continue")
+    // WP4: failed capability check NEVER offers Continue as primary; primary CTA is Try again.
+    #expect(setup.languageMode == nil && setup.languageWhy != nil && setup.langsAnswer == "Try again")
     let file = URL(filePath: #filePath).deletingLastPathComponent()
         .appending(path: "../../../../fixtures/wire/life/life_computer.json").standardized
     replay.computerResult = .success(try JSONDecoder().decode(Computer.self, from: Data(contentsOf: file)))
-    await setup.retryLanguages()
-    #expect(setup.languageMode == nil && setup.languageWhy != nil)
-    let before = replay.ran
+    // Primary submit retries capability check instead of advancing without saving.
     await setup.submitLangs()
+    #expect(setup.step == .langs && setup.closingState == nil && setup.languageMode == nil && setup.languageWhy != nil)
+    // Explicit "Set up later" / skip leaves voice unchanged and closes.
+    let before = replay.ran
+    setup.advance()
     #expect(setup.closingState == .pairLater && replay.ran == before)
     setup.jump(to: .langs)
     replay.languageResult = .success(.local)
-    await setup.retryLanguages()
+    await setup.submitLangs()
     #expect(setup.languageMode == .local && setup.languageWhy == nil && setup.langsAnswer == "Continue")
     let command = ["setup-languages", try HelperRead.json(setup.langs.sorted()), "local"].joined(separator: " ")
     replay.replies[command] = (1, "", "Could not save")
@@ -1775,4 +1780,63 @@ internal func preInitDeepLinkAndAlwaysOnPersistence() async throws {
     #expect(initRun[nsIndex + 1] == "false")
     #expect(!withFDA.ran.contains { $0 == ["settings", "never-sleep", "grant"] })
     #expect(withFDA.defaults.object(forKey: Setup.keptNeverSleep) == nil)
+}
+
+@MainActor
+@Test("wp4-far-save-lock: Back and duplicate submits are blocked while FarStep awaits backfillFrom save")
+func farSaveBlocksBackAndDuplicateSubmits() async throws {
+    let replay = try Replay(started: true, paired: true)
+    let ai = try JSONDecoder.life().decode(
+        Integration.self,
+        from: Data(
+            """
+            {"id":"ai","group":"ai","name":"Claude","icon":"claude","privacy":"Local","state":"working","requirements":[],\
+            "howFarBack":{"choices":[{"label":"Last month","from":"2026-11-22","hours":3,"pick":true}]}}
+            """.utf8))
+    let notes = try JSONDecoder.life().decode(
+        Integration.self,
+        from: Data(
+            #"{"id":"source:notes","group":"sources","name":"Notes","icon":"notes","privacy":"Local","state":"working","requirements":[]}"#
+                .utf8))
+    replay.integrations = [ai, notes]
+    var gate: CheckedContinuation<(Int32, String, String), Never>?
+    var backfillWrites = 0
+    let host = SetupHost(
+        progress: SetupProgress { _ in (0, "", "") },
+        run: { args, _ in
+            if args.count >= 3 && args[0] == "settings" && args[1] == "set" && args[2] == "backfillFrom" {
+                backfillWrites += 1
+                return await withCheckedContinuation { cont in gate = cont }
+            }
+            if args == ["settings"] { return (0, #"{"engine":"claude","sources":["notes"]}"#, "") }
+            if args == ["backup", "check"] { return (0, #"{"ready":false}"#, "") }
+            return (0, "{}", "")
+        },
+        stream: { _, _ in 0 },
+        computer: { .failure(.unreachable) },
+        languageMode: { _, _ in .success(.local) },
+        icloudAccounts: { "" }, open: { _ in }, activate: {}, closeWindow: {},
+        signIn: { _, _, _, _ in }, qrImage: { _ in nil }, defaults: replay.defaults
+    )
+    let setup = Setup(supervisor: replay.supervisor, step: .sources, host: host)
+    defer { replay.supervisor.stop(); setup.pause() }
+    await setup.refresh()
+    setup.advance()
+    setup.advance()
+    #expect(setup.step == .far && setup.canGoBack)
+
+    let saveTask = Task { await setup.submitFar() }
+    try? await Task.sleep(for: .milliseconds(30))
+    #expect(setup.savingFar)
+    #expect(setup.farAnswer == "Saving your choice…")
+    // Duplicate submit and Back must both be blocked while the write is in flight.
+    await setup.submitFar()
+    setup.back()
+    #expect(setup.step == .far)
+    #expect(backfillWrites == 1)
+
+    gate?.resume(returning: (0, "", ""))
+    await saveTask.value
+    #expect(!setup.savingFar)
+    #expect(setup.closingState == .connected)
 }

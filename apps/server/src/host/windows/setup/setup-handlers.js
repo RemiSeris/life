@@ -662,6 +662,13 @@ export function createSetupHandlers(rawCtx) {
       openExplicitStep(data.web === "open" ? "address" : "agents");
       return;
     }
+    if (data.web === "keep") {
+      S.webName = "";
+      S.checkedName = "";
+      S.webMessage = "";
+      draw();
+      return;
+    }
     if (data.web !== undefined && data.web !== "") {
       const webAct = data.web;
       void busy("Checking the address…", () => actions.webAction(webAct));
@@ -696,6 +703,10 @@ export function createSetupHandlers(rawCtx) {
       S.webMessage = "";
       S.checkedName = "";
       body.querySelector('[data-web="use"]')?.remove();
+      const keepBtn = body.querySelector('[data-web="keep"]');
+      if (keepBtn instanceof HTMLElement) {
+        keepBtn.hidden = webInput.value === "";
+      }
       const status = body.querySelector('[role="status"]');
       if (status !== null) {
         status.textContent = "";

@@ -67,7 +67,10 @@ extension Setup {
                 await self.refreshVoiceConfiguration()
                 return
             }
-            if !self.backupCancelled {
+            if self.backupCancelled {
+                self.backupCancelled = false
+                self.backupWhy = "Backup setup didn’t finish. You can try again."
+            } else {
                 self.backupWhy = "Life couldn’t make a backup here. Check folder access or choose another drive."
             }
         }
@@ -80,7 +83,8 @@ extension Setup {
         guard startingBackup else { return }
         backupCancelled = true
         startingBackup = false
-        backupWhy = "Backup setup was cancelled. If it finishes in the background, Life will show your recovery key."
+        backupWhy =
+            "Stopped waiting. Backup setup continues in the background, and Life will show your recovery key if it finishes."
     }
 
     /// "I saved it": the key leaves the page, and the next step comes (or closing if backup was the last step).
