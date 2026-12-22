@@ -26,7 +26,10 @@ import { bootGateway } from "../gateway";
 import type { Child } from "../windows/children";
 import { serveSetup } from "../windows/setup-server";
 import { supervisorOf } from "../windows/supervisor-loop";
-import { readMigrationProgress } from "./recovery-handshake";
+import {
+  isBeforeWriteBoundary,
+  readMigrationProgress,
+} from "./recovery-handshake";
 import { runStartupAdmission } from "./startup-admission";
 import {
   readConnectorOriginPolicy,
@@ -195,6 +198,100 @@ describe("layer-clean host startup admission", () => {
     expect(progress?.requestWriteBoundary).toBe(false);
     expect(progress?.error).toBeDefined();
   });
+
+  test.each([
+    ["restoring", false],
+    ["restored", false],
+    ["restarting", false],
+    ["validating", false],
+    ["unreadable", false],
+    ["updated", true],
+    ["rolledBack", true],
+    ["failed", true],
+  ])("a retry while the update is %s converts: %p", async (phase, converts) => {
+    const root = mkdtempSync(join(tmpdir(), "admission-late-"));
+    try {
+      const id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+      const settingsPath = join(root, "settings.json");
+      mkdirSync(join(root, "host-update", id), { recursive: true });
+      const journal = { id, phase, recoveryProtocol: 2, target: "0.15.0" };
+      writeFileSync(
+        join(root, "host-update", "transaction.json"),
+        phase === "unreadable" ? "{" : JSON.stringify(journal)
+      );
+      const old = JSON.stringify({
+        openrouter: {
+          model: "~deepseek/deepseek-pro-latest",
+          speed: "balanced",
+        },
+      });
+      writeFileSync(settingsPath, old);
+      const admission = runStartupAdmission({
+        ackTimeoutMs: 50,
+        dataDir: join(root, "data"),
+        stateDir: root,
+        version: "0.15.0",
+      });
+      const outcome = await admission.then(
+        () => true,
+        () => false
+      );
+      expect(outcome).toBe(converts);
+      expect(readFileSync(settingsPath, "utf8") !== old).toBe(converts);
+    } finally {
+      rmSync(root, { force: true, recursive: true });
+    }
+  });
+
+  test.each([
+    ["0.15.0", "restoring", "b", false, false],
+    ["0.15.0", "preflight", "b", false, false],
+    ["0.15.0", "validating", "b", true, true],
+    ["0.15.0", "restoring", "a", false, true],
+    ["0.15.0", "updated", "b", false, true],
+    ["0.14.0", "installing", "b", false, true],
+    ["0.14.0", "restored", "b", false, true],
+    ["0.14.0", "restarting", "b", false, true],
+    ["", "restored", "b", false, true],
+  ])(
+    "nothing to convert, version %p, %s, target shape %s, acknowledged %p: starts %p",
+    async (version, phase, targetShape, acknowledged, starts) => {
+      const root = mkdtempSync(join(tmpdir(), "admission-shape-"));
+      try {
+        const id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        const folder = join(root, "host-update", id);
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(
+          join(root, "host-update", "transaction.json"),
+          JSON.stringify({
+            id,
+            phase,
+            recoveryProtocol: 2,
+            shape: "a",
+            target: "0.15.0",
+            targetShape,
+          })
+        );
+        if (acknowledged) {
+          writeFileSync(join(folder, "write-boundary.ack"), JSON.stringify(id));
+        }
+        // The voice server, which launchd starts on its own, waits exactly when Life does.
+        expect(isBeforeWriteBoundary(version, root)).toBe(!starts);
+        const outcome = await runStartupAdmission({
+          ackTimeoutMs: 50,
+          dataDir: join(root, "data"),
+          stateDir: root,
+          version,
+        }).then(
+          () => true,
+          () => false
+        );
+        expect(outcome).toBe(starts);
+      } finally {
+        rmSync(root, { force: true, recursive: true });
+      }
+    }
+  );
 
   test("Windows supervisorOf starts ONLY gateway during admission, blocks app()/workers on failure, and keeps same gateway on recovery", async () => {
     let allowAdmit = false;

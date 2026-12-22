@@ -518,6 +518,47 @@ if ($Mode -eq 'recovery') {
   Move-Item "$updateDir/transaction.json" "$updateDir/rollback-proof.json"
   Remove-Item -LiteralPath (Join-Path $root "packages/$($newPackage.Name)") -Force -ErrorAction SilentlyContinue
 
+  # Past the write boundary: N+1's own conversion fails on a store no step can convert. The old app must never come
+  # back over data a conversion touched: recovery parks, N+1 stays installed and its gateway still answers the phone.
+  $store = Join-Path $life 'state/agent-service/agent-service.sqlite'
+  $kept = Join-Path $env:RUNNER_TEMP 'agent-service-kept'
+  $null = New-Item -ItemType Directory -Force -Path (Split-Path $store), $kept
+  $null = Start-Life $good
+  Wait-Until { $s = Read-Update; $s.phase -eq 'available' -and $s.offerId } 120 'the offer to return'
+  Choose-Offer (Read-Update) 'update'
+  Wait-Until { (Read-Update 'transaction').phase -eq 'installing' } 300 'the handoff to N+1'
+  # Swapped between N's exit and N+1's start, so only N+1 meets it: polled fast, Update.exe is already waiting on N.
+  $until = (Get-Date).AddSeconds(60)
+  while (Get-Process -Name life -ErrorAction SilentlyContinue) {
+    if ((Get-Date) -gt $until) { throw 'N did not exit for the handoff' }
+    Start-Sleep -Milliseconds 50
+  }
+  Move-Item -Path "$store*" -Destination $kept -Force
+  [IO.File]::WriteAllBytes($store, [byte[]]@())
+  if ((Get-FileHash -LiteralPath $exe -ErrorAction SilentlyContinue).Hash -eq $newHash) { throw 'N+1 was installed before the store was swapped' }
+  Wait-Until { (Read-Update 'transaction').phase -in @('repairNeeded', 'manual', 'failed', 'rolledBack', 'updated') } 900 'the failed conversion to settle'
+  $parked = Read-Update 'transaction'
+  if ($parked.phase -ne 'repairNeeded') { throw "A failed conversion ended as '$($parked.phase)'" }
+  $attempt = Join-Path $updateDir $parked.id
+  if (!$parked.writeBoundaryAt -or !(Test-Path (Join-Path $attempt 'write-boundary.ack'))) { throw 'The conversion never crossed the write boundary' }
+  if ((Get-Content -LiteralPath (Join-Path $attempt 'migration.json') -Raw | ConvertFrom-Json).stage -ne 'failed') { throw 'The conversion did not fail' }
+  Wait-Until { !(Get-Process -Id $parked.watcher -ErrorAction SilentlyContinue) } 60 'recovery to stop'
+  Start-Sleep -Seconds 30
+  if ((Get-FileHash -LiteralPath $exe).Hash -ne $newHash -or (Read-Update 'transaction').phase -ne 'repairNeeded') { throw 'The old app came back over converted data' }
+  # What an unpaired caller of the phone's own update route is told: the gateway answers, not just listens.
+  $answer = Invoke-WebRequest 'http://127.0.0.1:46200/host-update' -SkipHttpErrorCheck -TimeoutSec 10
+  if ($answer.StatusCode -ne 401 -or "$($answer.Content)" -ne 'unauthorized') { throw "The gateway stopped answering after a failed conversion ($($answer.StatusCode))" }
+  if (!(Test-Path (Join-Path $life 'data/truth/people.yaml'))) { throw 'Data missing after a failed conversion' }
+  Write-Host 'A conversion that failed past the write boundary parked for repair without a rollback'
+  # Put N back by hand for the desktop acceptance below.
+  Stop-Life
+  Remove-Item -Path "$store*" -Force
+  Move-Item -Path "$kept/*" -Destination (Split-Path $store) -Force
+  Move-Item -LiteralPath (Join-Path $root 'current') -Destination (Join-Path $attempt 'parked')
+  Copy-Item -LiteralPath (Join-Path $attempt 'previous') -Destination (Join-Path $root 'current') -Recurse
+  if ((Get-FileHash -LiteralPath $exe).Hash -ne $oldHash) { throw 'N was not put back' }
+  Move-Item "$updateDir/transaction.json" "$updateDir/repair-proof.json"
+  Remove-Item -LiteralPath (Join-Path $root "packages/$($newPackage.Name)") -Force -ErrorAction SilentlyContinue
 }
 
 # 2) Valid feed: prompt appears without downloading, Later dismisses, tray menu reopens, Update accepts and triggers
