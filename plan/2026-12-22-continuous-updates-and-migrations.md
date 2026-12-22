@@ -291,5 +291,30 @@ Extend existing suites with small synthetic fixtures per materially different st
 - [x] Phase 1: Policy, unified data-shape gate & golden fixtures (PR #4536 merged `0cbc34ca86`) · M03
 - [x] Phase 2: Write-boundary recovery & continuous minimal gateway (PR #4543 merged `e3ab3ba0d7`) · M04
 - [x] Phase 3: Layer-clean startup admission & staged restore migrations (PR #4546 merged `a793e6d8f4`) · M05
-- [ ] Phase 4: `/host-update` wire refinements & phone-first update UX · M06
-- [ ] Phase 5: Recovery proofs, regression matrix & final Astra review · M07
+- [x] Phase 4: `/host-update` wire refinements & phone-first update UX (PR #4551 merged `86edd7a0e6`) · M06
+- [x] Phase 5: Synthetic proof matrix, bidirectional wire proofs & rehearsal docs (live signed-installer rehearsals remain gated) · M07
+
+---
+
+## Delivery Status & Proof Coverage Matrix
+
+All five implementation phases are implemented, tested locally (Bun, Mac SwiftPM, iOS Kit SwiftPM, and iOS Simulator app build), and reviewed by Astra:
+
+- **Phase 1 (PR #4536, `0cbc34ca86`):** Unified 5-category continuous-upgrade policy (`AGENTS.md`, `.claude/rules/memory.md`, `docs/releasing.md`), frozen v0.14 fixtures (`fixtures/migrations/v0.14/`), and strict + unhobbled `scripts/gates/data-migration-gate.test.ts` (wired into `static-tests.json`).
+- **Phase 2 (PR #4543, `e3ab3ba0d7`):** Write-boundary recovery protocol v2 (`preflight -> migrating -> validating -> updated | repairNeeded`) on Mac and Windows, shared `recovery-handshake.ts`, Ed25519 signed release metadata verification (TS + Swift), independent fail-closed `updateChecks` & `connector-origin.json` mirrors, and continuous promotable `minimal-gateway.ts`.
+- **Phase 3 (PR #4546, `a793e6d8f4`):** Pure `readSettings()` + explicit `migrateSettingsFile()`, canonical `isPathInAppState()` checkout guard, explicit `life agent-service migrate`, exclusive `startup-admission.ts` wired into `gateway.ts` (with automatic `retryPromotion()`), Mac `Supervisor.swift`, Windows `supervise.ts`/`setup-server.ts`, and staged restore migrations with scoped backup exclusions.
+- **Phase 4 (PR #4551, `86edd7a0e6`):** Revised `SECURITY.md` `/host-update` contract, live `migration.json` overlay, executable capability narrowing, Windows bounded `recoveryOfferId` retry/skip + `skippedVersions`, and phone-first `UpdatesPage` + `HostUpdates` (single-badge Inbox, authenticated two-device ordering with safe fallback, StoreKit 2 TestFlight/App Store handoff, unconfirmed manual-check state, `!life.hasPath` offline detection, DM Sans display headline, VoiceOver announcements).
+- **Phase 5 (PR #4552):** End-to-end synthetic proof matrix (`apps/server/src/host/status/migration-matrix.test.ts` + Swift bidirectional frozen-v0.14/future-rich decode proofs in `HostUpdatesTests.swift`) and rehearsal checklist in `docs/releasing.md`.
+
+### Proof Coverage Accounting (Automated vs. Remaining Live Rehearsal Gate)
+
+| Matrix Requirement | Status | Where Proven / Remaining |
+|---|---|---|
+| Write-boundary state machine & pre/post-ack transition rules | **Automated (synthetic)** | Mac `UpdateSessionTests.writeBoundaryRecoveryProtectsMigratedData`, Windows `recover-update.ps1` harness, `migration-matrix.test.ts` Test 1 |
+| Slow migration heartbeat + double-run migration idempotency | **Automated (synthetic)** | `migration-matrix.test.ts` Test 2 (live heartbeat + real `agent-service migrate` + second no-op run) |
+| Simultaneous desktop + phone acceptance & competing HTTP taps | **Automated (synthetic)** | `migration-matrix.test.ts` Tests 1C & 3, `host-update-routes.test.ts`, `UpdateSessionTests.singleWinner` |
+| Corrupt `settings.json` diagnostic gateway + external-origin phone JWT + repair promotion | **Automated (synthetic)** | `migration-matrix.test.ts` Test 3 (wired to real `runStartupAdmission`), `minimal-gateway.test.ts` |
+| Format-1 backup restore continuity (v8 DB + Flash settings + archive + stray exclusions) | **Automated (synthetic)** | `apps/server/src/host/backups/restore.test.ts` |
+| True bidirectional wire decoding (old phone <-> new host & new phone <-> old host) | **Automated (TS + Swift)** | `migration-matrix.test.ts` Test 4, `HostUpdatesTests.swift`, `data-migration-gate.test.ts`, `mcp-compat-gate.test.ts` |
+| Installed macOS `/Applications` stapled upgrade, hard crash/reboot/sleep, Keychain/privacy & corrective release | **Gated (not yet executed)** | Requires signed/notarized Mac rehearsal; Mac `rehearsed` (`Transaction.swift`) intentionally remains empty |
+| Installed Windows runner Velopack upgrade, PowerShell 5.1 runtime, reboot/AV & corrective release | **Gated (not yet executed)** | Requires Windows runner rehearsal; Windows `recoveryProven` (`windows-recovery.ts`) intentionally remains `false` |
