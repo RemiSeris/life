@@ -85,7 +85,17 @@ function stampOf(
 
 // Where a run stamped `stamp` starts after audio ending at `end`, and why it breaks from it:
 // jitter and overlaps start back to back; a short silence stays where the clock put it.
-function follow(stamp: number, end: number | undefined, breaks: Set<string>) {
+// An overlap is a clock that stepped back: a stamp no earlier than `before`, the stamp of the
+// record before, only trails audio that outran its stamps (an Omi resuming sends over two seconds
+// of records under one second), and continues it.
+// ponytail: a batch's first record has no `before`, so one that starts inside such a stretch
+// breaks once; carry the last stamp in the seed if those breaks matter.
+function follow(
+  stamp: number,
+  end: number | undefined,
+  before: number | undefined,
+  breaks: Set<string>
+) {
   if (end === undefined) {
     return stamp;
   }
@@ -93,7 +103,10 @@ function follow(stamp: number, end: number | undefined, breaks: Set<string>) {
   if (jump > SILENCE_FILL_MS + OMI_STEP_MS) {
     breaks.add("timeGap");
   }
-  if (jump < -(CONTINUITY_MS + OMI_STEP_MS)) {
+  if (
+    jump < -(CONTINUITY_MS + OMI_STEP_MS) &&
+    (before === undefined || stamp < before)
+  ) {
     breaks.add("overlap");
   }
   return jump <= CONTINUITY_MS + OMI_STEP_MS ? end : stamp;
@@ -111,6 +124,7 @@ export function placeOmi(
   let pending = new Set<string>();
   let previous = after?.page;
   let end = after?.end;
+  let before: number | undefined;
   for (const page of pages.toSorted((a, b) => a.index - b.index)) {
     if (previous !== undefined && previous + 1 < page.index) {
       pending.add("missingPages");
@@ -120,7 +134,8 @@ export function placeOmi(
     if (stamp === null) {
       continue;
     }
-    const start = follow(stamp, end, pending);
+    const start = follow(stamp, end, before, pending);
+    before = stamp;
     const run = { packets: page.packets, page: page.index, start };
     const last = spans.at(-1);
     if (last && pending.size === 0) {
