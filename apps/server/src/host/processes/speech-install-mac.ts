@@ -13,7 +13,7 @@ import {
   retryAfter,
   SPEAKER_BYTES,
   tickingWhile,
-} from "./speech-install";
+} from "../platform/speech-install";
 
 // The speech service's install on the Mac, inside its own launchd job: every start runs it, both steps no-ops once
 // done, offline too. launchd starts a job that stopped again, which is what retries a failure; a new choice restarts it.
