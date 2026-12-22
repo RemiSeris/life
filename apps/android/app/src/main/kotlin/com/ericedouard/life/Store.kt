@@ -3,6 +3,8 @@ package com.ericedouard.life
 import android.content.Context
 import androidx.core.content.edit
 import com.ericedouard.life.connector.LifeCredentials
+import com.ericedouard.life.connector.MCPClient
+import com.ericedouard.life.connector.ThreadPage
 import com.ericedouard.life.connector.TokenStore
 import kotlinx.serialization.json.Json
 import java.net.URI
@@ -42,6 +44,7 @@ class Store(context: Context) : TokenStore, AnswerKeys {
         prefs.edit(commit = true) {
             putString("lifeCredentials", credentials?.let { Json.encodeToString(it) })
             prefs.all.keys.filter { it.startsWith(ANSWER_KEY) }.forEach(::remove)
+            remove("told")
         }
         status.update { it.copy(life = credentials?.endpoint?.origin?.let { o -> URI(o).host }) }
     }
@@ -111,6 +114,23 @@ class Store(context: Context) : TokenStore, AnswerKeys {
     var lastUpload: Long
         get() = prefs.getLong("lastUpload", 0)
         set(value) = prefs.edit(commit = true) { putLong("lastUpload", value) }
+
+    /** Life's connector, one for the app and the service: Life replaces the refresh token on each use, so two clients
+     * refreshing apart would end the pairing. */
+    val client by lazy { MCPClient(this) }
+
+    /** What of his thread he was told (`Told`); null before the first look. */
+    private var told: Told?
+        get() = prefs.getString("told", null)?.let { runCatching { Json.decodeFromString<Told>(it) }.getOrNull() }
+        set(value) = prefs.edit(commit = true) { putString("told", value?.let { Json.encodeToString(it) }) }
+
+    /** `page` is told from now on (the screen showed it, or the service notified it): what it held that he was not
+     * told before, nothing on a first look. */
+    fun tell(page: ThreadPage): List<Told.News> = synchronized(this) {
+        val before = told
+        told = before?.after(page) ?: Told.of(page)
+        before?.newsOf(page).orEmpty()
+    }
 
     val status = MutableStateFlow(
         Status(

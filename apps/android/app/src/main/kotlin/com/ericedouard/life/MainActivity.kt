@@ -26,7 +26,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.ericedouard.life.connector.LifeAPI
 import com.ericedouard.life.connector.LifeError
 import com.ericedouard.life.connector.LifeOAuth
-import com.ericedouard.life.connector.MCPClient
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
@@ -46,7 +45,7 @@ class MainActivity : ComponentActivity() {
     /** What the last pairing did, in words. */
     private val pairNote = mutableStateOf<PairNote?>(null)
     private val store by lazy { Store.of(this) }
-    private val client by lazy { MCPClient(store) }
+    private val client get() = store.client
     private val thread by lazy {
         ThreadModel({ store.load()?.let { LifeAPI(client, it.pairingId) } }, store, lifecycleScope)
     }
@@ -78,6 +77,7 @@ class MainActivity : ComponentActivity() {
                     followSyncSetting()
                     while (true) {
                         thread.refresh()
+                        thread.page?.let(store::tell)
                         delay(REFRESH_MILLIS)
                     }
                 }
