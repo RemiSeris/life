@@ -21,6 +21,7 @@ import {
 import { keyRefusal } from "../connector/local-key";
 import { isPairedClient } from "../connector/oauth-store";
 import { hostPlatform } from "../platform/host-platform";
+import { isRecoveryRepairPaused } from "../status/recovery-handshake";
 import {
   writeConnectorOriginPolicy,
   writeUpdateChecksPolicy,
@@ -240,6 +241,9 @@ export function serve(options: ServeOptions = {}): ServedGateway | undefined {
   const promoted = attemptPromotion().then((ok) => {
     if (!ok && !stopped && retryMs > 0) {
       retryTimer = setInterval(() => {
+        if (isRecoveryRepairPaused(stateDir)) {
+          return;
+        }
         void attemptPromotion();
       }, retryMs);
       retryTimer.unref();

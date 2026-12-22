@@ -27,6 +27,7 @@ import {
 } from "../../memory/ledger/convert-instructions-v2";
 import { INSTRUCTIONS_FILE } from "../../memory/ledger/instructions";
 import {
+  isRecoveryRepairPaused,
   readActiveRecoveryTransaction,
   requestWriteBoundary,
   startMigrationHeartbeat,
@@ -187,6 +188,11 @@ async function runAdmissionSteps(
   }
 
   const active = staged ? undefined : readActiveRecoveryTransaction(stateDir);
+  if (!staged && isRecoveryRepairPaused(stateDir)) {
+    throw new Error(
+      `Host update ${active?.id ?? "unknown"} is parked in ${active?.phase ?? "repairNeeded"}; refusing automatic migration retry without explicit recovery.`
+    );
+  }
   const effectiveVersion =
     version.length > 0 ? version : (active?.target ?? "0.0.0");
   let coordinated = false;
