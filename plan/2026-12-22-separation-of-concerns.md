@@ -16,8 +16,8 @@ Done means:
 1. Every folder under `memory/` and `host/` imports only folders below it. No exceptions, no allowance zones.
 2. A new wrong-way import, a new reach into a module's internals or a gate that matches nothing fails a check.
 3. A person opening a big folder finds a short page naming its parts, in order, and where to start.
-4. The four bugs are fixed, each with a regression case.
-5. The owner's data, sends, privacy and what he sees are unchanged, except those four fixes.
+4. Three of the four bugs are fixed, each with a regression case. The fourth is left as it is, on purpose (Left out).
+5. The owner's data, sends, privacy and what he sees are unchanged, except those fixes.
 
 ## Facts the plan rests on
 
@@ -29,7 +29,10 @@ Measured on main at `7b348c56d9` from the import graph (production files, type i
 - `memory/` already has a tested order (`MEMORY_FOLDERS` and `memoryZoneProblemsOf`, `scripts/gates/layer-homes.test.ts`).
   `host/` has only a folder list, and each of its zones may import 20 to 22 host zones.
 - `scripts/gates/source-names.test.ts` checks zero files because its path went stale. Moving files can silence more gates.
-- Boundary checks block promotion, not a landing on main. That is the owner's standing rule and stays.
+- Boundary checks block promotion, not a landing on main. That is the owner's standing rule and stays. A rise in a
+  shrink-only list is different: the door already refuses it.
+- The door also refuses a new zone name in the boundary config unless an old one disappears. M3 would raise 202 such
+  findings and M4 121, although no file could reach anything new (the reviewer ran the real check on both).
 
 ## Decisions
 
@@ -40,25 +43,30 @@ Measured on main at `7b348c56d9` from the import graph (production files, type i
   Paths in `.work-on-code.json`'s `strict` list stay strict at their new place. `send-door` in `rules/fallow/life.json`
   matches relative import text, so it gets a failing example from the new folder.
 - **D4. One source for each order.** The folder order lives once per layer and generates the zones in `scripts/gen/fallowrc.ts`.
-- **D5. Locks are strict or shrink-only.** Shrink-only lists go through `scripts/gates/baselines.ts`, so a rise already fails.
-- **D6. No new landing gate.** The boundary checks join `bun run lint:changed`, which builders already cite, and keep
-  blocking promotion.
+- **D5. Three kinds of lock.** *Strict*: the order, the compiler, the source doors. *Shrink-only*, through
+  `scripts/gates/baselines.ts`: only where a builder always has another way to do the work (`LifeStore`, platform checks,
+  feature-to-feature references). *Declared*: an exact list a builder may extend, visibly in the diff (the public surface).
+- **D6. Ordinary work never needs the owner.** The boundary checks join `bun run lint:changed`, which builders already
+  cite, and keep blocking promotion. Only a rise in a shrink-only list is refused at the door, as today.
+- **D8. A move may not lose a rule.** Zone names, globs and regexes in gate config are compared per moved file, before and
+  after. Every rule or hosted-check pattern a file stops matching is restored or explained in the proof.
 - **D7. Stored data does not move.** No path, file name, schema or enum value on disk changes. No migration.
 
 ## Work
 
 ### M1. Bugs, and gates that cannot go silent
 
-1. Payment evidence: `memory/reads/payment-evidence.ts` resolves a file's parent message through its source's descriptor
-   instead of two name prefixes. Bridged files are `<network>:<id>` (`sources/bridges/bridged-reads.ts:228`). It still
-   refuses a deleted, missing or unreadable parent, and a file whose parent does not carry the cited account. Cases: a
-   bridged file whose live message matches passes; deleted, missing, other-chat and mismatched ones are refused.
-2. `core/log-line.ts`: `chat-sync` errors are filed under their own process, through the table in M5.3. Until then, add the name.
-3. `source-names.test.ts`: point it at `host/messaging/`, fail on an empty file list, and catch `startsWith("<source>:")`.
-4. **Lock: dead paths.** One gate reads the repo paths and globs in `scripts/gates/*`, `rules/**`, `.fallowrc.json`,
-   `.work-on-code.json` and the `paths:` of `.claude/rules/*`. Each must match at least one file, or a prefix of one.
-   Made-up example paths are recognised by a short explicit list. A stale path is its regression case. Existing dead paths
-   are fixed or removed in this PR.
+1. `core/log-line.ts`: `chat-sync` errors are filed under their own process. M5.3 later puts the name in one table.
+2. `source-names.test.ts`: point it at `host/messaging/` and fail on an empty file list.
+3. **Lock: dead config.** One gate covers live configuration only: the JSON files and rules of the gates, `.fallowrc.json`,
+   `.work-on-code.json`, and the named path constants in gate code. Each path or glob must match a file, and each zone name in
+   `rules/fallow/life.json` must be a real zone. Example paths inside tests are out of scope. Dead entries found are fixed here.
+4. **The door understands a folder split.** `scripts/gates/baselines.ts` accepts a new zone for `from` only when every file in
+   it came from zones `from` could already reach at the base. So no file gains reach. Rejection cases: a new zone holding one
+   file from an unreachable zone, a new file, and an existing zone gaining an allowance. This changes a verifier, so it is its
+   own PR (M1b) with its own reviewer.
+5. **Script for D8.** It lists, per moved file, the fallow rules, strict globs and hosted-check patterns that match before and
+   after. It is used by every move PR.
 
 The Mac sign-in bug is fixed in I3, where its duplicate goes away.
 
@@ -81,11 +89,14 @@ The Mac sign-in bug is fixed in I3, where its duplicate goes away.
   `submit-owner-request`, `submitted-request-summary`, `submitted-request-version-reads`, `voice-owner-requests`.
 - `opening-part` moves to `asks/`. `sentDraftsOf` moves from `communication-styles/` to `owner-requests/`. The nightly
   mail's HTML (`units/email.ts`) moves beside `host/outputs/report.ts`; `LIFE_MAIL`, which `units.ts` uses, stays in `units/`.
-- Last wrong-way import: `ledger/instructions.ts` needs `readMergedInto` from the matter index. Move the instructions
-  files above `matters/` if nothing below needs them; otherwise pass the lookup in at the callers.
+- Last wrong-way import: `instructions`, `apply-instruction`, `convert-instructions-v2` and `rule-matches` move from `ledger/`
+  into `matters/`, which leaves zero with no signature change (simulated by the reviewer). `rollback-shape.ts` and
+  `data-migration-gate.test.ts` name their paths and follow.
+- `memory-reads` carries two rules by zone name (`read-effects`, `pure-bun-shell`). Both also name `memory-lookups`, and
+  `your-move.ts` by file. `matter-list.ts` leaves the `whole-reads` exemption of `matters/`: fix its one call, or give it a dated row.
 - Order: `store corrections time identity asks refs runs units index people episodes observations ledger pages intake
   communication-styles appointments search matters owner-requests lookups needs-owner reads observer`, then the root.
-- **Lock:** the `memory-allow-*` zones, their ten exemption rows and the code that permits them are deleted. The
+- **Lock:** the `memory-allow-*` zones, their nine exemption rows and the code that permits them are deleted. The
   `memory-entry` zone holds root files only. A made-up allowance fails.
 
 ### M3. `host/`: real folders, in one order
@@ -110,11 +121,11 @@ The eight imports left, each a small split with no behaviour change:
 1. `acts/deletion-door` → `life-thread`: its three callers pass the thread reads (`DeletionThreadReads` exists).
 2. `acts/change-directory-entry` → `setup/init`: `listRow` moves to where `truth/` is written.
 3. `integrations` → `night/backfill`: the estimate, progress and state readers become `integrations/backfill-estimate.ts`.
-4. `platform/host-platform` → `windows`: the Windows adapter and the leaf files it needs move to `platform/`, beside the
-   Mac's. If one of them needs a higher host folder, the entry point passes the adapter in.
+4. `platform/host-platform` → `windows`: the Windows adapter, its eight leaf files, `whatsapp-link-health` and `open-page.ps1`
+   move to `platform/`, beside the Mac's. `embedded.d.ts` widens.
 5. and 6. `processes/voice` and `setup/mac-steps` → `backups/backup`: `readBackupTarget` moves below both.
-7. `settings-gate` → `setup/mac-steps`: the settings screen's read (`readSettingsView`) leaves the writer's file. The
-   writer stays alone in `settings-gate.ts`.
+7. `settings-gate` → `setup/mac-steps`: the settings screen's read (`readSettingsView`) leaves the writer's file for
+   `setup/`, which sits above `settings/`. The writer stays alone in `settings-gate.ts`.
 8. `settings-gate` → `setup/init`: `EngineChoice` moves to `core/engine.ts`.
 
 - Order, lowest first: `platform health inbox connector updates processes outputs artifacts bridges integrations
@@ -122,6 +133,8 @@ The eight imports left, each a small split with no behaviour change:
   status night commands http windows`, then `cli.ts` and `gateway.ts`. The builder may swap neighbours the graph leaves free.
 - **Lock:** `host/` gets the same generated order and test as `memory/`. `HOST_FULL` and `HOST_BASE` are deleted. Test
   files keep their own zone, as in `memory/`.
+- `scripts/gates/hosted-plan.ts` picks the packaged Mac and Windows proofs by folder name. Its patterns gain `bridges/`,
+  `updates/` and the files now in `platform/`.
 
 ### M4. Voice client, phone push and source doors
 
@@ -129,14 +142,16 @@ The eight imports left, each a small split with no behaviour change:
 - `voice-server-push` and `hey-life-state` become `phone-push/`, above `voice-server/`. Phone notifications then have a home.
 - **SQL lock:** the queries on the voice store in `event-channels`, `hear-press`, `marked-wake-ends`, `conversation-summaries`
   and `find-refs` move beside the store. The store handle stops exposing `db`, so the compiler refuses the next one.
-  Transactions spanning the caller's writes keep their scope through one method.
+  Transactions spanning the caller's writes keep their scope through one method, and the store gains its own close. Tests use
+  one test-only opener. A check keeps SQL on the voice tables inside `voice-server/`; backup and restore are named exceptions.
 - **Source doors lock:** each source family names the files outsiders may import. Today that is one file for 12 families.
   A second one fails.
 - The chat half of `sources/shared/contract.ts` moves to `chat-contract.ts`. Text helpers leave the contract. WhatsApp's
   arrival rule leaves `archive/archived.ts` for its descriptor.
 - `memory/owner-requests/fix-owner-requests.ts` stops calling bridges: the watcher passes in host's check results.
-- **Public surface lock:** a shrink-only count, per folder, of files imported from outside their layer, for `memory/`,
-  `host/` and `voice-server/`. It starts at the count measured after the moves.
+- **Public surface lock:** `scripts/gates/public-surface.json` lists every file imported from outside its layer, for `memory/`,
+  `host/` and `voice-server/`. An import of an unlisted file fails, and so does a listed file nobody imports. A builder may add
+  a line, so opening an internal file becomes a visible choice. In 81 recent server commits, five would have added one.
 
 ### M5. Outgoing, cards and platform
 
@@ -151,12 +166,14 @@ The eight imports left, each a small split with no behaviour change:
 
 ### M6. Agents and models
 
-1. Wake policy: one table keyed by event name (at once, his words, cause, action time) in `agent-service/wakes/`. A new
-   event without a row does not compile. Current answers are recorded as a table test first and must not change. Reads that
-   host needs stay in `agent-service-reads/`.
+1. Wake policy: one table keyed by event name, in `agent-service-reads/` beside `requested-work.ts`, which both sides may
+   import. Its columns are at once, his words, his own, cause and action time. "His words" and "his own" stay apart: the second
+   also covers his card answers and revision requests. A new event without a row does not compile. Current answers are recorded as a table test first and must not change.
 2. `agent-tool-server.ts` serves agent tools only. T3's claim, pairing and setup handlers move to `runtimes/t3/`;
-   `mainSessionFetch` moves to `main-session/`. Authentication order is unchanged and tested per route.
-3. The three copies of the provider label become one. The 13 `codex*` files move to `models/providers/codex/`. The four
+   `mainSessionFetch` moves to `main-session/`. Each moved handler keeps its own admission check,
+   tested per route: the claim route refuses any `Origin`; pairing, setup and main-session need the local key.
+3. The three copies of the provider label become one. The 13 `codex*` files move to `models/providers/codex/`, with `windows-codex.yml`,
+   `portable.yml` and the hosted-plan patterns that name them. The four
    turn constants used only by agents leave `host/http/tools/shared-write.ts`.
 4. **Lock:** only `agent-service/runtimes/`, plus the named entry files, may import `runtimes/t3`.
 
@@ -192,8 +209,12 @@ The eight imports left, each a small split with no behaviour change:
 
 ## Left out, with reasons
 
+- **Payment files from bridged chats.** A bridged file's id is its media address, not its message, and one address can sit in
+  several messages. Accepting the first live one could accept a file whose cited copy was deleted. Today's refusal is safe and
+  tells the agent to cite the message.
+
 - **A plugin interface, facades, barrels.** No second user yet. The locks make one possible later.
-- **Renaming `core/outputs.ts`, a subfolder for `core/` words.** About 25 importers for a nicer name.
+- **Renaming `core/outputs.ts` and `host/connector/`, a subfolder for `core/` words.** About 25 importers for a nicer name.
 - **Storing model provenance as free text, bridge clean-up on removal, splitting 1:1 network icons and colours.** Each
   helps only when something is deleted, or is the client's own data.
 - **Merging `plan/` and `docs/plans/`.** 322 files and their links for no behaviour. One sentence says which is current.
@@ -204,7 +225,7 @@ The eight imports left, each a small split with no behaviour change:
 ## Order and conflicts
 
 ```
-Server:  M1 → M2 → M3 → M4 → M5, M6 (parallel) → M8
+Server:  M1 → M1b → M2 → M3 → M4 → M5, M6 (parallel) → M8
 Voice:   M7 (any time after M1)
 iPhone:  I1 → I2 → I3 → I4
 ```
@@ -214,6 +235,9 @@ iPhone:  I1 → I2 → I3 → I4
 - Open PRs overlap: #4670 (92 files), #4673, #4674, #4675. Git follows renames, so their edits merge. Before M2, M3 and I2
   land, their threads get one message naming the moved folders. A move PR is made fresh from main by script, reviewed and
   landed the same hour. If main moved, the script runs again.
+- Git does not fix imports in files another PR adds. Whoever lands second runs the workspace type check. #4674 and #4675 go
+  before M3 if they are ready.
+- M2, M3 and M4 change the hash `rollbackShape` takes of paths and code. No stored format changes; each PR says so.
 - Each PR leaves main working. Stopping after any of them loses nothing.
 
 ## Checks
@@ -222,7 +246,7 @@ iPhone:  I1 → I2 → I3 → I4
 | --- | --- |
 | A move changes behaviour | For every moved file, its text without import lines and paths equals the old one. Script output goes in the proof. |
 | A path used at run time breaks | Search moved files for `import.meta`, `new URL`, worker and script paths. Build both hosts' bundles on hosted CI. |
-| A gate goes silent | The dead-path gate, and one failing example per rule whose path changed. |
+| A gate goes silent | The dead-config gate, the before and after comparison (D8), and one failing example per rule whose path changed. |
 | A send or privacy door loosens | Pinned lists keep their size. `what-leaves` and `send-door` pass. An independent reviewer compares them. |
 | A lock does nothing | Each lock's test holds a made-up violation that fails, and one real violation is tried by hand and shown. |
 | Shared code breaks the voice server or scripts | Type check of the whole workspace, not only the server. |
@@ -239,7 +263,8 @@ change, no looser gate and no public release.
 
 ## Milestones
 
-- [ ] Bugs and dead-path gate · M1
+- [ ] Bugs and dead-config gate · M1
+- [ ] Door understands a folder split · M1b
 - [ ] Memory order · M2
 - [ ] Host order · M3
 - [ ] Voice client, push, source doors · M4
@@ -251,3 +276,9 @@ change, no looser gate and no public release.
 - [ ] One bridge sign-in · I3
 - [ ] Pendants · I4
 - [ ] The map · M8
+
+## Review record
+
+- Round 1, `6446e81fe8`, independent Opus 5.6: `Plan: reshape`. Simulations of M2 and M3 confirmed. Six blockers, all adopted:
+  the door's zone rule, shrink-only against ordinary work, silent zone names and regexes, the last memory import, the
+  payment fix (dropped) and the home of the wake table.
