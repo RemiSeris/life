@@ -60,6 +60,7 @@ struct SetupReplayGateway: WebAddressGateway {
     var onReadInfo: (@MainActor () async -> Void)?
     var readInfoCount = 0
     var opened: [URL] = []
+    var icloud = ""
     var languageReader: (@MainActor ([String], Bool) async -> Result<LanguageMode, HelperReadFailure>)?
     let defaults: UserDefaults
     let supervisor: Supervisor
@@ -109,7 +110,7 @@ struct SetupReplayGateway: WebAddressGateway {
                     if let read = self.languageReader { return await read(names, capable) }
                     return self.languageResult
                 },
-                icloudAccounts: { "" },
+                icloudAccounts: { self.icloud },
                 open: { self.opened.append($0) }, activate: { self.activations += 1 },
                 closeWindow: { self.closed += 1 },
                 signIn: { _, _, _, _ in },
@@ -672,6 +673,7 @@ func alwaysOnPowerFlowOnInit() async throws {
     await setupAccepted.refresh()
     setupAccepted.name = "Sample Owner"
     #expect(setupAccepted.keepsAwake == true)
+    setupAccepted.confirmYou()
     await setupAccepted.pick(.claude)
     let initAccepted = try #require(accepted.ran.first { $0.first == "init" })
     let idxAccepted = try #require(initAccepted.firstIndex(of: "--never-sleep"))
@@ -688,6 +690,7 @@ func alwaysOnPowerFlowOnInit() async throws {
     defer { declined.supervisor.stop(); setupDeclined.pause() }
     await setupDeclined.refresh()
     setupDeclined.name = "Sample Owner"
+    setupDeclined.confirmYou()
     await setupDeclined.pick(.claude)
     #expect(declined.ran.filter { $0 == ["settings", "never-sleep", "grant"] }.count == 1)
     #expect(declined.ran.contains(["settings", "set", "host.neverSleep", "false", "--setup"]))
@@ -702,6 +705,7 @@ func alwaysOnPowerFlowOnInit() async throws {
     await setupOff.refresh()
     setupOff.name = "Sample Owner"
     setupOff.keepsAwake = false
+    setupOff.confirmYou()
     await setupOff.pick(.claude)
     let initOff = try #require(off.ran.first { $0.first == "init" })
     let idxOff = try #require(initOff.firstIndex(of: "--never-sleep"))
@@ -803,6 +807,7 @@ func phoneValidationStaysOnYou() async throws {
         setup.phone = valid
         #expect(!setup.hasInvalidPhone && setup.youAnswer != nil)
     }
+    setup.confirmYou()
     let command = try #require(setup.aiCommand)
     let at = try #require(command.firstIndex(of: "--phone"))
     #expect(command[at + 1] == "+33612345678")
@@ -873,6 +878,7 @@ internal func retryFirstSetup() async throws {
     defer { replay.supervisor.stop(); setup.pause() }
     await setup.refresh()
     setup.name = "Example"
+    setup.confirmYou()
     setup.ai = .codexCLI
     let command = try #require(setup.aiCommand)
     #expect(command.first == "init")
@@ -1122,7 +1128,8 @@ internal func googleSignInOneAtATime() async throws {
     setup.toggle(try #require(setup.sourceIntegrations.first { $0.id == "google" }))
     setup.googleEmail = "ana@example.test"
     #expect(setup.googleSignInNote == nil)
-    #expect(Setup.googleUnverifiedNote.contains("Advanced"))
+    #expect(Setup.googleUnverifiedNote.contains("permission to send mail"))
+    #expect(Setup.googleUnverifiedNote.contains("Connecting sends nothing"))
 
     let first: Task<Void, Never> = Task { await setup.connectOrAdvance() }
     try await eventually { setup.isSigningInToGoogle }
@@ -1138,6 +1145,67 @@ internal func googleSignInOneAtATime() async throws {
     #expect(!setup.isSigningInToGoogle && setup.googleSignInNote == nil)
     #expect(setup.rowWhy["google"]?.contains("Google Workspace") == true)
     #expect(!setup.ticked.contains("google"))
+}
+
+@MainActor
+@Test("wp1-identity-confirmation: iCloud email is suggested (never silently saved), edits invalidate confirmation")
+internal func wp1IdentityConfirmationAndSuggestedEmail() async throws {
+    let replay: Replay = try Replay(started: false, paired: false, fullDiskAccess: true)
+    replay.icloud = "hidden-icloud@example.test"
+    let setup: Setup = replay.setup()
+    defer { replay.supervisor.stop(); setup.pause() }
+    await setup.start()
+    setup.pause()
+    // Discovered iCloud address stays in suggestedEmail; never silently populates hidden email field.
+    #expect(setup.suggestedEmail == "hidden-icloud@example.test")
+    #expect(setup.email.isEmpty)
+    setup.begin()
+    #expect(setup.step == .you)
+    setup.name = "Sample Person"
+    setup.confirmYou()
+    #expect(setup.step == .ai)
+    #expect(setup.hasMatchingIdentityConfirmation)
+    setup.ai = .claude
+    let cmd: [String] = try #require(setup.aiCommand)
+    #expect(!cmd.contains("--email"))
+    // Editing email or power invalidates the frozen confirmation and refuses init until re-confirmed.
+    setup.keepsAwake = false
+    #expect(!setup.hasMatchingIdentityConfirmation)
+    #expect(setup.aiCommand == nil)
+    // Explicitly accepting the suggestion populates email and requires fresh confirmation.
+    setup.acceptSuggestedEmail()
+    #expect(setup.email == "hidden-icloud@example.test" && setup.suggestedEmail == nil)
+    setup.jump(to: .you)
+    setup.confirmYou()
+    let cmdWithEmail: [String] = try #require(setup.aiCommand)
+    #expect(cmdWithEmail.contains("--email") && cmdWithEmail.contains("hidden-icloud@example.test"))
+    #expect(cmdWithEmail.contains("--never-sleep") && cmdWithEmail.contains("false"))
+
+    // Holding the post-init power grant open must keep `.ai` visible (never flash back to `.you`).
+    let grantReplay: Replay = try Replay(started: false, paired: false, fullDiskAccess: true)
+    let startedInfo: Info = try answer(started: true, paired: false, wanted: [])
+    let (grantGate, releaseGrant) = AsyncStream<Void>.makeStream()
+    var enteredGrant = false
+    grantReplay.holdRun = { args in
+        if args == ["settings", "never-sleep", "grant"] {
+            enteredGrant = true
+            for await _ in grantGate { break }
+            grantReplay.info = startedInfo
+        }
+    }
+    grantReplay.replies["settings never-sleep grant"] = (0, #"{"granted":true}"#, "")
+    let grantSetup: Setup = grantReplay.setup()
+    defer { releaseGrant.finish(); grantReplay.supervisor.stop(); grantSetup.pause() }
+    await grantSetup.refresh()
+    grantSetup.begin()
+    grantSetup.name = "Sample Person"
+    grantSetup.confirmYou()
+    let pickTask: Task<Void, Never> = Task { await grantSetup.pick(.claude) }
+    try await eventually { enteredGrant }
+    #expect(grantSetup.step == .ai)
+    releaseGrant.finish()
+    await pickTask.value
+    #expect(grantSetup.confirmedIdentity == nil)
 }
 
 @MainActor
@@ -1215,6 +1283,7 @@ internal func codexInitialSetupLinkedAndRetry() async throws {
     defer { releaseRestart.finish(); replay.supervisor.stop(); setup.pause() }
     await setup.refresh()
     setup.name = "Sample Owner"
+    setup.confirmYou()
     replay.holdRun = { args in
         if args.first == "init" { replay.info = startedInfo }
     }
@@ -1260,6 +1329,7 @@ internal func codexInitialSetupStaysSeparate() async throws {
     defer { replay.supervisor.stop(); setup.pause() }
     await setup.refresh()
     setup.name = "Sample Owner"
+    setup.confirmYou()
     replay.holdRun = { args in
         if args.first == "init" { replay.info = startedInfo }
     }
@@ -1691,8 +1761,14 @@ internal func preInitDeepLinkAndAlwaysOnPersistence() async throws {
     let reopened = withFDA.setup()
     defer { reopened.pause() }
     await reopened.refresh()
-    #expect(reopened.step == .ai)
+    // Reopening pre-init returns to YouStep with keepsAwake=false preserved so unconfirmed defaults never run init.
+    #expect(reopened.step == .you)
     #expect(reopened.keepsAwake == false)
+    reopened.ai = .claude
+    #expect(reopened.aiCommand == nil)
+    reopened.name = "Sample Owner"
+    reopened.confirmYou()
+    #expect(reopened.step == .ai)
     await reopened.pick(.claude)
     let initRun = try #require(withFDA.ran.first { $0.first == "init" })
     let nsIndex = try #require(initRun.firstIndex(of: "--never-sleep"))
