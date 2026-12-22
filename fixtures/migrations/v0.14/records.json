@@ -53,15 +53,47 @@
     "withOptionalFields": {
       "agentReportSenders": ["alerts@agents.example.test"],
       "agentService": {
+        "agentsRepo": "/tmp/made-up-agents-repo",
         "autoUpdateProviders": false,
         "backgroundCompaction": true,
+        "claudeLogin": {
+          "configDir": "/tmp/made-up-claude",
+          "email": "owner@example.test"
+        },
         "defaultSelection": {
           "instanceId": "codex",
-          "model": "gpt-5"
+          "model": "gpt-5",
+          "options": [{ "id": "reasoningEffort", "value": "medium" }]
+        },
+        "initiative": {
+          "requestedSince": "2026-10-09T10:00:00.000Z",
+          "since": "2026-10-09T09:00:00.000Z"
+        },
+        "instanceDefaults": {
+          "codex": {
+            "model": "gpt-5",
+            "options": [{ "id": "reasoningEffort", "value": "medium" }]
+          }
         },
         "keepAwake": true,
         "off": false,
         "promptSuggestions": true,
+        "requestedWorkSince": "2026-10-09T10:00:00.000Z",
+        "roleSelections": {
+          "main": {
+            "instanceId": "codex",
+            "model": "gpt-5"
+          }
+        },
+        "scopes": {
+          "area:work": {
+            "allowed": ["codex"],
+            "selection": {
+              "instanceId": "codex",
+              "model": "gpt-5"
+            }
+          }
+        },
         "setupProvider": "codex"
       },
       "appointmentsCalendar": {
@@ -72,6 +104,7 @@
       "backfillFrom": "2026-10-01",
       "backup": {
         "off": false,
+        "password": "echo made-up",
         "repository": "~/made-up-backup"
       },
       "budget": {
@@ -117,6 +150,7 @@
         "speed": "balanced"
       },
       "pastCalendar": {
+        "account": "owner@example.test",
         "calendar": "Life"
       },
       "payments": {
@@ -140,13 +174,73 @@
         "relationships": {}
       },
       "phone": {
+        "androidSyncOn": true,
         "appearance": "auto",
+        "composerScreenCapture": true,
         "dictation": "apple",
         "messagingRows": "chat",
+        "noPendant": false,
+        "notificationWording": {
+          "answer": {
+            "body": "{original}",
+            "title": "Answer"
+          },
+          "calendar": {
+            "body": "{original}",
+            "title": "Calendar"
+          },
+          "draftReady": {
+            "title": "Draft ready"
+          },
+          "exactAlert": {
+            "body": "{original}",
+            "title": "Alert"
+          },
+          "failure": {
+            "body": "{original}",
+            "title": "Failed"
+          },
+          "heard": {
+            "body": "{original}",
+            "title": "Heard"
+          },
+          "requestPreviewUnavailable": {
+            "body": "{original}",
+            "title": "New request"
+          },
+          "voiceWaiting": {
+            "body": "{original}",
+            "title": "Voice waiting"
+          }
+        },
+        "pendantBatteryWarning": 20,
+        "pendantLight": 35,
+        "pendantLightOff": false,
+        "pendantStorageWarning": 80,
         "siri": true
       },
-      "preferences": {},
-      "reporting": {},
+      "preferences": {
+        "askWithinDays": 3,
+        "autoAddDaily": 5,
+        "calendarReminderMinutes": 10,
+        "callsPastSpendingStop": 2,
+        "cardDeadlineMarginHours": 4,
+        "cardMaxHoldHours": 24,
+        "eventWakeGapMinutes": 15,
+        "importantWorkStopTimes": 2,
+        "minInterruptImpact": "medium",
+        "notNowHoldHours": 6,
+        "ownPromiseWaitHours": 12,
+        "pastMonthWakeDelayMinutes": 30,
+        "urgentWithinHours": 24,
+        "wakeSettleSeconds": 10,
+        "workSpendingStopPercent": 20
+      },
+      "reporting": {
+        "analytics": false,
+        "diagnostics": false,
+        "setup": false
+      },
       "reposFolder": "~/Work",
       "search": {
         "semanticModel": true
@@ -166,7 +260,109 @@
       },
       "voiceGuessesShown": true,
       "voiceNaming": true
-    }
+    },
+    "selectableChoiceVariants": [
+      { "phone": { "dictation": "apple" } },
+      { "phone": { "dictation": "host" } },
+      { "phone": { "dictation": "remote" } },
+      { "phone": { "pendantLight": 10 } },
+      { "phone": { "pendantLight": 35 } },
+      { "phone": { "pendantLight": 65 } },
+      { "phone": { "pendantLight": 100 } },
+      { "phone": { "pendantBatteryWarning": 0 } },
+      { "phone": { "pendantBatteryWarning": 10 } },
+      { "phone": { "pendantBatteryWarning": 20 } },
+      { "phone": { "pendantBatteryWarning": 30 } },
+      { "phone": { "pendantStorageWarning": 0 } },
+      { "phone": { "pendantStorageWarning": 70 } },
+      { "phone": { "pendantStorageWarning": 80 } },
+      { "phone": { "pendantStorageWarning": 90 } },
+      { "phone": { "messagingRows": "chat" } },
+      { "phone": { "messagingRows": "person" } },
+      { "phone": { "appearance": "auto" } },
+      { "phone": { "appearance": "dark" } },
+      { "phone": { "appearance": "light" } },
+      { "preferences": { "minInterruptImpact": "low" } },
+      { "preferences": { "minInterruptImpact": "medium" } },
+      { "preferences": { "minInterruptImpact": "high" } },
+      { "preferences": { "calendarReminderMinutes": 0 } },
+      { "preferences": { "calendarReminderMinutes": 10 } },
+      { "preferences": { "calendarReminderMinutes": 30 } },
+      { "preferences": { "calendarReminderMinutes": 60 } },
+      { "voice": { "heyLifeTranscriber": "local" } },
+      { "voice": { "heyLifeTranscriber": "mai" } },
+      { "voice": { "transcriber": "local" } },
+      { "voice": { "transcriber": "hybrid" } },
+      { "voice": { "transcriber": "mai" } },
+      { "engine": "claude" },
+      { "engine": "codex" },
+      { "engine": "allmodels" },
+      { "engine": "openrouter" },
+      { "backfillEngine": "claude" },
+      { "backfillEngine": "codex" },
+      { "backfillEngine": "allmodels" },
+      { "backfillEngine": "openrouter" },
+      { "memoryTier": "fast" },
+      { "memoryTier": "main" },
+      { "memoryTier": "deep" },
+      { "openrouter": { "speed": "balanced" } },
+      { "openrouter": { "speed": "cheapest" } },
+      { "openrouter": { "speed": "fastest" } },
+      { "todoList": { "backend": "reminders" } },
+      { "todoList": { "account": "owner@example.test", "backend": "google" } },
+      {
+        "sources": [
+          "voice",
+          "line",
+          "instagram",
+          "messenger",
+          "linkedin",
+          "telegram",
+          "whatsapp",
+          "imessage",
+          "phone",
+          "mail",
+          "gmail",
+          "github",
+          "git",
+          "screen",
+          "apple-health",
+          "photos",
+          "notes",
+          "claude",
+          "chatgpt",
+          "told-life",
+          "agent"
+        ]
+      },
+      {
+        "memory": {
+          "hiddenSources": [
+            "voice",
+            "line",
+            "instagram",
+            "messenger",
+            "linkedin",
+            "telegram",
+            "whatsapp",
+            "imessage",
+            "phone",
+            "mail",
+            "gmail",
+            "github",
+            "git",
+            "screen",
+            "apple-health",
+            "photos",
+            "notes",
+            "claude",
+            "chatgpt",
+            "told-life",
+            "agent"
+          ]
+        }
+      }
+    ]
   },
   "instructionsV1": [
     {
