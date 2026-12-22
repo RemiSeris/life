@@ -1,3 +1,4 @@
+import { verify as cryptoVerify } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -25,8 +26,116 @@ const dir = join(LIFE_STATE_DIR, "host-update");
 export const windowsVersion = process.env.LIFE_VERSION ?? "0.1.0";
 const semver = /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/;
 const hex = /^[a-f0-9]{64}$/;
-export function isRecoverableFullAsset(asset: FeedAsset, shape: string) {
-  return (
+export const MIGRATION_STALL_LIMIT_MS = 120 * SECOND;
+
+/** Signed release metadata independently authenticating upgrade eligibility and protocol compatibility. */
+export interface SignedReleaseMetadata {
+  platform: "mac" | "windows";
+  recoveryProtocol: number;
+  rollbackShape: string;
+  sha256: string;
+  size: number;
+  targetPhoneProtocolRange?: string;
+  targetProtocolRange?: string;
+  version: string;
+}
+
+const canonicalReleaseMetadataOf = (m: SignedReleaseMetadata): string =>
+  JSON.stringify({
+    platform: m.platform,
+    recoveryProtocol: m.recoveryProtocol,
+    rollbackShape: m.rollbackShape.toLowerCase(),
+    sha256: m.sha256.toLowerCase(),
+    size: m.size,
+    ...(m.targetPhoneProtocolRange === undefined
+      ? {}
+      : { targetPhoneProtocolRange: m.targetPhoneProtocolRange }),
+    ...(m.targetProtocolRange === undefined
+      ? {}
+      : { targetProtocolRange: m.targetProtocolRange }),
+    version: m.version,
+  });
+
+/**
+ * Verifies an Ed25519 signature over canonical release metadata so remote install eligibility never relies
+ * solely on unauthenticated feed fields or same-feed hashes.
+ */
+export function verifySignedReleaseMetadata(
+  metadata: SignedReleaseMetadata,
+  signatureBase64: string,
+  publicKeyPem: string
+): boolean {
+  if (
+    !semver.test(metadata.version) ||
+    !hex.test(metadata.rollbackShape.toLowerCase()) ||
+    !hex.test(metadata.sha256.toLowerCase()) ||
+    !Number.isSafeInteger(metadata.size) ||
+    metadata.size <= 0 ||
+    !Number.isSafeInteger(metadata.recoveryProtocol) ||
+    metadata.recoveryProtocol < 1
+  ) {
+    return false;
+  }
+  try {
+    return cryptoVerify(
+      null,
+      Buffer.from(canonicalReleaseMetadataOf(metadata), "utf8"),
+      publicKeyPem,
+      Buffer.from(signatureBase64, "base64")
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Pinned release-metadata Ed25519 public key (PEM) supplied at build/rehearsal time, if configured. */
+const releaseMetadataPublicKey = (override?: string): string | undefined => {
+  const raw = override ?? process.env.LIFE_RELEASE_METADATA_PUBLIC_KEY;
+  return raw !== undefined && raw.trim().length > 0 ? raw.trim() : undefined;
+};
+
+/**
+ * Verifies signed release metadata carried on a Windows `FeedAsset` against `publicKeyPem`.
+ * Returns `true` only when the signature is present and valid over canonical release fields.
+ */
+export function verifyFeedAssetMetadata(
+  asset: FeedAsset,
+  publicKeyPem = releaseMetadataPublicKey()
+): boolean {
+  if (
+    publicKeyPem === undefined ||
+    asset.ReleaseMetadataSignature === undefined ||
+    asset.RollbackShape === undefined
+  ) {
+    return false;
+  }
+  return verifySignedReleaseMetadata(
+    {
+      platform: "windows",
+      recoveryProtocol: asset.RecoveryProtocol ?? 2,
+      rollbackShape: asset.RollbackShape,
+      sha256: asset.SHA256,
+      size: asset.Size,
+      ...(asset.TargetPhoneProtocolRange === undefined
+        ? {}
+        : { targetPhoneProtocolRange: asset.TargetPhoneProtocolRange }),
+      ...(asset.TargetProtocolRange === undefined
+        ? {}
+        : { targetProtocolRange: asset.TargetProtocolRange }),
+      version: asset.Version,
+    },
+    asset.ReleaseMetadataSignature,
+    publicKeyPem
+  );
+}
+
+export function isRecoverableFullAsset(
+  asset: FeedAsset,
+  installedShape: string,
+  options: { publicKeyPem?: string } = {}
+) {
+  const targetShape = asset.RollbackShape?.toLowerCase() ?? "";
+  const baseValid =
     semver.test(asset.Version) &&
     asset.Type === "Full" &&
     asset.PackageId === "LifeApp" &&
@@ -36,9 +145,70 @@ export function isRecoverableFullAsset(asset: FeedAsset, shape: string) {
     Number.isSafeInteger(asset.Size) &&
     asset.Size > 0 &&
     hex.test(asset.SHA256.toLowerCase()) &&
-    hex.test(shape) &&
-    asset.RollbackShape === shape
-  );
+    hex.test(installedShape) &&
+    hex.test(targetShape);
+  if (!baseValid) {
+    return false;
+  }
+  const publicKeyPem = releaseMetadataPublicKey(options.publicKeyPem);
+  const protocol = asset.RecoveryProtocol ?? 1;
+  // Whenever signed metadata is present or a pinned release key is configured, verify authenticity first.
+  const hasSignedMetadata =
+    asset.ReleaseMetadataSignature !== undefined || publicKeyPem !== undefined;
+  const authenticated = hasSignedMetadata
+    ? verifyFeedAssetMetadata(asset, publicKeyPem)
+    : false;
+  if (hasSignedMetadata && !authenticated) {
+    return false;
+  }
+  // Cross-shape schema-changing upgrades require authenticated protocol v2+ release metadata.
+  if (targetShape !== installedShape) {
+    return protocol >= 2 && authenticated;
+  }
+  return true;
+}
+
+/** Builds the exact PowerShell watcher argv used by `armRecovery`, carrying installed shape, target shape and protocol. */
+export function recoveryWatcherArgsOf(input: {
+  attemptId: string;
+  installedShape: string;
+  oldVersion: string;
+  parentId: number;
+  scriptPath: string;
+  asset: FeedAsset;
+}): string[] {
+  const targetShape = input.asset.RollbackShape ?? input.installedShape;
+  const recoveryProtocol = input.asset.RecoveryProtocol ?? 2;
+  return [
+    "-NoProfile",
+    "-NonInteractive",
+    "-WindowStyle",
+    "Hidden",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    `"${input.scriptPath}"`,
+    "-Attempt",
+    input.attemptId,
+    "-Old",
+    input.oldVersion,
+    "-Target",
+    input.asset.Version,
+    "-PackageName",
+    input.asset.FileName,
+    "-Digest",
+    input.asset.SHA256,
+    "-Bytes",
+    String(input.asset.Size),
+    "-Shape",
+    input.installedShape,
+    "-TargetShape",
+    targetShape,
+    "-RecoveryProtocol",
+    String(recoveryProtocol),
+    "-ParentId",
+    String(input.parentId),
+  ];
 }
 
 function readSmall<T>(file: string) {
@@ -142,11 +312,14 @@ export function outcome() {
         ? { phase: t.phase, target }
         : undefined;
     }
-    case "manual": {
-      return { phase: t.phase, target };
+    case "manual":
+    case "repairNeeded": {
+      return { phase: "manual", target };
     }
     case "prepared":
     case "installing":
+    case "preflight":
+    case "migrating":
     case "validating":
     case "restoring":
     case "restarting": {
@@ -271,32 +444,18 @@ export async function armRecovery(asset: FeedAsset) {
     "v1.0",
     "powershell.exe"
   );
-  const watcherArgs = [
-    "-NoProfile",
-    "-NonInteractive",
-    "-WindowStyle",
-    "Hidden",
-    "-ExecutionPolicy",
-    "Bypass",
-    "-File",
-    `"${script}"`,
-    "-Attempt",
-    id,
-    "-Old",
-    windowsVersion,
-    "-Target",
-    asset.Version,
-    "-PackageName",
-    asset.FileName,
-    "-Digest",
-    asset.SHA256,
-    "-Bytes",
-    String(asset.Size),
-    "-Shape",
-    String(asset.RollbackShape),
-    "-ParentId",
-    String(process.pid),
-  ].join(" ");
+  const installedShape = readFileSync(
+    join(current, "resources", "rollback-shape.txt"),
+    "utf-8"
+  ).trim();
+  const watcherArgs = recoveryWatcherArgsOf({
+    asset,
+    attemptId: id,
+    installedShape,
+    oldVersion: windowsVersion,
+    parentId: process.pid,
+    scriptPath: script,
+  }).join(" ");
   // Bun.spawn({ detached: true }) passes DETACHED_PROCESS (no console -> powershell.exe 5.1 exits 0 immediately),
   // while non-detached Bun.spawn terminates the watcher when the supervisor exits for Update.exe.
   // Start-Process -WindowStyle Hidden detaches with a hidden console so the watcher survives supervisor exit.

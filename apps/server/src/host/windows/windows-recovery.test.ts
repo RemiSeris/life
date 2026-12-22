@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,10 @@ import { updateLoopOf } from "./update";
 import {
   isRecoverableFullAsset,
   mayOffer,
+  recoveryWatcherArgsOf,
   takeDecision,
+  verifyFeedAssetMetadata,
+  verifySignedReleaseMetadata,
 } from "./windows-recovery";
 
 const shape = "a".repeat(64);
@@ -22,7 +26,7 @@ const full: FeedAsset = {
   RollbackShape: shape,
 };
 
-test("only an exact Full with the installed store shape can qualify, release defaults off", () => {
+test("only an exact Full with the installed store shape can qualify without signed v2 metadata, release defaults off", () => {
   expect(isRecoverableFullAsset(full, shape)).toBe(true);
   expect(mayOffer(full)).toBe(false);
   for (const patch of [
@@ -37,6 +41,7 @@ test("only an exact Full with the installed store shape can qualify, release def
     expect(isRecoverableFullAsset({ ...full, ...patch }, shape)).toBe(false);
   }
 });
+
 test("decisions bind to one fresh offer, are bounded and consumed once", () => {
   const dir = mkdtempSync(join(tmpdir(), "update-"));
   try {
@@ -290,29 +295,65 @@ test("explicit check reopens a suppressed cold-start target on desktop only", as
   expect(f.downloads()).toBe(0);
 });
 
-test("recover-update.ps1 stays ASCII-safe without unspaced PowerShell arithmetic", () => {
+test("recoveryWatcherArgsOf passes installed -Shape, target -TargetShape, and -RecoveryProtocol to recover-update.ps1", () => {
+  const targetShape = "b".repeat(64);
+  const args = recoveryWatcherArgsOf({
+    asset: { ...full, RecoveryProtocol: 2, RollbackShape: targetShape },
+    attemptId: "11111111-2222-4333-8444-555555555555",
+    installedShape: shape,
+    oldVersion: "1.2.2",
+    parentId: 4242,
+    scriptPath: "C:\\Users\\test\\recover-update.ps1",
+  });
+  expect(args).toContain("-Shape");
+  expect(args[args.indexOf("-Shape") + 1]).toBe(shape);
+  expect(args).toContain("-TargetShape");
+  expect(args[args.indexOf("-TargetShape") + 1]).toBe(targetShape);
+  expect(args).toContain("-RecoveryProtocol");
+  expect(args[args.indexOf("-RecoveryProtocol") + 1]).toBe("2");
+});
+
+test("recover-update.ps1 stays ASCII-safe, syntax-safe, and enforces write-boundary guard before any restore", () => {
   const path = join(import.meta.dir, "recover-update.ps1");
   const script = readFileSync(path, "utf-8");
   expect(Buffer.from(script, "utf8").every((byte) => byte < 128)).toBe(true);
-  // PowerShell lexes `$a-15000`, `(fn)+600000`, `(fn)-$a` and `$a-$b` without spaces as signed tokens, failing parse.
   expect(script).not.toMatch(/(?:\$[\w]+|\))[-+](?:\d+|\$[\w]+)/u);
-  // Get-FileHash is a PS 5.1 .psm1 function that fails to auto-load when PSModulePath is inherited from pwsh 7.
   expect(script).not.toContain("Get-FileHash");
+  // Verify the real PowerShell script stamps writeBoundaryAt + Save-Phase 'migrating' BEFORE writing write-boundary.ack.
+  const stampIdx = script.indexOf("$t.writeBoundaryAt = $now");
+  const saveMigratingIdx = script.indexOf("Save-Phase 'migrating'", stampIdx);
+  const ackWriteIdx = script.indexOf(
+    "[IO.File]::WriteAllText($ackFile",
+    stampIdx
+  );
+  expect(stampIdx).toBeGreaterThan(0);
+  expect(saveMigratingIdx).toBeGreaterThan(stampIdx);
+  expect(ackWriteIdx).toBeGreaterThan(saveMigratingIdx);
+  // Verify Recover checks writeBoundaryAt -> repairNeeded BEFORE any restore copy/swap.
+  const recoverBody = script.slice(script.indexOf("function Recover {"));
+  const guardIdx = recoverBody.indexOf(
+    "if ($t.writeBoundaryAt) { return 'repairNeeded' }"
+  );
+  const restoreIdx = recoverBody.indexOf("Save-Phase 'restoring'");
+  expect(guardIdx).toBeGreaterThan(0);
+  expect(restoreIdx).toBeGreaterThan(0);
+  expect(guardIdx).toBeLessThan(recoverBody.indexOf("$t.restored = $true"));
 });
 
 test.skipIf(process.platform !== "win32")(
-  "recover-update.ps1 parses cleanly under Windows PowerShell 5.1",
+  "recover-update.ps1 parses cleanly and executes real write-boundary transitions under Windows PowerShell 5.1",
   () => {
     const path = join(import.meta.dir, "recover-update.ps1");
+    const ps = join(
+      process.env.SystemRoot ?? "C:\\Windows",
+      "System32",
+      "WindowsPowerShell",
+      "v1.0",
+      "powershell.exe"
+    );
     const parse = Bun.spawnSync(
       [
-        join(
-          process.env.SystemRoot ?? "C:\\Windows",
-          "System32",
-          "WindowsPowerShell",
-          "v1.0",
-          "powershell.exe"
-        ),
+        ps,
         "-NoProfile",
         "-NonInteractive",
         "-Command",
@@ -326,5 +367,134 @@ test.skipIf(process.platform !== "win32")(
     );
     expect(parse.stderr.toString()).toBe("");
     expect(parse.exitCode).toBe(0);
+
+    // Dot-source recover-update.ps1 directly and exercise Wait-Migration + Recover with synthetic journals,
+    // including simulated restart AFTER write-boundary acknowledgement -> repairNeeded (NEVER restoring).
+    const tempDir = mkdtempSync(join(tmpdir(), "life-ps-recovery-"));
+    try {
+      const harness = `
+        . $env:RECOVER_SCRIPT
+        $dir = $env:TEST_DIR
+        $journal = Join-Path $dir 'transaction.json'
+        $attemptId = '11111111-2222-4333-8444-555555555555'
+        $work = Join-Path $dir $attemptId
+        $null = New-Item -ItemType Directory -Force -Path $work
+        $backup = Join-Path $work 'previous'
+        function Installer-Active { return $false }
+        function Identity { return 'new' }
+        function Healthy($v) { throw 'not ready' }
+        function Wait-Healthy($v) { return $false }
+
+        # Case 1: Preflight failure BEFORE write boundary returns 'rollback'
+        $t = [pscustomobject]@{id=$attemptId; old='1.2.2'; target='1.2.3'; shape='${shape}'; targetShape='${"b".repeat(64)}';
+          recoveryProtocol=2; writeBoundaryAt=$null; migrationHeartbeatAt=$null; restored=$false; phase='preflight'; watcher=$PID}
+        $mig = @{ attempt=$attemptId; version='1.2.3'; stage='failed'; requestWriteBoundary=$false; at=(NowMs) }
+        [IO.File]::WriteAllText((Join-Path $work 'migration.json'), ($mig | ConvertTo-Json -Compress))
+        $r1 = Wait-Migration
+        if ($r1 -ne 'rollback') { throw "Expected rollback, got $r1" }
+
+        # Case 2: Real Wait-Migration write-boundary ack branch -> persists transaction.json + emits write-boundary.ack
+        # Override Start-Sleep so a transition to 'failed' after ack happens on the very next poll without waiting 2s.
+        $t.phase = 'preflight'
+        $t.writeBoundaryAt = $null
+        $t.migrationHeartbeatAt = $null
+        Save-Phase 'preflight'
+        $ackPath = Join-Path $work 'write-boundary.ack'
+        $migPath = Join-Path $work 'migration.json'
+        [IO.File]::WriteAllText($migPath, (@{ attempt=$attemptId; version='1.2.3'; stage='migrating'; requestWriteBoundary=$true; at=(NowMs) } | ConvertTo-Json -Compress))
+        function Start-Sleep([int]$Seconds) {
+          # Once write-boundary.ack has been emitted, simulate the migration failing after crossing the write boundary.
+          if (Test-Path -LiteralPath $ackPath) {
+            [IO.File]::WriteAllText($migPath, (@{ attempt=$attemptId; version='1.2.3'; stage='failed'; requestWriteBoundary=$true; at=(NowMs); error='schema failed' } | ConvertTo-Json -Compress))
+          }
+        }
+        $r2 = Wait-Migration
+        if ($r2 -ne 'repairNeeded') { throw "Expected repairNeeded after real ack + failure, got $r2" }
+        if (!(Test-Path -LiteralPath $ackPath)) { throw "Expected write-boundary.ack to be emitted" }
+        $ackBody = (Get-Content -LiteralPath $ackPath -Raw -Encoding UTF8).Trim()
+        if ($ackBody -ne ('"' + $attemptId + '"')) { throw "Unexpected ack body: $ackBody" }
+
+        # Case 3: Reload persisted transaction.json from disk (simulating host reboot/restart after ack) and run Recover.
+        $t = Read-State $journal
+        if ($t.phase -ne 'migrating') { throw "Expected persisted phase migrating, got $($t.phase)" }
+        if (!$t.writeBoundaryAt) { throw "Expected persisted writeBoundaryAt to be stamped" }
+        $r3 = Recover
+        if ($r3 -ne 'repairNeeded') { throw "Expected repairNeeded after disk reload restart, got $r3" }
+        if ($t.restored) { throw "Must never restore after writeBoundaryAt" }
+      `;
+      const run = Bun.spawnSync(
+        [ps, "-NoProfile", "-NonInteractive", "-Command", harness],
+        {
+          env: { ...process.env, RECOVER_SCRIPT: path, TEST_DIR: tempDir },
+          stderr: "pipe",
+          stdout: "pipe",
+        }
+      );
+      expect(run.stderr.toString()).toBe("");
+      expect(run.exitCode).toBe(0);
+    } finally {
+      rmSync(tempDir, { force: true, recursive: true });
+    }
   }
 );
+
+test("isRecoverableFullAsset wires verifySignedReleaseMetadata for authenticated cross-shape upgrades and rejects tampered metadata", () => {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const pubPem = publicKey.export({ format: "pem", type: "spki" }).toString();
+  const nextShape = "b".repeat(64);
+  const metadata = {
+    platform: "windows" as const,
+    recoveryProtocol: 2,
+    rollbackShape: nextShape,
+    sha256: full.SHA256.toLowerCase(),
+    size: full.Size,
+    targetPhoneProtocolRange: "1-2",
+    targetProtocolRange: "1-2",
+    version: full.Version,
+  };
+  const canonical = JSON.stringify({
+    platform: metadata.platform,
+    recoveryProtocol: metadata.recoveryProtocol,
+    rollbackShape: metadata.rollbackShape,
+    sha256: metadata.sha256,
+    size: metadata.size,
+    targetPhoneProtocolRange: metadata.targetPhoneProtocolRange,
+    targetProtocolRange: metadata.targetProtocolRange,
+    version: metadata.version,
+  });
+  const sig = cryptoSign(
+    null,
+    Buffer.from(canonical, "utf8"),
+    privateKey
+  ).toString("base64");
+
+  expect(verifySignedReleaseMetadata(metadata, sig, pubPem)).toBe(true);
+  const signedAsset: FeedAsset = {
+    ...full,
+    RecoveryProtocol: 2,
+    ReleaseMetadataSignature: sig,
+    RollbackShape: nextShape,
+    TargetPhoneProtocolRange: "1-2",
+    TargetProtocolRange: "1-2",
+  };
+  expect(verifyFeedAssetMetadata(signedAsset, pubPem)).toBe(true);
+  // Authenticated v2 metadata unlocks cross-shape upgrades (nextShape !== installed shape).
+  expect(
+    isRecoverableFullAsset(signedAsset, shape, { publicKeyPem: pubPem })
+  ).toBe(true);
+  // Tampering any signed field or removing signature with pinned key fails closed.
+  expect(
+    isRecoverableFullAsset(
+      { ...signedAsset, TargetProtocolRange: "2-2" },
+      shape,
+      { publicKeyPem: pubPem }
+    )
+  ).toBe(false);
+  expect(
+    isRecoverableFullAsset(
+      { ...signedAsset, ReleaseMetadataSignature: undefined },
+      shape,
+      { publicKeyPem: pubPem }
+    )
+  ).toBe(false);
+});

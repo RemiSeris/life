@@ -104,7 +104,7 @@ Extend the existing recovery transaction (`apps/mac/Sources/MacRecovery/Transact
 
 ### 6. Layer-Clean Host Startup Admission & Continuous Minimal Gateway
 
-- **Continuous authenticated minimal gateway (zero blackout during migration):** Start a minimal authenticated HTTP listener serving `/status` and `/host-update` *before* preflight and migration begin, keeping it reachable throughout `Preflight → Migrating → Verifying`:
+- **Continuous authenticated minimal gateway (zero blackout during migration):** Start a minimal authenticated HTTP listener serving `/host-update` + OAuth on the public port (zero new public routes) and local `/status/migration` (beside existing `/status/*` on `LOCAL_PORT`) *before* preflight and migration begin, keeping it reachable throughout `Preflight → Migrating → Verifying`:
   - Authenticates the paired native phone directly from OAuth/pairing state without depending on `settings.json` or `memory/` readers.
   - **Preserves `SECURITY.md` `updateChecks` opt-out independently:** Read the `updateChecks` opt-out independently of strict `settings.json` parsing (e.g. a dedicated local opt-out mirror updated by `changeSetting`, plus raw pre-validation check). Whenever `updateChecks` is `false` **or cannot be verified (unknown)**, **fail closed**: return `Life-Protocol` header alone on `GET /host-update` and refuse all remote lookups and `POST` decisions (`403`).
   - On admission/verification success, hand off cleanly to full connector serving (same port/process promotion) and launch workers.
@@ -288,7 +288,7 @@ Extend existing suites with small synthetic fixtures per materially different st
 
 - [x] Architecture & UX design review Round 1 with Astra · M01
 - [x] Final Astra sign-off (`Plan: passes`) on Revision 4 · M02
-- [ ] Phase 1: Policy, unified data-shape gate & golden fixtures · M03
+- [x] Phase 1: Policy, unified data-shape gate & golden fixtures (PR #4536 merged `0cbc34ca86`) · M03
 - [ ] Phase 2: Write-boundary recovery & continuous minimal gateway · M04
 - [ ] Phase 3: Layer-clean startup admission & staged restore migrations · M05
 - [ ] Phase 4: `/host-update` wire refinements & phone-first update UX · M06
