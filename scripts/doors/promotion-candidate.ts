@@ -159,16 +159,47 @@ const recheckWithProduction = (
     : firstParentLineOf(io, pin, tips.main).find(hasProduction);
 };
 
-/** One fix picked onto `onto` by plumbing; a fix whose parent is `onto` is taken as is. Throws on a conflict. */
+interface PickFailure {
+  detail: string;
+  kind: "conflict" | "infra";
+  sha: string;
+}
+
+type PickResult =
+  | { kind: "conflict" | "infra"; detail: string; sha: string }
+  | { kind: "picked"; sha: string };
+
+class PickConflictError extends Error {
+  constructor(detail: string) {
+    super(detail);
+    this.name = "PickConflictError";
+  }
+}
+
+/** One fix picked onto `onto` by plumbing; a fix whose parent is `onto` is taken as is. Throws PickConflictError on merge conflict. */
 const pickOnto = (io: Io, onto: string, fix: string): string => {
   const parent = io.git(["rev-parse", `${fix}^`]);
   if (parent === onto) {
     return fix;
   }
-  const tree =
-    io
-      .git(["merge-tree", "--write-tree", "--merge-base", parent, onto, fix])
-      .split("\n")[0] ?? "";
+  let treeOut: string;
+  try {
+    treeOut = io.git([
+      "merge-tree",
+      "--write-tree",
+      "--merge-base",
+      parent,
+      onto,
+      fix,
+    ]);
+  } catch (error) {
+    const detail = String(error);
+    if (detail.includes("CONFLICT")) {
+      throw new PickConflictError(detail);
+    }
+    throw error;
+  }
+  const tree = treeOut.split("\n")[0] ?? "";
   const message = io.git(["log", "-1", "--format=%B", fix]);
   // Preserve fix identity and timestamps so re-picking the same prefix yields the same SHA across rounds.
   const [an = "", ae = "", ad = "", cn = "", ce = "", cd = ""] = io
@@ -198,70 +229,120 @@ const pickOnto = (io: Io, onto: string, fix: string): string => {
 
 /**
  * The repaired batch's own candidate: its pin plus only its fixes, picked in main's first-parent order (a fix already in
- * the pin is skipped). Undefined, for today's path, when a fix is a merge, off main's first-parent line or conflicts.
+ * the pin is skipped). Returns `conflict` for genuine merge conflicts / merge commits / off-first-parent fixes, and
+ * `infra` for transient Git failures so infrastructure errors never consume the repair budget.
  */
 const pickedCandidateOf = (
   io: Io,
   pin: string,
   causes: RepairCause[],
   main: string
-): string | undefined => {
-  try {
-    const fixes = new Set(
-      fixesOf(causes)
-        .map((fix: string): string =>
-          io.git(["rev-parse", "--verify", `${fix}^{commit}`])
-        )
-        .filter(
-          (fix: string): boolean =>
-            !io.gitOk(["merge-base", "--is-ancestor", fix, pin])
-        )
-    );
-    const ordered = firstParentLineOf(io, pin, main).filter((sha: string) =>
-      fixes.has(sha)
-    );
-    const isPickable = ordered.every(
-      (fix: string): boolean =>
-        io.git(["rev-list", "--parents", "-n", "1", fix]).split(" ").length ===
-        2
-    );
-    if (ordered.length !== fixes.size || !isPickable) {
-      return undefined;
+): PickResult => {
+  const resolvedFixes: string[] = [];
+  for (const raw of fixesOf(causes)) {
+    let sha: string;
+    try {
+      sha = io.git(["rev-parse", "--verify", `${raw}^{commit}`]);
+    } catch (error) {
+      return {
+        detail: `could not resolve commit: ${String(error)}`,
+        kind: "infra",
+        sha: raw,
+      };
     }
-    let candidate = pin;
-    for (const fix of ordered) {
-      candidate = pickOnto(io, candidate, fix);
+    if (!io.gitOk(["merge-base", "--is-ancestor", sha, pin])) {
+      resolvedFixes.push(sha);
     }
-    return candidate;
-  } catch {
-    return undefined;
   }
+  const uniqueFixes = [...new Set(resolvedFixes)];
+  let line: string[];
+  try {
+    line = firstParentLineOf(io, pin, main);
+  } catch (error) {
+    return {
+      detail: `could not read first-parent line: ${String(error)}`,
+      kind: "infra",
+      sha: pin,
+    };
+  }
+  const firstParentSet = new Set(line);
+  const offLine = uniqueFixes.find(
+    (sha: string): boolean => !firstParentSet.has(sha)
+  );
+  if (offLine !== undefined) {
+    return {
+      detail: "not on main's first-parent line after the pinned snapshot",
+      kind: "conflict",
+      sha: offLine,
+    };
+  }
+  const ordered = line.filter((sha: string) => uniqueFixes.includes(sha));
+  for (const fix of ordered) {
+    let parents: string[];
+    try {
+      parents = io.git(["rev-list", "--parents", "-n", "1", fix]).split(" ");
+    } catch (error) {
+      return {
+        detail: `could not inspect commit parents: ${String(error)}`,
+        kind: "infra",
+        sha: fix,
+      };
+    }
+    if (parents.length !== 2) {
+      return {
+        detail: "merge commit cannot be cherry-picked onto the pinned snapshot",
+        kind: "conflict",
+        sha: fix,
+      };
+    }
+  }
+  let candidate = pin;
+  for (const fix of ordered) {
+    try {
+      candidate = pickOnto(io, candidate, fix);
+    } catch (error) {
+      return {
+        detail: String(error),
+        kind: error instanceof PickConflictError ? "conflict" : "infra",
+        sha: fix,
+      };
+    }
+  }
+  return { kind: "picked", sha: candidate };
 };
 
 /**
- * What a due batch pins. A repaired batch whose production stayed put takes its pin plus its own picked fixes, so main's
- * newer landings stay out; otherwise (a failed pick, an emergency fix) the first main snapshot holding all its fixes,
- * then the first fold holding production. `main` is undefined when the recheck left main.
+ * What a due batch pins. A repaired batch whose production stayed put stays frozen on its pin plus its own picked
+ * fixes, so main's newer landings never enter it; a pick failure returns `pickFailure` instead of expanding to wider
+ * main. Only when production moved (an emergency hotfix) does it fall back to the first fold holding production.
  */
 const promotionRecheckOf = (
   io: Io,
   state: PromotionState,
   tips: Tips
-): { main?: string; pinned?: string } => {
+): { main?: string; pickFailure?: PickFailure; pinned?: string } => {
   const { pinned, repair } = state;
   if (
     state.recheck !== undefined &&
     pinned !== undefined &&
     repair !== undefined
   ) {
-    const picked =
-      tips.production === state.base
-        ? pickedCandidateOf(io, pinned, repair.causes, tips.main)
-        : undefined;
-    if (picked !== undefined) {
-      // The picked candidate exists only in this checkout until pushed: a local ref keeps gc from pruning it.
-      io.git(["update-ref", PICKED_REF, picked]);
-      return { main: picked, pinned };
+    if (tips.production === state.base) {
+      const picked = pickedCandidateOf(io, pinned, repair.causes, tips.main);
+      if (picked.kind === "picked") {
+        // The picked candidate exists only in this checkout until pushed: a local ref keeps gc from pruning it.
+        io.git(["update-ref", PICKED_REF, picked.sha]);
+        return { main: picked.sha, pinned };
+      }
+      dropPickedRef(io);
+      return {
+        pickFailure: {
+          detail: picked.detail,
+          kind: picked.kind,
+          sha: picked.sha,
+        },
+        pinned,
+      };
     }
     dropPickedRef(io);
     const snapshot =
@@ -346,6 +427,7 @@ const pinCandidate = async (
   });
 };
 
+export type { PickFailure };
 export {
   dropPickedRef,
   firstFixedSnapshot,
