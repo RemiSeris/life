@@ -1,11 +1,16 @@
 import { z } from "zod";
 
 import { Refused } from "../../../core/refused";
+import { readMatterById } from "../../../memory/matters/matter-index-reads";
 import {
   CLOSED_PAGE,
   MATTER_STATES,
   oneMatter,
 } from "../../../memory/matters/matter-list";
+import {
+  filterVisibleMatterStepsOf,
+  resolveVisibleMatterSourcesOf,
+} from "../../../memory/matters/matter-visual-cache";
 import { readThreadBook } from "../../../memory/matters/matters";
 import { requestsOnMatterOf } from "../../../memory/owner-requests/owner-request-model";
 import type { RequestForOwner } from "../../../memory/owner-requests/requests-for-owner";
@@ -98,9 +103,16 @@ export const MATTER_TOOLS = [
         forMatters: true,
       });
       const [row] = matterRowsNowOf([matter], open);
+      const talk = readMatterTalk(matter.id);
+      const [sources, steps] = await Promise.all([
+        resolveVisibleMatterSourcesOf(readMatterById(matter.id)),
+        filterVisibleMatterStepsOf(matter.steps),
+      ]);
       return {
         ...row,
-        ...readMatterTalk(matter.id),
+        ...talk,
+        ...(sources.length > 0 ? { sources } : { sources: undefined }),
+        steps,
         requestsForOwner: matterRequestsForOwnerOf(
           // The matter view has no network identities: only this matter's few requests read theirs.
           await withNetworkIdentities<RequestForOwner>(
