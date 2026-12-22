@@ -73,4 +73,4 @@ Two PRs, in order. An independent review on 22 Dec blocked the first draft; its 
 - [x] Voice server runs its own call · Q02
 - [x] Prompt line, on the owner's yes · Q03
 - [x] Helper and dictation exclusion removed · Q04
-- [ ] Upgrade proven, reviewed and landed · Q05
+- [x] Upgrade proven, reviewed and landed · Q05
