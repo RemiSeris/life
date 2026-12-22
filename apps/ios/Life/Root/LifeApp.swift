@@ -362,6 +362,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         guard let ask, ask.isHearing(at: .now) else {
             capture.heyLifeShadow.setOnLevel(nil)
             speechEnd = nil
+            silenceWatchdog?.cancel()
+            silenceWatchdog = nil
             logTurnRecord()
             forgetSmartTurnAudio()
             return
@@ -434,9 +436,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         guard !decoded.isEmpty else { return }
         keepSmartTurnAudio(decoded)
         let sampleRate = Int(PendantAudio.sampleRate)
+        var lastSeedEnd: Date?
         for (start, pcm) in decoded {
             let frames = HeyLifeSpeechEnd.levels(of: pcm, sampleRate: sampleRate)
             let duration = Double(pcm.count) / Double(sampleRate)
+            lastSeedEnd = max(lastSeedEnd ?? start, start.addingTimeInterval(duration))
             record(start: start, frames: frames, duration: duration, wake: wake)
             guard ask.phase == .listening, ask.sent == nil, speechEnd?.wake == wake, speechEnd?.end.ended == nil
             else { continue }
@@ -446,8 +450,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 cut(ask: ask.id, wake: wake, at: end, isContinuation: ask.isContinuation == true)
             }
         }
-        guard ask.phase == .listening, ask.sent == nil, speechEnd?.wake == wake, speechEnd?.end.ended == nil,
-            let asks = speechEnd?.end.asks, !asks.isEmpty,
+        guard ask.phase == .listening, ask.sent == nil, speechEnd?.wake == wake, speechEnd?.end.ended == nil
+        else { return }
+        if let lastSeedEnd {
+            armSilenceWatchdog(askId: ask.id, wake: wake, pageEnd: lastSeedEnd)
+        }
+        guard let asks = speechEnd?.end.asks, !asks.isEmpty,
             let armAfter = speechEnd?.end.after
         else { return }
         Task { await askSmartTurn(asks, askId: ask.id, wake: wake, armAfter: armAfter) }
@@ -530,7 +538,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         // Each page's audio reaches Smart Turn in order, before any of its asks.
         keepSmartTurnAudio([(start: start, pcm: pcm)])
         record(start: start, frames: frames, duration: duration, wake: wake)
-        guard ask.phase == .listening, ask.sent == nil else { return }
+        guard ask.phase == .listening, ask.sent == nil else {
+            silenceWatchdog?.cancel()
+            silenceWatchdog = nil
+            return
+        }
         if let next = speechEnd?.end.next {
             speechEnd = (wake, next)
         }
@@ -540,8 +552,81 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             cut(ask: ask.id, wake: wake, at: end, isContinuation: ask.isContinuation == true)
             return
         }
+        let pageEnd = start.addingTimeInterval(duration)
+        armSilenceWatchdog(askId: ask.id, wake: wake, pageEnd: pageEnd)
         guard let asks = speechEnd?.end.asks, !asks.isEmpty, let armAfter = speechEnd?.end.after else { return }
         Task { await askSmartTurn(asks, askId: ask.id, wake: wake, armAfter: armAfter) }
+    }
+
+    /// Wall-clock watchdog when the pendant's firmware VAD stops sending BLE pages during silence: runs Smart Turn at
+    /// `quickQuiet` + BLE margin, then falls back to plain `quiet`, always calling `cut(...)` + fast verification.
+    private var silenceWatchdog: Task<Void, Never>?
+
+    /// Minimum inactivity past the pendant's normal ~1.5 s BLE page cadence before assuming firmware VAD paused pages.
+    private static let blePageCadenceMargin: TimeInterval = 1.8
+
+    private func armSilenceWatchdog(askId: UUID, wake: HeyLifeState.Wake, pageEnd: Date) {
+        silenceWatchdog?.cancel()
+        silenceWatchdog = nil
+        guard let current = speechEnd, current.wake == wake, current.end.ended == nil,
+            let lastLoud = current.end.lastLoud,
+            current.end.canEnd
+        else { return }
+        let armAfter = current.end.after
+        let alreadyQuiet = max(0, pageEnd.timeIntervalSince(lastLoud))
+        // Never fire before a normal 1.5 s live BLE page has had time to arrive and cancel this watchdog.
+        let quickDelay = max(Self.blePageCadenceMargin, HeyLifeSpeechEnd.quickQuiet - alreadyQuiet)
+        let quietDelay = max(
+            quickDelay + (HeyLifeSpeechEnd.quiet - HeyLifeSpeechEnd.quickQuiet),
+            HeyLifeSpeechEnd.quiet - alreadyQuiet + Self.blePageCadenceMargin)
+        silenceWatchdog = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(quickDelay)) } catch { return }
+            guard let self, !Task.isCancelled,
+                let active = self.speechEnd, active.wake == wake, active.end.after == armAfter,
+                active.end.ended == nil, active.end.lastLoud == lastLoud,
+                let shown = self.life.thread.heyLife.shown, shown.id == askId,
+                shown.phase == .listening, shown.sent == nil
+            else { return }
+            if active.end.canAskSmartTurn {
+                await self.smartTurnKeep?.value
+                let syntheticAsk = HeyLifeSpeechEnd.Ask(
+                    at: lastLoud.addingTimeInterval(HeyLifeSpeechEnd.quickQuiet),
+                    quiet: HeyLifeSpeechEnd.quickQuiet,
+                    speechEnd: lastLoud)
+                let answer = await self.capture.smartTurn.probability(from: armAfter, to: pageEnd)
+                guard !Task.isCancelled,
+                    var arm = self.speechEnd?.end, self.speechEnd?.wake == wake, arm.after == armAfter,
+                    arm.ended == nil, arm.lastLoud == lastLoud,
+                    let stillShown = self.life.thread.heyLife.shown, stillShown.id == askId,
+                    stillShown.phase == .listening, stillShown.sent == nil
+                else { return }
+                let end = answer.probability.flatMap { arm.decided(syntheticAsk, probability: $0) }
+                self.speechEnd = (wake, arm)
+                if self.turnRecord?.after == wake.end {
+                    self.turnRecord?.answered(
+                        syntheticAsk, probability: answer.probability, latency: answer.latency, ended: end != nil)
+                }
+                if let end {
+                    self.cut(ask: askId, wake: wake, at: end, isContinuation: stillShown.isContinuation == true)
+                    return
+                }
+            }
+            let remaining = max(0, quietDelay - quickDelay)
+            if remaining > 0 {
+                do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            }
+            guard !Task.isCancelled,
+                var arm = self.speechEnd?.end, self.speechEnd?.wake == wake, arm.after == armAfter,
+                arm.ended == nil, arm.lastLoud == lastLoud,
+                let stillShown = self.life.thread.heyLife.shown, stillShown.id == askId,
+                stillShown.phase == .listening, stillShown.sent == nil
+            else { return }
+            let quietAt = lastLoud.addingTimeInterval(HeyLifeSpeechEnd.quiet)
+            guard let end = arm.silenceElapsed(to: quietAt) else { return }
+            self.speechEnd = (wake, arm)
+            self.turnRecord?.ended(speechEnd: end, decidedAt: quietAt, bySmartTurn: false)
+            self.cut(ask: askId, wake: wake, at: end, isContinuation: stillShown.isContinuation == true)
+        }
     }
 
     /// Asks Smart Turn, one quiet frame after another, whether his turn was complete; its first yes ends his speech.
@@ -576,6 +661,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     /// His speech after `wake` ended at `end`: moves the ask to "Transcribing", ends its fragment, and runs fast
     /// owner-voice verification for both initial wakes and continuations.
     private func cut(ask: UUID, wake: HeyLifeState.Wake, at end: Date, isContinuation: Bool) {
+        silenceWatchdog?.cancel()
+        silenceWatchdog = nil
         life.thread.speechEnded(wakeStart: wake.start, at: end)
         sync.speechEnded(source: CaptureStore.deviceID, wakeStart: wake.start, at: end)
         verifyingTask?.cancel()
