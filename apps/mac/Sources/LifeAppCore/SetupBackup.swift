@@ -35,19 +35,52 @@ extension Setup {
     }
 
     /// "Back up here": the helper mints the key and prints it once; that key is the page's whole body until he saved it.
+    /// Never discards a late successful key after cancel or window close, and never spawns overlapping `backup start` runs.
     public func startBackup() async {
-        guard !startingBackup, !checkingFolders, let folder else { return }
-        startingBackup = true
-        defer { startingBackup = false }
-        let made = await host.run(["backup", "start", folder.path])
-        guard made.code == 0 else {
-            backupWhy = "Life couldn’t make a backup here. Check folder access or choose another drive."
+        guard !startingBackup, !checkingFolders else { return }
+        if let inFlight = backupInFlightTask {
+            backupCancelled = false
+            backupWhy = nil
+            startingBackup = true
+            await inFlight.value
             return
         }
+        guard let folder else { return }
+        startingBackup = true
+        backupCancelled = false
         backupWhy = nil
-        backupKey = made.out.trimmed
-        await readSettings(refreshVoice: false)
-        await refreshVoiceConfiguration()
+        let targetPath = folder.path
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let made = await self.host.run(["backup", "start", targetPath])
+            self.backupInFlightTask = nil
+            self.startingBackup = false
+            if made.code == 0 {
+                let wasCancelled = self.backupCancelled
+                self.backupCancelled = false
+                self.backupWhy = nil
+                self.backupKey = made.out.trimmed
+                if wasCancelled && (self.step != .backup || self.closingState != nil) {
+                    self.jump(to: .backup)
+                }
+                await self.readSettings(refreshVoice: false)
+                await self.refreshVoiceConfiguration()
+                return
+            }
+            if !self.backupCancelled {
+                self.backupWhy = "Life couldn’t make a backup here. Check folder access or choose another drive."
+            }
+        }
+        backupInFlightTask = task
+        await task.value
+    }
+
+    /// Unblocks the Backup footer if a cloud mount stalls while still preserving any late recovery key on success.
+    public func cancelBackup() {
+        guard startingBackup else { return }
+        backupCancelled = true
+        startingBackup = false
+        backupWhy = "Backup setup was cancelled. If it finishes in the background, Life will show your recovery key."
     }
 
     /// "I saved it": the key leaves the page, and the next step comes (or closing if backup was the last step).
@@ -58,8 +91,14 @@ extension Setup {
         backupKey = nil
     }
 
+    /// Whether a `backup start` helper run is currently executing in the background.
+    public var isBackupInFlight: Bool { backupInFlightTask != nil }
+
     /// A folder tapped: where the copy would go.
-    public func select(folder picked: CloudFolder) { folder = picked }
+    public func select(folder picked: CloudFolder) {
+        guard !isBackupInFlight else { return }
+        folder = picked
+    }
 
     /// The cloud a copy would go to, by the folder's first name: what may never read his key.
     public var provider: String {
