@@ -2,8 +2,8 @@
 
 Created: 2026-12-22
 Updated: 2026-12-22
-Branch: t3/mac-life-system-overview
-PRs: #4636, #4639, #4641
+Branch: t3/host-activity-read
+PRs: #4636, #4639, #4641, #4648, #4656
 Work-Outcome: The owner can see everything his host takes in, works out and does, from one line an hour down to the message itself, through one read that every surface shares.
 
 ## Goal
@@ -23,11 +23,11 @@ The owner wants a host overview (Capture, Memory, Agents) on the Mac and Windows
 ## Shape
 
 1. **What came in is counted when it is read; what memory wrote is logged.**
-   - *Items in*, per hour and source: the dated messages the sources themselves hold for that hour (`readSourceEvents`, the reader every memory step uses), his deletions applied and hidden sources left out (`isSourceHidden`), so an edit, a regrouping or old mail being fetched is never "new". No arrival line and no counter: the archive's own count also takes edits, deletions, attachments and history.
+   - *Items in*, per hour and source: the dated messages the sources themselves hold for that hour (`readSourceEvents`, the reader every memory step uses), his deletions applied and hidden sources left out (`isSourceHidden`), so an edit, a regrouping or old mail being fetched is never "new". An imported export (`imported`) is left out: it came in the day he dropped it in, and its run says so. No arrival line and no counter: the archive's own count also takes edits, deletions, attachments and history.
    - `memory.units` `{source, units}`: the unit ids the watcher's two writers wrote (`publishTodayUnits`, `syncVoiceUnits`), from their one door (`indexLocked`), for every source. None when nothing was written. It replaces `watch.index`. The night's rebuild (`publishUnits`) keeps its own run lines.
    - Payments, places and the to-do list have no unit: payments and places are windows read again by whoever waits on them; the to-do list already logs `sync.pull` with its line count.
 2. **The chain is opaque ids already in Life's records.** The observer's and the appointment reader's `run.start` get `units`. After `appendMatterEvents` accepts a chunk, one `matter.written` `{matter, units}` per matter written, its units those of the chunk's items the matter cites: an item it ignored links to nothing, and a refused write logs nothing. `agent-service.turn` gets its `matter`. Unit → matter → turn reads from the log alone.
-3. **One read, `readHostActivity`** (`host/status/`):
+3. **One read, `host/status/host-activity.ts`**, a function a level:
    - `summary`: per hour, layer and source: items in (counted from the sources), units written, failures.
    - `events`: every line, newest first, by cursor, filtered by layer, source or id. Acts from `readActionLog` are merged in as `{at, act}`, without words or `ref` (a chat act's ref holds a phone number). A page never splits one instant, since `readActionLog` pages by strict `before`; it is not read when the filter leaves acts out. An act's id carries its instant, so `content` reads that instant alone.
    - `content`: one event by its id. For `memory.units`, a page of each unit's words as they are now, through the same reader as `fetch` (`readFetch`), so his deletions, cuts and hidden sources apply. For an act, what `read_action_log` already shows the same caller.
@@ -44,7 +44,7 @@ The owner wants a host overview (Capture, Memory, Agents) on the Mac and Windows
 
 | Caller | Result |
 |---|---|
-| His phone's app (`isHisPhone`), through the connector | all levels |
+| His phone's app | not yet: no phone screen reads it. Then `isHisPhone`, through the connector, all levels |
 | His Mac's or PC's own app, local key, loopback route in `status-reads.ts` | all levels |
 | Paired model app (ChatGPT, Claude) | refused |
 | Registered agent, full power or `reads`; paired agent app; main session | not offered; refused |
@@ -70,8 +70,8 @@ A tracing library, a trace id, a second log or database, one line per tick of ev
 ## Milestones
 
 - [x] Every job is in the health read · bounded, no new contract, #4636 and #4641
-- [ ] What memory wrote, and the id chain, in the log
-- [ ] One activity read with three levels
+- [x] What memory wrote, and the id chain, in the log, #4648
+- [x] One activity read with three levels, local routes
 - [ ] A day of live proof, and the gaps it finds against the source and job lists
 
 ## Review
@@ -81,3 +81,7 @@ A tracing library, a trace id, a second log or database, one line per tick of ev
 22 Dec 2026, Gemini Neon on aad88c897: reshape. Taken: a rise in a unit's items is not an arrival, so counts come only from where new items are counted; matter links per matter and after the write is accepted; no payments and places; the added checks. Not taken: leaving acts out, since one entry point is what the owner asked for.
 
 22 Dec 2026, Gemini Neon on c5e2fd2b6: reshape, one blocker: the archive's copy count takes edits, deletions, attachments and backfill, so it is not a count of arrivals. Settled by deletion: no arrival line at all, items are counted from their own dates when read. Its notes on act ids, page boundaries, `ref`s and `isHisPhone` are taken. The id chain and `content` through `readFetch` were confirmed buildable as written.
+
+22 Dec 2026, Gemini Neon on #4656 at 5aaeddefa849: blocked on paging and cost, access clean. Taken: a page merges the log and the acts under one limit and ends only when both do; the voice count reads the day's turns alone; a hidden source is never read; an act's id survives another's deletion; deleted and hidden units tested for real.
+
+22 Dec 2026, Gemini Neon on 501323ffafbe: the first findings settled, one new blocker: lines out of order could move the acts' cursor forward and repeat an act. Taken with its fix and its case as a test.
