@@ -1,9 +1,9 @@
 import { clock } from "@life/server/src/core/clock";
 import { drainReporting } from "@life/server/src/core/developer-reporting";
-import { WINDOWS } from "@life/server/src/core/platform";
 import {
   clearVoiceModelCalls,
   runVoiceModelCall,
+  stopVoiceModelCalls,
 } from "@life/server/src/models/voice-model-call";
 import { connect, holdArchive, migrateDb } from "@voice/db";
 
@@ -62,6 +62,11 @@ process.on("uncaughtException", (error: unknown) => {
 process.on("unhandledRejection", (error: unknown) => {
   void crashed(error);
 });
+// launchd stops the server: the model calls it runs would go on without it. Their runs resume at the next start.
+process.on("SIGTERM", () => {
+  stopVoiceModelCalls();
+  process.exit(0);
+});
 migrateDb(db);
 refreshOwnerTimeZone(db);
 loadSwitches(db);
@@ -83,12 +88,11 @@ queue.warm();
 const s = services(config, db, {
   audio: audioStore(config),
   // Not on Windows yet: the call was never made there.
-  runModelCall: WINDOWS ? null : runVoiceModelCall,
+  runModelCall: process.platform === "win32" ? null : runVoiceModelCall,
   queue,
   search: searchFor(db),
 });
-const { excerpts, health, mac, nudge, rolling, search, speakerUpkeep, worker } =
-  s;
+const { excerpts, health, nudge, rolling, search, speakerUpkeep, worker } = s;
 const app = createApp(s);
 
 const CHECK_IN_MS = 15 * 60_000;
@@ -189,5 +193,4 @@ export default {
   // while; Bun's 10 s default would cut both off.
   idleTimeout: 255,
   port: config.PORT,
-  websocket: mac.websocket,
 };
