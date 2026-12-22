@@ -1,4 +1,4 @@
-# Separation of concerns: one-way folders, and locks that keep them [REVIEWING]
+# Separation of concerns: one-way folders, and locks that keep them [IMPLEMENTING]
 
 Created: 2026-12-22
 Updated: 2026-12-22
@@ -44,8 +44,9 @@ Measured on main at `7b348c56d9` from the import graph (production files, type i
   matches relative import text, so it gets a failing example from the new folder.
 - **D4. One source for each order.** The folder order lives once per layer and generates the zones in `scripts/gen/fallowrc.ts`.
 - **D5. Three kinds of lock.** *Strict*: the order, the compiler, the source doors. *Shrink-only*, through
-  `scripts/gates/baselines.ts`: only where a builder always has another way to do the work (`LifeStore`, platform checks,
-  feature-to-feature references). *Declared*: an exact list a builder may extend, visibly in the diff (the public surface).
+  `scripts/gates/baselines.ts`: only where a builder always has another way to do the work (platform checks, sub-stores read
+  through `LifeStore`). *Declared*: an exact list a builder may extend, visibly in the diff (the public surface, references
+  between iPhone features).
 - **D6. Ordinary work never needs the owner.** The boundary checks join `bun run lint:changed`, which builders already
   cite, and keep blocking promotion. Only a rise in a shrink-only list is refused at the door, as today.
 - **D8. A move may not lose a rule.** Zone names, globs and regexes in gate config are compared per moved file, before and
@@ -61,9 +62,10 @@ Measured on main at `7b348c56d9` from the import graph (production files, type i
 3. **Lock: dead config.** One gate covers live configuration only: the JSON files and rules of the gates, `.fallowrc.json`,
    `.work-on-code.json`, and the named path constants in gate code. Each path or glob must match a file, and each zone name in
    `rules/fallow/life.json` must be a real zone. Example paths inside tests are out of scope. Dead entries found are fixed here.
-4. **The door understands a folder split.** `scripts/gates/baselines.ts` accepts a new zone for `from` only when every file in
-   it came from zones `from` could already reach at the base. So no file gains reach. Rejection cases: a new zone holding one
-   file from an unreachable zone, a new file, and an existing zone gaining an allowance. This changes a verifier, so it is its
+4. **The door understands a folder split.** `scripts/gates/baselines.ts` accepts a new zone for `from` only when it holds at
+   least one file and every file in it came from `from` itself or from zones `from` could already reach at the base. Rejection
+   cases: an empty new zone, a new zone holding one file from an unreachable zone, a new file, and an existing zone gaining an
+   allowance. What a new zone may itself import is held by the order tests, not by this check. This changes a verifier, so it is its
    own PR (M1b) with its own reviewer.
 5. **Script for D8.** It lists, per moved file, the fallow rules, strict globs and hosted-check patterns that match before and
    after. It is used by every move PR.
@@ -97,7 +99,8 @@ The Mac sign-in bug is fixed in I3, where its duplicate goes away.
 - Order: `store corrections time identity asks refs runs units index people episodes observations ledger pages intake
   communication-styles appointments search matters owner-requests lookups needs-owner reads observer`, then the root.
 - **Lock:** the `memory-allow-*` zones, their nine exemption rows and the code that permits them are deleted. The
-  `memory-entry` zone holds root files only. A made-up allowance fails.
+  `memory-entry` zone holds root files only. A made-up allowance fails, and so does any `memory-*` or `host-*` zone the order
+  did not generate.
 
 ### M3. `host/`: real folders, in one order
 
@@ -131,7 +134,8 @@ The eight imports left, each a small split with no behaviour change:
 - Order, lowest first: `platform health inbox connector updates processes outputs artifacts bridges integrations
   messaging acts settings setup matters search site-sign-in agents owner-requests life-thread watcher design backups
   status night commands http windows`, then `cli.ts` and `gateway.ts`. The builder may swap neighbours the graph leaves free.
-- **Lock:** `host/` gets the same generated order and test as `memory/`. `HOST_FULL` and `HOST_BASE` are deleted. Test
+- **Lock:** `host/` gets the same generated order and test as `memory/`. `HOST_FULL` and `HOST_BASE` are deleted.
+  `windows` is not allowed `commands`: it does not need it today. Test
   files keep their own zone, as in `memory/`.
 - `scripts/gates/hosted-plan.ts` picks the packaged Mac and Windows proofs by folder name. Its patterns gain `bridges/`,
   `updates/` and the files now in `platform/`.
@@ -141,7 +145,8 @@ The eight imports left, each a small split with no behaviour change:
 - `sources/voice-server/` becomes the layer `voice-server/`, below `sources/`. The descriptor (`voiceSource`) stays in `sources/voice/`.
 - `voice-server-push` and `hey-life-state` become `phone-push/`, above `voice-server/`. Phone notifications then have a home.
 - **SQL lock:** the queries on the voice store in `event-channels`, `hear-press`, `marked-wake-ends`, `conversation-summaries`
-  and `find-refs` move beside the store. The store handle stops exposing `db`, so the compiler refuses the next one.
+  and `find-refs` move into the moved `voice-store.ts`, `voice-turns.ts`
+  and their siblings, not into new files. The store handle stops exposing `db`, so the compiler refuses the next one.
   Transactions spanning the caller's writes keep their scope through one method, and the store gains its own close. Tests use
   one test-only opener. A check keeps SQL on the voice tables inside `voice-server/`; backup and restore are named exceptions.
 - **Source doors lock:** each source family names the files outsiders may import. Today that is one file for 12 families.
@@ -180,22 +185,26 @@ The eight imports left, each a small split with no behaviour change:
 ### M7. Voice server app
 
 - Transcription policy moves from provider files to `transcribe/config.ts`; the shared parser leaves `mai.ts`.
-- Pricing is exhaustive by provider. An unknown one is a compile error, not Scribe's price. Old billed Scribe rows still read.
-- `scripts/voice/retrain-wake-model.py` moves into `apps/voice-server/`, with both packaging lists.
+- Pricing is exhaustive by provider. A new one that is missing is a compile error, not Scribe's price. Stored
+  voice notes carry free-text and empty routes: they stay readable, and an unrecognised one is marked as incomplete cost.
+- `scripts/voice/retrain-wake-model.py` moves into `apps/voice-server/`, with `flywheel.ts`, `check-windows-wake.ts`, its test,
+  `release-platforms.test.ts` and both packaging lists.
 
 ### I1 to I4. The iPhone app
 
 - **I1. Homes.** Shared views leave `Thread/`, `Messaging/` and `Onboarding/` for `DesignSystem/` (`ChatLinkRow` for `Items/`).
-  Orphan comments go. The two settings page switches become one. **Lock:** `DesignSystem/` names no feature type outside
-  its gallery, and the count of feature-to-feature references may only shrink.
+  Orphan comments go. The two settings page switches become one. **Locks:** `DesignSystem/` names no feature type
+  outside its gallery (strict). Which feature folder refers to which is a declared list.
 - **I2. `LifeStore`.** Views read the sub-store they use (`messaging`, `cards`, `thread`, the read stores) from the
-  environment. Navigation leaves the store for `RootView`. One sub-store per commit. **Lock:** a shrink-only count of files
-  that name `LifeStore`. Observation must not widen: a view may not redraw for state it did not read before.
+  environment. Navigation leaves the store for `RootView`. One sub-store per commit. Actions and reachability stay on `LifeStore`. **Lock:** views
+  reading a sub-store through it (`life.messaging`, `life.cards`, ...), shrink-only, to zero. Observation must not widen: a view may not redraw for state it did not read before.
 - **I3. One bridge sign-in.** Step types, capture and the page script live once in LifeWire; phone and Mac both use them.
-  The Mac gains `URLSearchParams` bodies and ignores empty cookies. `app_keys` stays a Mac case.
+  The Mac gains `URLSearchParams` bodies and ignores empty cookies. `app_keys` stays a Mac case. `special` sources and the
+  narrower request filter follow the phone.
 - **I4. Pendants.** The `omi*` fields of the drain become one value owned by `+OmiLive`. Simple kind checks become traits.
   A device id is looked up in the traits. An unknown one is not scanned, and stored pages with an unknown id are kept,
-  never decoded as Limitless and never acknowledged for erasing. Ids already on phones are `limitless-pendant` and
+  never decoded as Limitless and never acknowledged for erasing. Its audio job stays pending. Regrouped fields are never
+  copied and written back across an `await`. Ids already on phones are `limitless-pendant` and
   `omi-pendant`; the builder checks every historical id in code and fixtures first. `HeyLifeShadowDetector` gets its real name.
   Swift tests read server enums from one emitted fixture instead of matching server source text.
 
@@ -282,3 +291,6 @@ change, no looser gate and no public release.
 - Round 1, `6446e81fe8`, independent Opus 5.6: `Plan: reshape`. Simulations of M2 and M3 confirmed. Six blockers, all adopted:
   the door's zone rule, shrink-only against ordinary work, silent zone names and regexes, the last memory import, the
   payment fix (dropped) and the home of the wake table.
+- Round 2, `306163e25e`, a second independent Opus 5.6: `Plan: reshape`, one blocker. Counting files that name `LifeStore`, and
+  references between features, would refuse ordinary iPhone work at the door. Corrected as the reviewer specified, with its
+  optional points on M1b, the order tests, M3, M4, M7, I3 and I4. No further round: nothing else in the plan changed.
