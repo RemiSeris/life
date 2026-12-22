@@ -251,6 +251,8 @@ struct RootView: View {
             dismissKeyboard()
             door.closeAll(animated: false)
         }
+        // The field's words go with the page they were for (`AskField`), and so does the answer they reply to.
+        .onChange(of: door.topField == nil) { thread.replyTarget = nil }
         .onChange(of: capture.routeToOpen, initial: true) {
             guard let route = capture.routeToOpen else { return }
             capture.routeToOpen = nil
@@ -330,7 +332,7 @@ struct RootView: View {
     /// On Life's and Inbox's stacks, so the thread, the Inbox and every page pushed on them take them.
     private func lifeEnvironment(_ stack: some View) -> some View {
         stack
-            .environment(\.fillAsk, FillAsk(fill: fillAsk))
+            .environment(\.fillAsk, FillAsk(fill: fillAsk, reply: replyToAnswer))
             .environment(\.messageTranslationOwner, life.messaging.list.read.value?.owner)
             .environment(
                 \.draftFileOpening,
@@ -556,7 +558,9 @@ struct RootView: View {
                     Task { await life.nameTyped(for: target) }
                 } : send,
             stop: { Task { await thread.stop() } },
-            cancelDraftEdit: { life.cards.cancelDraftEdit() }
+            cancelDraftEdit: { life.cards.cancelDraftEdit() },
+            messageTarget: replyBar,
+            cancelMessageTarget: { Motion.animate { thread.replyTarget = nil } }
         )
         .frame(maxWidth: door.topField == nil ? Metrics.cardReadingWidth : .infinity)
         .frame(maxWidth: .infinity)
@@ -566,6 +570,15 @@ struct RootView: View {
         // The Duo rail ends one spacing step below the safe area. Keep the usual gap above the keyboard.
         .padding(.bottom, sideBar != nil && !isKeyboardUp ? -Metrics.Spacing.s : Metrics.Spacing.s)
         .opacity(isPhraseShown ? 0 : 1).allowsHitTesting(!isPhraseShown)
+    }
+
+    /// A pendant ask holds the thread's field; words he typed keep it (`AskComposer.isPendantActive`).
+    private var isFieldHeldByPendant: Bool { pendantComposer != nil && text.isEmpty }
+
+    /// The answer he replies to, over the thread's field alone; a pendant ask in that field is not the reply.
+    private var replyBar: FieldBar.Kind? {
+        guard door.topField == nil, !isFieldHeldByPendant, let target = thread.replyTarget else { return nil }
+        return .replying(to: "Life", quote: target.quote)
     }
 
     private var pendantComposer: PendantComposer? {
@@ -670,6 +683,18 @@ struct RootView: View {
     private func fillAsk(_ words: String) {
         text = words
         isAsking = true
+    }
+
+    private func replyToAnswer(_ entry: ThreadEntry) {
+        let words = AnswerPart.plainText(of: AnswerPart.parts(of: entry.answer ?? "")).split(
+            whereSeparator: \.isWhitespace
+        )
+        .joined(separator: " ")
+        Motion.animate {
+            thread.replyTarget = .init(entry: entry, quote: words.isEmpty ? "Life’s answer" : words)
+        }
+        // His pendant holds the field: the bar shows once it lets go, and the keyboard would rise over nothing.
+        if !isFieldHeldByPendant { isAsking = true }
     }
 
     private func dismissKeyboard() {
@@ -797,9 +822,10 @@ struct RootView: View {
             if let about {
                 thread.tell(about: about.ref, titled: about.title, matter: about.matter, words, files: files)
             } else {
-                thread.ask(words, files: files, screen: screen)
+                thread.ask(words, files: files, screen: thread.replying(on: screen))
             }
         guard sent != nil else { return }
+        thread.replyTarget = nil
         text = ""
         isAsking = false
         attachments = []

@@ -105,6 +105,35 @@ public enum ContextMarkdown {
         return blocks
     }
 
+    /// The words as he reads them, without Markdown's marks, each web link's address after its words: what Copy puts on
+    /// the pasteboard.
+    public static func plainText(_ markdown: String) -> String {
+        func words(_ runs: [Inline]) -> String {
+            runs.indices.map { index in
+                let run = runs[index]
+                guard case .web(let url) = run.link,
+                    !["", "https://", "http://"].contains(where: { $0 + run.text == url.absoluteString }),
+                    index == runs.count - 1 || runs[index + 1].link != run.link
+                else { return run.text }
+                return "\(run.text) (\(url.absoluteString))"
+            }.joined()
+        }
+        func lines(_ items: [ContextListItem], indent: String = "") -> [String] {
+            items.flatMap { ["\(indent)\($0.marker) \(words($0.text))"] + lines($0.items, indent: indent + "  ") }
+        }
+        return blocks(markdown).compactMap { block -> String? in
+            switch block {
+            case .heading(_, let runs), .paragraph(let runs): words(runs)
+            case .list(let items): lines(items).joined(separator: "\n")
+            case .quote(let runs, let source): ([runs] + [source].compactMap(\.self)).map(words).joined(separator: "\n")
+            case .code(let code): code
+            case .table(let head, let rows):
+                ([head] + rows).map { $0.map(words).joined(separator: "\t") }.joined(separator: "\n")
+            case .space: nil
+            }
+        }.joined(separator: "\n\n")
+    }
+
     private static func block(_ markup: any Markup) -> [ContextBlock] {
         switch markup {
         case let heading as Heading: [.heading(level: heading.level, inlines(heading))]
