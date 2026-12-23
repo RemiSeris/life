@@ -248,8 +248,8 @@ describe("hosted workflow wiring and macOS concurrency bounds", () => {
       (group) => group !== windowsStageGroup
     );
     audit.nonPromoteMacGroups.delete(windowsStageGroup);
-    expect(audit.staticLiteralGroups).toHaveLength(9);
-    expect(literalGroups).toHaveLength(7);
+    expect(audit.staticLiteralGroups).toHaveLength(10);
+    expect(literalGroups).toHaveLength(8);
     for (const group of literalGroups) {
       expect(group).not.toContain("${{");
     }
@@ -257,6 +257,7 @@ describe("hosted workflow wiring and macOS concurrency bounds", () => {
     expect(audit.boundedMacJobs.sort(compare)).toStrictEqual([
       "mac-recovery.yml:build",
       "mac-recovery.yml:rehearse",
+      "mac-recovery.yml:upgrade",
       "phone-build.yml:archive",
       "portable.yml:baseline",
       "portable.yml:check",
@@ -283,6 +284,7 @@ describe("hosted workflow wiring and macOS concurrency bounds", () => {
       // Update rehearsals, by hand: one Mac at most.
       "mac-slot-recovery",
       "mac-slot-release",
+      "mac-slot-upgrade",
     ]);
   });
 });
