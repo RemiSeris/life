@@ -67,7 +67,7 @@ export const WINDOWS_HOST: HostPlatform = {
   hearsDictation: false,
   keepsVoice: "supervisor",
   localSpeechNeedsLanguages: true,
-  opensImports: false,
+  importsRecordings: false,
   phoneNeedsReachableAddress: true,
   runsEmbedder: false,
   showsScreenToPhone: false,
