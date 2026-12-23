@@ -54,6 +54,7 @@ import com.ericedouard.life.R
 import com.ericedouard.life.inbox.InboxRoute
 import com.ericedouard.life.messaging.MessagingRoute
 import com.ericedouard.life.onboarding.SetupScreen
+import com.ericedouard.life.settings.SettingsQuestion
 import com.ericedouard.life.thread.PhoneNotes
 import com.ericedouard.life.thread.ThreadRoute
 import com.ericedouard.life.toasts.ToastHost
@@ -112,6 +113,7 @@ fun Shell(app: App, cameForward: suspend () -> Unit) {
             }
         }
         News(app)
+        SettingsQuestion(app)
         PhoneNotes(app)
     }
 }
@@ -139,12 +141,13 @@ private fun Pages(app: App) {
         val stack = app.pages.stack(tab).toList()
         rememberDecoratedNavEntries(
             remember(stack) {
-                stack.map { shown ->
+                val list = listBeside(stack)
+                stack.mapIndexed { index, shown ->
                     val pane = when {
-                        // Alone, the root takes the whole window.
-                        stack.size == 1 -> emptyMap()
-                        shown.page == null -> ListDetailSceneStrategy.listPane(tab)
-                        else -> ListDetailSceneStrategy.detailPane(tab)
+                        // Alone, or under the list, it takes the whole window.
+                        list < 0 || index < list -> emptyMap()
+                        index == list -> ListDetailSceneStrategy.listPane(stack[list].id)
+                        else -> ListDetailSceneStrategy.detailPane(stack[list].id)
                     }
                     NavEntry(shown, contentKey = shown.id, metadata = pane) { if (it.page != null) it.page.Content(app) else Root(app, tab) }
                 }

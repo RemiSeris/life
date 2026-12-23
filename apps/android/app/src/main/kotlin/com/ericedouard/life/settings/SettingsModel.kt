@@ -129,6 +129,8 @@ class SettingsModel(
             view = read
             problem = null
             picked.keys.removeAll { !saves.isBusy(it) }
+            // Life has it, however that was learned: from here on Life's own value shows.
+            standing.keys.removeAll { read.setting(it)?.value == standing[it] }
             for ((key, sent) in unknowns) {
                 val row = read.setting(key)
                 if (saves.isBusy(key) || row == null) continue
@@ -255,7 +257,7 @@ class SettingsModel(
             .map { held.copy(value = it) to by(it) }.firstOrNull { (setting, to) -> setting.needsConfirm(to) }
             ?: return write(false)
         val change = setting.destructiveChange(to)
-        val effect = setting.info?.effect ?: setting.label
+        val effect = setting.notYet ?: setting.about?.effect ?: setting.label
         val shown = setting.words(if (to == JsonNull) setting.default else to) ?: Setting.NOT_SET
         val (title, message, action) = when (change) {
             Setting.Destructive.Reset -> Triple(

@@ -8,7 +8,7 @@ import com.ericedouard.life.connector.AskedFrom
 import com.ericedouard.life.onboarding.INTERVIEW_TAB
 import com.ericedouard.life.onboarding.Interview
 import com.ericedouard.life.pairing.Half
-import com.ericedouard.life.settings.SettingsPage
+import com.ericedouard.life.settings.PairPage
 import com.ericedouard.life.shell.PageFrame
 import com.ericedouard.life.shell.ScrollingColumn
 import com.ericedouard.life.shell.Tab
@@ -24,7 +24,7 @@ fun ThreadRoute(app: App) {
             ScrollingColumn(padding) {
                 val isUnread = Half.Life in pairing.unread
                 QuietNote(if (isUnread) pairing.unreadWords(Half.Life) else "Pair this phone with Life to see your thread.")
-                Pill(if (isUnread) "Pair again" else "Pair with Life", primary = !isUnread) { app.pages.open(SettingsPage) }
+                Pill(if (isUnread) "Pair again" else "Pair with Life", primary = !isUnread) { app.pages.open(PairPage) }
             }
         }
         return
