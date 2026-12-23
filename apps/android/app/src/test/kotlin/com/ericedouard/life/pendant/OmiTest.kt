@@ -1,5 +1,6 @@
-package com.ericedouard.life
+package com.ericedouard.life.pendant
 
+import java.io.File
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -11,7 +12,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 class OmiTest {
     /** The ring's bytes both phones read alike (`fixtures/wire/omi-ring.json`, shared with the iPhone). */
@@ -68,11 +68,9 @@ class OmiTest {
         assertEquals("no ring id without its cap", null, custody.copy(custody = OmiCustody(0x07, 1, 7)).ringId)
     }
 
-    @Test fun anAdvanceIdWaitsForItsAck() {
-        val delayed = listOf(OmiNotification.Info(OmiRingInfo(0, 1, 9, 0)), OmiNotification.Ack(0)).iterator()
-        assertTrue("other notifications first", advanceIdFreed { delayed.next() })
-        assertFalse("a cleared ring frees nothing", advanceIdFreed { OmiNotification.Ack(RING_ID_MISMATCH) })
-        assertThrows(ProtocolException::class.java) { advanceIdFreed { OmiNotification.Ack(10) } }
+    /** `[0x11, seq u64, count u32]`, as `storage.c` reads it and the iPhone's `OmiCommand.read` writes it. */
+    @Test fun aWindowIsAReadWithACount() {
+        assertEquals("11000000000000002a00000024", OmiCommand.Read(42, 36).bytes.toHexString())
     }
 
     @Test fun reBandingAnOlderLifeLeavesTheActiveRingsLife() {

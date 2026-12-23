@@ -1,5 +1,6 @@
-package com.ericedouard.life
+package com.ericedouard.life.pendant
 
+import com.ericedouard.life.Pairing
 import com.ericedouard.life.api.apis.DefaultApi
 import com.ericedouard.life.api.infrastructure.ApiClient
 import com.ericedouard.life.api.infrastructure.ClientError
@@ -7,19 +8,19 @@ import com.ericedouard.life.api.infrastructure.Success
 import com.ericedouard.life.api.models.PageBatch
 import com.ericedouard.life.api.models.PageBatchPagesInner
 import com.ericedouard.life.api.models.PageConflict as ServerConflict
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runInterruptible
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
-import java.io.File
-import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 
 /**
- * Sends the outbox's records to the server as raw pages (`PUT /sources/{id}/pages/{firstPage}`), oldest drain first,
- * through the client generated from `apps/server/openapi.json`. The server decides what is speech and what gets
- * transcribed; a drain's file goes only once a 200 says the server holds its last batch.
+ * Sends the outbox's records to the server as raw pages (`PUT /sources/{id}/pages/{firstPage}`), oldest first,
+ * through the client generated from `apps/voice-server/openapi.json`. The server decides what is speech and what gets
+ * transcribed; a file goes only once a 200 says the server holds its last batch.
  */
 class Uploader(
     pairing: Pairing,
@@ -37,33 +38,34 @@ class Uploader(
             .readTimeout(SILENCE_SECONDS, TimeUnit.SECONDS).writeTimeout(SILENCE_SECONDS, TimeUnit.SECONDS).build(),
     ).also { ApiClient.accessToken = pairing.token }
 
-    /** True when the server confirmed at least one batch. */
+    /** Sends every file that is ready, those a drain closes meanwhile too. True when the server confirmed a batch. */
     suspend fun upload(): Boolean {
         var uploaded = false
-        // A conflict found again in each new band would mean a server answering wrongly: give up after a few.
-        for (attempt in 0..MAX_REBANDS) {
+        var rebands = 0
+        while (true) {
+            val file = outbox.files().firstOrNull() ?: return uploaded
             try {
-                for (file in outbox.files()) {
-                    for (batch in batches(Outbox.records(file))) {
-                        currentCoroutineContext().ensureActive()
-                        runInterruptible { send(batch) }
-                        uploaded = true
-                    }
-                    file.delete()
+                for (batch in batches(Outbox.records(file))) {
+                    currentCoroutineContext().ensureActive()
+                    runInterruptible { send(batch) }
+                    uploaded = true
                 }
-                break
+                outbox.remove(file)
             } catch (e: PageConflict) {
-                if (attempt == MAX_REBANDS) throw e
-                // The ring was cleared and the drain didn't see it (only before 3.0.24: custody firmware names its ring),
-                // or a reinstall forgot its band. The drain ADVANCEd these records once fsync'd, so on any firmware the
-                // outbox is their only copy: re-band them, never read again (`docs/research/omi.md`, "Flash lives").
-                // Nothing of the batch was kept; the pages before the conflict go again as they are, accepted once, so
-                // nothing is stored or paid for twice.
-                val band = rebandFrom(e.page)
-                outbox.renumber { rebanded(it, e.page, band) }
+                // A conflict found again in each new band would mean a server answering wrongly: give up after a few.
+                if (rebands++ == MAX_REBANDS) throw e
+                // The ring was cleared and the drain didn't see it (only on a ring without an id), or a reinstall
+                // forgot its band. The drain freed these records once fsync'd, so on any firmware the outbox is their
+                // only copy: re-band them, never read again (`docs/voice/research/omi.md`, "Flash lives"). Nothing of the
+                // batch was kept; the pages before the conflict go again as they are, accepted once, so nothing is
+                // stored or paid for twice. Under the outbox's lock: a drain stores in the old band or the new one,
+                // never in the old one after this.
+                synchronized(outbox) {
+                    val band = rebandFrom(e.page)
+                    outbox.renumber { rebanded(it, e.page, band) }
+                }
             }
         }
-        return uploaded
     }
 
     private fun send(batch: List<Pair<Long, ByteArray>>) {
@@ -93,7 +95,7 @@ class Uploader(
         /** Android's own source, never the iPhone's `omi-pendant`. */
         const val SOURCE = "android-omi"
         private const val SILENCE_SECONDS = 60L
-        private const val MAX_PAGES = 500
+        const val MAX_PAGES = 500
         private const val MAX_REBANDS = 8
 
         private val json = Json { ignoreUnknownKeys = true }
