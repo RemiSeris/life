@@ -17,6 +17,7 @@ import {
   powershellCommandOf,
   WINDOWS_POWERSHELL,
 } from "../../core/windows-powershell";
+import { isProcessAlive } from "../platform/children";
 import { reportUnreadableUpdate } from "../updates/host-update-report";
 import { writeJsonRetried } from "../updates/parked-update";
 import type { FeedAsset } from "./feed-asset";
@@ -227,6 +228,17 @@ export function outcome(folder = dir) {
   }
 }
 
+/** Whether the recovery script holds an update now, and so starts Life itself: a journal whose script died doesn't. */
+export function isRecoveryRunning(folder = dir): boolean {
+  const t = transaction(folder);
+  return (
+    t !== undefined &&
+    "watcher" in t &&
+    outcome(folder)?.phase === "checking" &&
+    isProcessAlive(t.watcher)
+  );
+}
+
 let installedSize: number | undefined;
 /** The installed app's size on disk; one process runs one install. */
 const installedSizeOf = (): number =>
@@ -340,15 +352,6 @@ export function reportHelpers(
     nightly,
   });
 }
-
-const isProcessAlive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
 
 const recoveryScript = join(dir, "recover-update.ps1");
 
