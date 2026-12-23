@@ -47,7 +47,7 @@ fun KeepChatsUpToDate(app: App, life: String?) {
     val chats = app.chats
     val isLookedAt = app.pages.selected == Tab.Messaging
     LaunchedEffect(isLookedAt) { if (!isLookedAt) chats.list.keepNewest() }
-    if (isLookedAt) InFront(app, life) { chats.follow() } else KeepRead(app, chats.list, COUNTED_MILLIS)
+    if (isLookedAt) InFront(app, life) { chats.follow(app.pages::hasChat) } else KeepRead(app, chats.list, COUNTED_MILLIS)
     val settings by app.store.settings.phone.collectAsStateWithLifecycle()
     LaunchedEffect(settings.messagingRows) { chats.settingsRead() }
     InFront(app, settings.messagingRows, chats.isByPerson, chats.sources) {
@@ -66,7 +66,7 @@ private fun KeepRead(app: App, list: ChatListModel, millis: Long) = InFront(app,
 
 /** Runs `then` while the app is in front, again as it comes back, on another network and for other `keys`. */
 @Composable
-private fun InFront(app: App, vararg keys: Any?, then: suspend () -> Unit) {
+internal fun InFront(app: App, vararg keys: Any?, then: suspend () -> Unit) {
     val owner = LocalLifecycleOwner.current
     val network by app.store.network.network.collectAsStateWithLifecycle()
     LaunchedEffect(owner, network, *keys) { owner.repeatOnLifecycle(Lifecycle.State.STARTED) { then() } }
