@@ -62,13 +62,21 @@ export const APPLY_OWNER_INSTRUCTION = sharedWrite({
       { ...r, said: caller.hisWords(said) },
       matterOpsOf(hostObserverReaders())
     );
-    const closed = done.closed.length;
+    const { closed, line } = done;
+    const change =
+      line.until !== undefined && Date.parse(line.until) <= Date.parse(line.at)
+        ? "Instruction ended"
+        : line.replaces === undefined
+          ? "New instruction"
+          : "Instruction changed";
     caller.acted({
       kind: "done",
+      ref: line.id,
+      savedWords: line.text,
       what:
-        closed > 0
-          ? `Updated your instructions and closed ${closed} matter${closed === 1 ? "" : "s"}`
-          : "Updated your instructions",
+        closed.length > 0
+          ? `${change}, closed ${closed.length} matter${closed.length === 1 ? "" : "s"}`
+          : change,
     });
     return done;
   },
