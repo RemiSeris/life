@@ -43,7 +43,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val sync = SyncSwitch(this, store)
+        val sync = SyncSwitch.of(this, store)
         offer(intent)
         setContent {
             val pendantStatus by store.pendant.status.collectAsStateWithLifecycle()
