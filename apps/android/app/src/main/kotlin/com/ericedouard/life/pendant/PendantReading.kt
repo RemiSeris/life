@@ -20,6 +20,9 @@ data class PendantReading(val line: Line, val problems: List<PendantProblem>) {
         /** For a reason on this side, or its own fault: a problem below says it. */
         data object NotConnected : Line
         data object Full : Line
+
+        /** With no time: nothing says when it paused, only when it last said so. */
+        data object Paused : Line
     }
 
     /** On Settings' home and over the tabs: the page's own line, and what he can do about it, if anything. A pause is his choice,
@@ -70,6 +73,7 @@ data class PendantReading(val line: Line, val problems: List<PendantProblem>) {
             }
             val problems = listOfNotNull(
                 link,
+                PendantProblem.RecordingUnconfirmed(isHere = status.link.isUp).takeIf { status.recording is RecordingState.Failed },
                 PendantProblem.PhoneStorageLow.takeIf { status.phoneFree?.let { it < PHONE_LOW_BYTES } == true && link != PendantProblem.Copy(CopyFailure.PhoneFull) },
                 when {
                     // How full it was is no news of a storage that doesn't answer.
@@ -84,6 +88,7 @@ data class PendantReading(val line: Line, val problems: List<PendantProblem>) {
                 link == PendantProblem.OutOfRange -> Line.OutOfRange
                 link != null -> Line.NotConnected
                 free != null && free < FULL -> Line.Full
+                status.recording is RecordingState.Paused -> Line.Paused
                 status.omi.copiedAt != null -> Line.SyncedAt(status.omi.copiedAt)
                 else -> Line.Checking
             }
@@ -120,6 +125,12 @@ sealed class PendantProblem(val means: String, val todo: String, val fix: Pendan
     )
 
     data object OutOfRange : PendantProblem("Your phone can’t reach your pendant.", "Bring it within a few metres.")
+
+    /** `isHere`: its link is up, so the page has the Recording switch. */
+    data class RecordingUnconfirmed(val isHere: Boolean) : PendantProblem(
+        "Your pendant never confirmed that it paused or resumed.",
+        if (isHere) "Try the Recording switch again." else "Bring it near your phone, then try again.",
+    )
 
     data object PhoneStorageLow : PendantProblem(
         "Life needs space on this phone to save new recordings.", "Free some space.", PendantFix.FreeSpace,

@@ -18,7 +18,9 @@ enum class PendantLink {
     Held,
 
     /** Let go of between two copies, so it records. */
-    Resting,
+    Resting;
+
+    val isUp: Boolean get() = this == Copying || this == Held
 }
 
 /** Why the last copy failed, when more than a lost link. */
@@ -64,6 +66,8 @@ data class PendantStatus(
     /** A backlog being copied; null on a routine copy. */
     val catchUp: CatchUp? = null,
     val omi: OmiFacts = OmiFacts(),
+    /** A Limitless Pendant's: an Omi never says. */
+    val recording: RecordingState = RecordingState.Unknown,
     /** The phone's free bytes, as last looked. */
     val phoneFree: Long? = null,
     val lastUpload: Long? = null,
