@@ -18,6 +18,7 @@ import com.ericedouard.life.connector.readDesignCatalog
 import com.ericedouard.life.evidence.EvidencePage
 import com.ericedouard.life.evidence.EvidenceReads
 import com.ericedouard.life.maclink.AppMacLink
+import com.ericedouard.life.messaging.Chats
 import com.ericedouard.life.onboarding.Setup
 import com.ericedouard.life.pairing.Half
 import com.ericedouard.life.pairing.PairingModel
@@ -156,6 +157,7 @@ class App(application: Application) : AndroidViewModel(application) {
     private val waitingLink = WaitingLink()
 
     val evidence = EvidenceReads(store::api)
+    val chats = Chats(store::api) { store.settings.phone.value.messagingRows == PhoneSettings.MessagingRows.Person }
     val laterVersion = LaterVersion(installedVersion(application), store::api)
 
     /** The entry a link asked for: the thread shows it once it holds it. */
@@ -231,6 +233,7 @@ class App(application: Application) : AndroidViewModel(application) {
         toasts.clear()
         fields.clear()
         evidence.words.clear()
+        chats.forget()
         entryToShow = null
         design = Design.builtIn
         laterVersion.forget()
