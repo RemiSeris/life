@@ -94,7 +94,8 @@ import Testing
         #expect(setup.voice.screen == .known && setup.voiceQuietAnswer == nil)
         let json = try #require(helper.asked.last?.last)
         let sent = try #require(JSONSerialization.jsonObject(with: Data(json.utf8)) as? NSDictionary)
-        #expect(sent == ["jobId": VoiceHelper.job, "turnIndex": 3, "start": 1.5, "end": 11.25])
+        let expected: NSDictionary = ["jobId": VoiceHelper.job, "turnIndex": 3, "start": 1.5, "end": 11.25]
+        #expect(sent == expected)
         setup.leaveVoice()
         #expect(setup.closingState == .connected && setup.voiceQuietAnswer == nil)
     }
