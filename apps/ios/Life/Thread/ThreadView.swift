@@ -12,12 +12,22 @@ struct ThreadView: View {
     @Binding var isInterviewShown: Bool
     @State private var position = ScrollPosition(idType: UUID.self)
     @State private var scrollState = ThreadScrollState()
-    @State private var isNearTop = false
+    /// Whole screens of turns drawn above the ones he sees.
+    @State private var screensAbove = 0
+    @State private var isResting = true
     @State private var isDragging = false
     @State private var prependAnchorID: UUID?
+    /// The anchor, once its place is known: turns drawn above it from then on move nothing he sees.
+    @State private var placedAnchorID: UUID?
     @State private var scrollOffset = ScrollOffset()
     @State private var sentBubbleID: UUID?
     @State private var viewportHeight: CGFloat = 0
+    /// The oldest turn drawn. The thread opens on its newest turns and draws earlier ones as he scrolls up, all of them for
+    /// real: a `LazyVStack` guesses the height of rows it never drew, and one long answer after a launch moved that
+    /// guessed bottom past every drawn row, so the chat was empty until he scrolled.
+    @State private var firstDrawnTurn: UUID?
+    private static let drawnTurns = 8
+    private static let screensReady = 5
     /// The column an answer fills, which its visuals are measured at.
     @State private var columnWidth: CGFloat = 0
     /// Single batched candidate resolver for every voice-refused spoken entry in this thread.
@@ -80,9 +90,14 @@ struct ThreadView: View {
                 }
             VStack(alignment: .leading, spacing: catalog.number("thread.itemGap")) {
                 if let day { mark(day).padding(.top, isDayApart ? Metrics.Spacing.s : Metrics.Spacing.zero) }
-                turnView(
-                    turn, isLatest: turn.id == timeline.latest,
-                    isLatestAsk: turn.entry.id == latestVisibleEntryID)
+                let isLatest = turn.id == timeline.latest
+                let isLatestAsk = turn.entry.id == latestVisibleEntryID
+                UnchangedTurn(
+                    turn: turn, isLatest: isLatest, isLatestAsk: isLatestAsk, isNew: turn.id == sentBubbleID,
+                    isVoiceConfirmed: turn.response.map(isVoiceConfirmed) ?? false,
+                    gap: catalog.number("thread.speakerGap")
+                ) { turnView(turn, isLatest: isLatest, isLatestAsk: isLatestAsk) }
+                .equatable()
             }
             .padding(.top, max(0, topGap - catalog.number("thread.itemGap")))
         case .spokenWake:
@@ -314,7 +329,7 @@ struct ThreadView: View {
 
     private struct ScrollMetrics: Equatable {
         let isAtBottom: Bool
-        let isNearTop: Bool
+        let screensAbove: Int
         let viewportHeight: CGFloat
         let isScrolledFarUp: Bool
     }
@@ -324,12 +339,24 @@ struct ThreadView: View {
         return max(0, viewportHeight - catalog.number("thread.gutter"))
     }
 
-    private func loadEarlierIfNeeded(firstID: UUID?) {
-        guard isNearTop, scrollState.hasUserScrolled, !isDragging, thread.hasEarlier, !thread.isLoadingEarlier else {
-            return
+    /// Draws earlier turns before he meets the oldest one drawn: at rest, where adding them moves nothing, and in a fling
+    /// that got there first. Those already read come first, then a page from his computer.
+    private func showEarlierIfNeeded(_ lines: [ThreadTimeline.Line], before first: Int) {
+        guard viewportHeight > 0, !isDragging, !thread.isLoadingEarlier else { return }
+        let isNearTop = screensAbove < 1
+        if first > 0 {
+            guard isNearTop || (isResting && screensAbove < Self.screensReady) else { return }
+            let earlier = lines[max(0, first - Self.drawnTurns)].turnID
+            if scrollState.anchorsBottomOnSizeChanges || placedAnchorID == lines[first].turnID {
+                firstDrawnTurn = earlier
+            } else {
+                // The anchor first: once its place is known (`PrependAnchorTracker`), the turns above it are drawn.
+                prependAnchorID = lines[first].turnID
+            }
+        } else if isNearTop, scrollState.hasUserScrolled, thread.hasEarlier {
+            prependAnchorID = lines.first?.turnID
+            Task { await thread.loadEarlier() }
         }
-        if let firstID { prependAnchorID = firstID }
-        Task { await thread.loadEarlier() }
     }
 
     var body: some View {
@@ -337,8 +364,10 @@ struct ThreadView: View {
         let timeline = thread.timeline(calendar: calendar, hiding: hiddenIDs)
         let latestVisibleEntryID = thread.entries.last { !hiddenIDs.contains($0.id) }?.id
         let pinnedLastID = scrollState.pinnedTurnID(lastTurnID: timeline.lines.last?.turnID)
+        let lines = timeline.lines
+        let first = lines.firstIndex { $0.turnID == firstDrawnTurn } ?? max(0, lines.count - Self.drawnTurns)
         return ScrollView {
-            LazyVStack(alignment: .leading, spacing: catalog.number("thread.itemGap")) {
+            VStack(alignment: .leading, spacing: catalog.number("thread.itemGap")) {
                 if thread.hasEarlier {
                     ZStack {
                         Color.clear.frame(height: Metrics.tapTarget)
@@ -346,7 +375,7 @@ struct ThreadView: View {
                     }
                 }
                 if timeline.lines.isEmpty { empty }
-                ForEach(Array(timeline.lines.enumerated()), id: \.element.turnID) { index, item in
+                ForEach(Array(lines.enumerated())[first...], id: \.element.turnID) { index, item in
                     let prevHasResponse = index > 0 ? lineHasVisibleResponse(timeline.lines[index - 1]) : true
                     let isPinnedRow = item.turnID == pinnedLastID
                     line(
@@ -356,8 +385,14 @@ struct ThreadView: View {
                     .frame(minHeight: isPinnedRow ? activeMinHeight : nil, alignment: .top)
                     .id(item.turnID)
                     .modifier(
-                        PrependAnchorTracker(isAnchor: item.turnID == prependAnchorID && !scrollState.isAtBottom) {
-                            delta in
+                        PrependAnchorTracker(isAnchor: item.turnID == prependAnchorID) { isPlaced in
+                            if isPlaced {
+                                placedAnchorID = item.turnID
+                            } else if placedAnchorID == item.turnID {
+                                placedAnchorID = nil
+                            }
+                            if isPlaced, first > 0 { showEarlierIfNeeded(lines, before: first) }
+                        } onShift: { delta in
                             let targetY = max(0, scrollOffset.top + delta)
                             scrollOffset.top = targetY
                             position.scrollTo(y: targetY)
@@ -406,12 +441,13 @@ struct ThreadView: View {
             let distanceFromBottom =
                 geometry.contentSize.height - (geometry.visibleRect.maxY - geometry.contentInsets.bottom)
             let atBottom = distanceFromBottom <= Metrics.tapTarget
-            let nearTop = geometry.contentOffset.y <= -geometry.contentInsets.top + geometry.containerSize.height
+            let above = visibleHeight > 0 ? Int(scrollOffset.top / visibleHeight) : 0
             let scrolledFarUp = visibleHeight > 0 && distanceFromBottom > visibleHeight
             return ScrollMetrics(
-                isAtBottom: atBottom, isNearTop: nearTop, viewportHeight: visibleHeight, isScrolledFarUp: scrolledFarUp)
+                isAtBottom: atBottom, screensAbove: above, viewportHeight: visibleHeight, isScrolledFarUp: scrolledFarUp
+            )
         } action: { _, metrics in
-            isNearTop = metrics.isNearTop
+            screensAbove = metrics.screensAbove
             viewportHeight = metrics.viewportHeight
             thread.isAtBottom = metrics.isAtBottom
             if thread.showsScrollToBottom != metrics.isScrolledFarUp {
@@ -422,20 +458,34 @@ struct ThreadView: View {
                 prependAnchorID = nil
             }
             thread.keepsBottomOnGrowth = scrollState.anchorsBottomOnSizeChanges
-            loadEarlierIfNeeded(firstID: timeline.lines.first?.turnID)
+            showEarlierIfNeeded(lines, before: first)
         }
         .onScrollPhaseChange { _, phase in
             isDragging = phase == .interacting
+            isResting = phase == .idle
             if phase == .interacting {
                 if !thread.isLoadingEarlier { prependAnchorID = nil }
                 scrollState.beginUserDrag()
             } else {
                 if phase == .idle {
                     scrollState.settleScrollIdle()
+                    // Back at the bottom from far up: the older turns he scrolled through leave the memory. Near it, turns
+                    // stay as they are, with their open folds and what plays in them.
+                    if scrollState.anchorsBottomOnSizeChanges, scrollState.isAtBottom,
+                        lines.count - first > 4 * Self.drawnTurns, screensAbove >= 2 * Self.screensReady
+                    {
+                        firstDrawnTurn = lines.suffix(Self.drawnTurns).first?.turnID
+                    }
                 }
-                loadEarlierIfNeeded(firstID: timeline.lines.first?.turnID)
+                showEarlierIfNeeded(lines, before: first)
             }
             thread.keepsBottomOnGrowth = scrollState.anchorsBottomOnSizeChanges
+        }
+        .onChange(of: lines.isEmpty ? nil : lines[first].turnID, initial: true) { firstDrawnTurn = $1 }
+        // Turns that came in above are drawn; asking his computer for more is left to his scrolling, or a failed read would
+        // repeat without end.
+        .onChange(of: lines.count) {
+            if first > 0 { showEarlierIfNeeded(lines, before: first) }
         }
         .onChange(of: thread.scroll.jump, initial: true) { _, jump in
             guard let jump else { return }
@@ -450,6 +500,9 @@ struct ThreadView: View {
                 scrollToPinnedTurn(id)
                 thread.scroll.clear(jump.token)
             case .entry(let id):
+                if let target = lines[..<first].firstIndex(where: { $0.turnID == id }) {
+                    firstDrawnTurn = lines[max(0, target - Self.drawnTurns)].turnID
+                }
                 jumpToEntry(id, token: jump.token)
             }
         }
@@ -486,9 +539,7 @@ struct ThreadView: View {
 
     private func scrollToBottom(animated: Bool) {
         Task { @MainActor in
-            // Yield one frame so LazyVStack finishes materializing rows after cold launch or background resume.
-            // Always target `edge: .bottom` (never `id: lastID`) so scrolling back from screens above works even when
-            // the last lazy row is currently unmaterialized off-screen.
+            // Yield one frame so new rows are laid out first.
             await Task.yield()
             let scroll = { position.scrollTo(edge: .bottom) }
             if animated {
@@ -542,20 +593,43 @@ private struct SentBubbleArrival: ViewModifier {
     }
 }
 
+/// A turn, drawn again only when what the thread passes it changes (what it reads itself, like words streaming in, still
+/// redraws it): without this, each step of a scroll laid out every long answer drawn.
+private struct UnchangedTurn<Content: View>: View, Equatable {
+    let turn: ThreadTimeline.Turn
+    let isLatest: Bool
+    let isLatestAsk: Bool
+    let isNew: Bool
+    let isVoiceConfirmed: Bool
+    let gap: CGFloat
+    @ViewBuilder let content: () -> Content
+
+    var body: some View { content() }
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.turn == b.turn && a.isLatest == b.isLatest && a.isLatestAsk == b.isLatestAsk && a.isNew == b.isNew
+            && a.isVoiceConfirmed == b.isVoiceConfirmed && a.gap == b.gap
+    }
+}
+
 private struct PrependAnchorTracker: ViewModifier {
     let isAnchor: Bool
+    let onPlaced: (Bool) -> Void
     let onShift: (CGFloat) -> Void
 
     func body(content: Content) -> some View {
         // Keep the observer inside a background so toggling `isAnchor` never resets the row's SwiftUI identity.
         content.background {
             if isAnchor {
-                Color.clear.onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.frame(in: .named("threadStack")).minY
-                } action: { previousY, currentY in
-                    let delta = currentY - previousY
-                    if delta > 0.5 { onShift(delta) }
-                }
+                Color.clear
+                    .onAppear { onPlaced(true) }
+                    .onDisappear { onPlaced(false) }
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.frame(in: .named("threadStack")).minY
+                    } action: { previousY, currentY in
+                        let delta = currentY - previousY
+                        if abs(delta) > 0.5 { onShift(delta) }
+                    }
             }
         }
     }
