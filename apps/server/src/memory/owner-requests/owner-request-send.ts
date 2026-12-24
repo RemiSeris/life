@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import type { z } from "zod";
 
-import { clock } from "../../core/clock";
+import { clock, MIN } from "../../core/clock";
 import { newId } from "../../core/hash";
 import { appendJsonl } from "../../core/jsonl";
 import { oneAtATimePer } from "../../core/lock";
@@ -10,7 +10,7 @@ import { cardMoved } from "../../core/refused";
 import { refuseOutwardInCopy } from "../../core/replay";
 import type { Cursor, StoredDraft } from "../asks/draft";
 import { bubblesOf, cursorAt, latestCursorOf } from "../asks/draft";
-import { chatKeyOf, ownIdsOf } from "./draft-contest";
+import { chatKeyOf, handedIds, ownIdsOf } from "./draft-contest";
 import type { sendDraft } from "./draft-send";
 import type { Freshen, OnStep } from "./draft-send-parts";
 import { sendLimitMs } from "./draft-send-parts";
@@ -20,6 +20,7 @@ import {
   OWNER_REQUESTS_BUSY,
 } from "./owner-requests-lock";
 import { TYPED_DEADLINE_MS } from "./request-submission";
+import type { HeldNow } from "./send-outcome";
 import { ACT_GRACE, TURN_NEVER_CAME } from "./send-outcome";
 import type {
   Answered,
@@ -78,10 +79,19 @@ const inChat = oneAtATimePer();
 /** Each chat's running send: when it ends at the latest (its `send-started`, `sendLimitMs`, `ACT_GRACE`). */
 const running = new Map<string, number>();
 
+/**
+ * How long a send keeps its chat's turn once the network took its last message: a bridge handles a chat's messages one
+ * at a time and leaves a slow one to finish on its own after 5 minutes (mautrix's `EventHandlingTimeoutTicks`), so one
+ * sent sooner would wait there past its own confirmation and read `may have gone`.
+ */
+const TURN_AFTER_HANDED_MS = 5.5 * MIN;
+
 interface SendOptions {
   deliver: typeof sendDraft;
   /** Host's catch-up of the archive before each bubble after the first (`Freshen`). */
   freshen?: Freshen;
+  /** Asked as its turn comes, just before `send-started`: a reason ends it `not sent:`, the card open for his Send. */
+  heldNow?: HeldNow;
   onStep?: OnStep;
   /** Every card, his typed ones too, read when its turn comes: whose sends are his own (`ownIdsOf`). */
   readCards?: () => readonly SubmittedRequestForOwner[];
@@ -211,12 +221,14 @@ const notSentIfStanding = (d: AnsweredSend, why: string) =>
  * Card `d`'s send, its turn come: in the owner-requests turn, the stored card read again: its standing answer must be
  * the one this send carries and its stored draft the one that answer named (`draftVersion`), else `not sent: the draft
  * changed` (its answer standing) or refused `card_moved` with nothing written (its answer gone); then `send-started`,
- * and the stored draft goes, never the copy read at the answer.
+ * and the stored draft goes, never the copy read at the answer. `onAllHanded` is called once the
+ * network took its last message: only the confirmation is left to wait for.
  */
 async function sendInTurn(
   d: AnsweredSend,
   key: string,
-  { deliver, freshen, onStep, readCards = () => [] }: SendOptions
+  { deliver, freshen, heldNow, onStep, readCards = () => [] }: SendOptions,
+  onAllHanded: () => void
 ) {
   // Read before `send-started`: a throw here (a busy chat database, an unreadable secret) hands nothing off, so `not sent:`.
   let since: Cursor;
@@ -233,10 +245,14 @@ async function sendInTurn(
       throw answerGone();
     }
     const named = d.answer.draftVersion ?? draftVersionOf(d.draft);
-    if (!stored.draft || draftVersionOf(stored.draft) !== named) {
+    const hold =
+      !stored.draft || draftVersionOf(stored.draft) !== named
+        ? DRAFT_CHANGED
+        : heldNow?.();
+    if (!stored.draft || hold !== undefined) {
       return {
         ended: appendOutcome(d, {
-          error: `not sent: ${DRAFT_CHANGED}`,
+          error: `not sent: ${hold}`,
           kind: "send-failed",
         }),
       };
@@ -269,6 +285,10 @@ async function sendInTurn(
     const outcome = await deliver(draft, rev > 0 ? `${d.id}.v${rev}` : d.id, {
       freshen,
       ...(isOwnerComposedMessage(d) ? { isTyped: true } : {}),
+      onAllHanded: (ids) => {
+        handedIds.set(d.id, ids);
+        onAllHanded();
+      },
       onStep,
       ownIds,
       since,
@@ -305,7 +325,7 @@ async function sendInTurn(
     // The card as stored at its turn, with the draft that went: a remainder copies those words, never the answer's read.
     return appendOutcome({ ...stored, draft }, outcome);
   } finally {
-    running.delete(key);
+    handedIds.delete(d.id);
   }
 }
 
@@ -327,7 +347,8 @@ const settledWithin = (p: Promise<unknown>, ms: number) => {
  * Sends the answered card `d`'s draft once (`deliver`: `sendDraft`) and appends its outcome line. Its send id is the
  * card's id, `<id>.v<n>` for his n-th answer after one was voided (a network dedupes a repeated id: Matrix gives back
  * the event his Undo deleted, #2282). One send per chat: behind another send into its chat it waits its turn, saying
- * `queued` every 10 s, so its checks read that send's outcome; once that send passes its own limit, it writes
+ * `queued` every 10 s, so its checks read that send's outcome, or, behind one the network took but hasn't confirmed
+ * (`TURN_AFTER_HANDED_MS`), its messages' ids; once that send passes its own limit, it writes
  * `not sent:` and sends nothing.
  */
 export async function sendOnAnswer(d: AnsweredSend, options: SendOptions) {
@@ -335,12 +356,23 @@ export async function sendOnAnswer(d: AnsweredSend, options: SendOptions) {
   const key = chatKeyOf(d) ?? d.id;
   let hasStarted = false;
   let isLate = false;
-  const turn = inChat(key, () => {
+  let sending: ReturnType<typeof sendInTurn> | undefined;
+  const turn = inChat(key, async () => {
     if (isLate) {
-      return Promise.resolve(undefined);
+      return;
     }
     hasStarted = true;
-    return sendInTurn(d, key, options);
+    const { promise: allHanded, resolve } = Promise.withResolvers<void>();
+    const send = sendInTurn(d, key, options, resolve);
+    sending = send;
+    try {
+      await Promise.race([
+        send,
+        allHanded.then(() => settledWithin(send, TURN_AFTER_HANDED_MS)),
+      ]);
+    } finally {
+      running.delete(key);
+    }
   });
   if (!hasStarted && running.has(key)) {
     options.onStep?.("queued");
@@ -353,5 +385,6 @@ export async function sendOnAnswer(d: AnsweredSend, options: SendOptions) {
       options.onStep?.("queued");
     }
   }
-  return (await turn) as Send;
+  await turn;
+  return (await sending) as Send;
 }

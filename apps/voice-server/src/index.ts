@@ -1,5 +1,10 @@
 import { clock } from "@life/server/src/core/clock";
 import { drainReporting } from "@life/server/src/core/developer-reporting";
+import {
+  clearVoiceModelCalls,
+  runVoiceModelCall,
+  stopVoiceModelCalls,
+} from "@life/server/src/models/voice-model-call";
 import { connect, holdArchive, migrateDb } from "@voice/db";
 
 import { createApp } from "./app";
@@ -14,6 +19,7 @@ import {
   clearAudioParts,
   loadSwitches,
   logged,
+  record,
   refreshOwnerTimeZone,
   reportError,
   resumeInterruptedRuns,
@@ -57,7 +63,18 @@ process.on("uncaughtException", (error: unknown) => {
 process.on("unhandledRejection", (error: unknown) => {
   void crashed(error);
 });
-migrateDb(db);
+// launchd stops the server: the model calls it runs would go on without it. Their runs resume at the next start.
+process.on("SIGTERM", () => {
+  stopVoiceModelCalls();
+  process.exit(0);
+});
+migrateDb(db, (step) => {
+  if (step.state === "skipped") {
+    reportError(db, "compress old transcripts", step.error);
+  } else {
+    record(db, "archive.compress_transcripts", step);
+  }
+});
 refreshOwnerTimeZone(db);
 loadSwitches(db);
 // Nothing runs before this process: a run a restart (a deploy) cut off waits, and the next
@@ -65,21 +82,36 @@ loadSwitches(db);
 // failed as possibly charged without replay; unbilled local speech claims requeue.
 resumeInterruptedRuns(db);
 settleInterruptedSends(db);
+// Before anything is received: a part file found later could be an upload being written.
 if (config.AUDIO_DIR) {
   await clearAudioParts(config.AUDIO_DIR);
 }
+await clearVoiceModelCalls().catch((error: unknown) =>
+  reportError(db, "model call folders", error)
+);
 const queue = queueCache(db, VOICE_MAP_WORKER_URL);
 process.on("exit", () => queue.close());
 // Pre-warm the naming queue off-thread at boot so the first GET /naming-queue hits warm cache instead of cold-scanning.
 queue.warm();
 const s = services(config, db, {
   audio: audioStore(config),
+  // Not on Windows yet: the call was never made there.
+  runModelCall: process.platform === "win32" ? null : runVoiceModelCall,
   queue,
   search: searchFor(db),
 });
-const { excerpts, health, mac, nudge, rolling, search, speakerUpkeep, worker } =
-  s;
+const { excerpts, health, nudge, rolling, search, speakerUpkeep, worker } = s;
 const app = createApp(s);
+
+// Before the sweeps below, whose first rounds read the most: a phone or Life asking now is answered between two of them.
+Bun.serve({
+  fetch: app.fetch,
+  hostname: config.LISTEN_HOST,
+  // The feed holds a request up to 60 s (`wait`), and an upload from a slow phone takes a
+  // while; Bun's 10 s default would cut both off.
+  idleTimeout: 255,
+  port: config.PORT,
+});
 
 const CHECK_IN_MS = 15 * 60_000;
 
@@ -90,7 +122,7 @@ search?.index();
 worker
   .tick()
   .catch((error: unknown) => reportError(db, "reconcile loop", error));
-// What is due to summarize, for `GET /status`, before the first tick (it rolls if the Mac is there).
+// What is due to summarize, for `GET /status`, before the first tick.
 rolling.drain();
 let snapshotAfter = 0;
 let checkInAfter = 0;
@@ -127,8 +159,7 @@ setInterval(() => {
   stagger(30_000, () => {
     // A thin phone's pages not labeled or cut yet (a pass after each stored batch does most).
     s.pages.poke();
-    // Sources a regroup failed to cover, then the summaries due, if the Mac is there (they also
-    // start the moment the Mac wakes).
+    // Sources a regroup failed to cover, then the voices still to read.
     logged(db, "regroup", () => {
       regroupDirty(db);
     });
@@ -172,13 +203,3 @@ setInterval(() => {
       .catch((error: unknown) => reportError(db, "archive health", error));
   });
 }, TICK_MS);
-
-export default {
-  fetch: app.fetch,
-  hostname: config.LISTEN_HOST,
-  // The feed holds a request up to 60 s (`wait`), and an upload from a slow phone takes a
-  // while; Bun's 10 s default would cut both off.
-  idleTimeout: 255,
-  port: config.PORT,
-  websocket: mac.websocket,
-};

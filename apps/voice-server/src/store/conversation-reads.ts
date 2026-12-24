@@ -14,13 +14,14 @@ import { eq, sql } from "drizzle-orm";
 import { dictationContains } from "./quiet-ranges";
 import { among } from "./runs";
 
-// The jobs whose turns start inside [from, to), by their first turn there, with their maps.
-export const readJobsIn = (db: Db, from: Date, to: Date) =>
+// The jobs whose turns a conversation holds, by their first turn there, with their maps.
+export const readJobsIn = (db: Db, conversationId: string) =>
   db
     .all<{ jobId: string; map: string }>(sql`
-      select j.id as "jobId", j.map from turns t
+      select j.id as "jobId", j.map from conversations c
+      cross join turns t on ${holdsTurn()}
       join transcription_jobs j on j.id = t.job_id
-      where t.start_at >= ${from.getTime()} and t.start_at < ${to.getTime()}
+      where c.id = ${conversationId}
       group by j.id order by min(t.start_at)`)
     .map((j) => ({ jobId: j.jobId, map: JSON.parse(j.map) as JobMap }));
 
@@ -29,7 +30,6 @@ export const readConversation = (db: Db, id: string) =>
 
 export function conversationFactsSql(
   stalledBefore: number,
-  stuck: Date | null,
   ids: string[],
   due: SQL
 ) {
@@ -47,7 +47,6 @@ export function conversationFactsSql(
         not ${settled()} as open,
         coalesce(s.heard_through < ${stalledBefore}
           and s.heard_through < c.capture_ended_at, 1) as stalled,
-        coalesce(c.capture_ended_at > ${stuck?.getTime() ?? null}, 0) as mac_held,
         ${jobIn(...unfinishedJobStates)}
           or exists (select 1 from speech_fragments f where f.source_id = c.source_id
             and f.object_key is not null and ${touchesJob("c", "f")}) as busy,
@@ -78,7 +77,7 @@ export const classifyConversationsSql = (
       select l.id,
         ${closeBy} is not null and l.capture_ended_at <= ${closeBy} as closed,
         case
-          when ${dictationContains(sql`l.capture_started_at`, sql`l.capture_ended_at`)}
+          when ${dictationContains(sourceId, sql`l.capture_started_at`, sql`l.capture_ended_at`)}
             then 'dictation'
           when exists (select 1 from transcription_jobs j where j.source_id = ${sourceId}
               and ${touchesJob("l")})

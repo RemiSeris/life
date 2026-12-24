@@ -6,7 +6,8 @@ import { DAY } from "../../core/clock";
 import { readFileStamp } from "../../core/file-stamp";
 import { digest } from "../../core/hash";
 import { SyncLockTimeout, withSyncLock } from "../../core/lock";
-import { openReadOnly } from "../../core/sqlite";
+import { canDeleteOpenFiles } from "../../core/platform";
+import { openReadOnly, readOnlyKept } from "../../core/sqlite";
 import type { MatterNow } from "../../records/matter-event";
 import { MatterEvent, sourcesOfMatter } from "../../records/matter-event";
 import type { Deletions } from "../corrections/deletions";
@@ -20,9 +21,11 @@ import { MATTER_LOG, OUT } from "../store/memory-paths";
 import {
   forgetCursor,
   isBusy,
+  isFileSyncNeeded,
   isRebuildable,
   openProjection,
   readProjectionStamp,
+  readUserVersion,
   removeProjection,
   syncFile,
   writeProjectionStamp,
@@ -45,6 +48,7 @@ import {
   recordInstantsNow,
 } from "./matter-events";
 import { INDEX_VERSION, SCHEMA } from "./matter-index-schema";
+import { datedLookAtOf, judgingLookAtOf } from "./matter-look";
 import { matterMatchKeysOf } from "./matter-match-keys";
 // Disposable log projection: synchronize under one transaction, then query candidate, ID, merge or extraction windows.
 // log_refs scopes deletion rebuilds; due bounds and arrival keys decode candidates only.
@@ -129,10 +133,7 @@ function upsertFoldMatters(
       JSON.stringify(holdsByMatter.get(m.id) ?? []),
       JSON.stringify(accepted),
       (() => {
-        const next = Math.min(
-          m.nextLook ? Date.parse(m.nextLook) : Number.POSITIVE_INFINITY,
-          m.watch?.until ? Date.parse(m.watch.until) : Number.POSITIVE_INFINITY
-        );
+        const next = Math.min(datedLookAtOf(m), judgingLookAtOf(m));
         return Number.isFinite(next) ? next : null;
       })(),
       (() => {
@@ -324,7 +325,7 @@ const readLogStamp = (
   }
 };
 
-/** Brings the index up to the log, in one `BEGIN IMMEDIATE` (a changed deletions stamp reads it whole again). */
+/** Brings the index up to the log, in one `BEGIN IMMEDIATE` (a changed deletions stamp reads it whole again); one already up to it is not written. */
 const syncIndex = (db: Database, d: Deletions, file: string): void => {
   db.transaction(() => {
     if (readProjectionStamp(db, "deletions") !== deletionsStampFor(db, d)) {
@@ -337,17 +338,60 @@ const syncIndex = (db: Database, d: Deletions, file: string): void => {
       }
       return isGrownInTx(db, events, d) ? undefined : "rebuild";
     });
-    writeProjectionStamp(db, "deletions", deletionsStampFor(db, d));
+    const stamp = deletionsStampFor(db, d);
+    if (readProjectionStamp(db, "deletions") !== stamp) {
+      writeProjectionStamp(db, "deletions", stamp);
+    }
   }).immediate();
 };
 
+/** `read` of the index, null when it holds no matter: the caller's transaction. */
+const rowsInTx = <T>(db: Database, read: (db: Database) => T): T | null =>
+  db.query("select 1 from matters limit 1").get() ? read(db) : null;
+
 /** `read` on one snapshot of the index; null when it holds no matter. */
 const readRows = <T>(db: Database, read: (db: Database) => T): T | null =>
-  db
-    .transaction(() =>
-      db.query("select 1 from matters limit 1").get() ? read(db) : null
-    )
-    .deferred();
+  db.transaction(() => rowsInTx(db, read)).deferred();
+
+/**
+ * `read` of an index that already covers the log and `d`, checked in the snapshot it reads: no lock, nothing written. Null
+ * when it doesn't cover them or can't be read: the locked read brings it up or rebuilds it. The connection is kept
+ * only where `canDeleteOpenFiles`: elsewhere a kept one would block another process's rebuild.
+ */
+const readCovered = <T>(
+  d: Deletions,
+  file: string,
+  index: string,
+  read: (db: Database) => T
+): { rows: T | null } | null => {
+  let db: Database | undefined;
+  try {
+    const opened = canDeleteOpenFiles
+      ? readOnlyKept(index)
+      : openReadOnly(index);
+    db = opened;
+    if (!opened) {
+      return null;
+    }
+    return opened
+      .transaction(() =>
+        readUserVersion(opened) === INDEX_VERSION &&
+        !isFileSyncNeeded(opened, file) &&
+        readProjectionStamp(opened, "deletions") ===
+          deletionsStampFor(opened, d)
+          ? { rows: rowsInTx(opened, read) }
+          : null
+      )
+      .deferred();
+  } catch {
+    // Whatever it is, the locked read meets it again and handles or throws it.
+    return null;
+  } finally {
+    if (!canDeleteOpenFiles) {
+      db?.close();
+    }
+  }
+};
 
 /** Runs `run` on the opened index while the caller holds its sibling lock: an older or newer schema rebuilds; a corrupt or foreign store is removed and opened again, once. */
 const withIndex = <T>(
@@ -404,7 +448,7 @@ const readSnapshot = <T>(
 export const isLockBusy = (e: unknown): boolean =>
   isBusy(e) || e instanceof SyncLockTimeout;
 
-/** Locked read: null for unavailable/empty, undefined for absent. The index catches up to the log first; while another process holds it past `busyMs`, the last committed snapshot answers (a few seconds behind, never the whole log). */
+/** Null for unavailable/empty, undefined for absent. An index that covers the log answers without the lock (`readCovered`); else, under it, the index catches up to the log first; while another process holds it past `busyMs`, the last committed snapshot answers (a few seconds behind, never the whole log). */
 export const syncAndRead = <T>(
   d: Deletions,
   file: string,
@@ -412,6 +456,10 @@ export const syncAndRead = <T>(
   read: (db: Database) => T,
   busyMs = DEFAULT_BUSY_MS
 ): T | null => {
+  const covered = readCovered(d, file, index, read);
+  if (covered) {
+    return readLogStamp(file) ? covered.rows : null;
+  }
   try {
     return withSyncLock(
       `${index}.lock`,

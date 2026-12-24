@@ -1,13 +1,15 @@
 import { describe, expect, spyOn, test } from "bun:test";
 
 import * as reporting from "../../../core/developer-reporting";
+import { T3CallFailed } from "./t3-client";
 import type { ProviderSetupClient } from "./t3-provider-setup";
 import {
+  ProviderActUnsure,
   ProviderSetupAsk,
   providerRowsOf,
+  runAccountAct,
   runProviderSetup,
   signInStepOf,
-  t3RefusalDetailOf,
 } from "./t3-provider-setup";
 
 // Made-up instances in T3's `server.getConfig` shape: no driver is special to Life.
@@ -439,16 +441,291 @@ describe("signing in", () => {
   });
 });
 
-describe("T3's refusals", () => {
-  test("say T3's own detail, not its wire", () => {
-    expect(
-      t3RefusalDetailOf(
-        '[{"_tag":"Fail","error":{"_tag":"ProviderSetupError","detail":"Provider setup is already in progress."}}]'
-      )
-    ).toBe("Provider setup is already in progress.");
-    expect(t3RefusalDetailOf("gave no answer in 60 s")).toBe(
-      "gave no answer in 60 s"
+describe("saved resets and usage access", () => {
+  const usageLimits = {
+    checkedAt: "2026-12-22T08:00:00.000Z",
+    credentialFingerprint: "fingerprint-one",
+    windows: [],
+  };
+  const withUsage = (over: Record<string, unknown>) => ({
+    ...config,
+    providers: config.providers.map((p) =>
+      p.instanceId === "beta_2"
+        ? { ...p, usageLimits: { ...usageLimits, ...over } }
+        : p
+    ),
+  });
+  const saved = withUsage({
+    resetCredits: { availableCount: 2, nextCreditId: "credit_1" },
+  });
+  const USE = {
+    confirmed: true,
+    instanceId: "beta_2",
+    op: "use-saved-reset",
+    savedCount: 2,
+  } as const;
+  const spend = (answers: Record<string, unknown>, creditId?: string) => {
+    const { calls, client } = fakeT3(answers);
+    const done = runAccountAct(client, {
+      ...USE,
+      ...(creditId === undefined ? {} : { creditId }),
+    });
+    return {
+      done,
+      spent: () => calls.filter((c) => c.tag === "provider.consumeResetCredit"),
+    };
+  };
+
+  test("both need his confirmation", () => {
+    for (const op of ["use-saved-reset", "allow-usage-access"]) {
+      expect(
+        ProviderSetupAsk.safeParse({ instanceId: "beta_2", op }).success
+      ).toBe(false);
+      expect(
+        ProviderSetupAsk.safeParse({
+          confirmed: true,
+          instanceId: "beta_2",
+          op,
+          ...(op === "use-saved-reset" ? { savedCount: 2 } : {}),
+        }).success
+      ).toBe(true);
+    }
+  });
+
+  test("one saved reset is spent once, the one he saw, on that account", async () => {
+    const { done, spent } = spend(
+      {
+        "provider.consumeResetCredit": { outcome: "reset" },
+        "server.getConfig": saved,
+      },
+      "credit_1"
     );
+    // Its usage from named parts alone: no email, no fingerprint.
+    expect(await done).toEqual({
+      usage: {
+        checkedAt: usageLimits.checkedAt,
+        driver: "beta",
+        instanceId: "beta_2",
+        label: "Beta work",
+        savedResets: { count: 2, nextCreditId: "credit_1" },
+        windows: [],
+      },
+    });
+    expect(spent().map((c) => c.payload)).toEqual([
+      { creditId: "credit_1", instanceId: "beta_2" },
+    ]);
+  });
+
+  test("none saved, a reset that is gone, or an account T3 reads no usage of spends nothing", async () => {
+    const ok = { "provider.consumeResetCredit": { outcome: "reset" } };
+    for (const [current, creditId, why] of [
+      [withUsage({}), undefined, "no saved reset left"],
+      [saved, "credit_0", "saved resets changed"],
+      [config, undefined, "can't read this account's usage"],
+    ] as const) {
+      const { done, spent } = spend(
+        { ...ok, "server.getConfig": current },
+        creditId
+      );
+      await expect(done).rejects.toThrow(why);
+      expect(spent()).toEqual([]);
+    }
+  });
+
+  test("several kinds of reset and none named is asked again, never picked for him", async () => {
+    const option = (creditId: string) => ({
+      availableCount: 1,
+      creditId,
+      description: "Refills it",
+      label: creditId,
+    });
+    const { done, spent } = spend({
+      "server.getConfig": withUsage({
+        resetCredits: {
+          availableCount: 2,
+          options: [option("week"), option("model")],
+        },
+      }),
+    });
+    await expect(done).rejects.toThrow("choose one");
+    expect(spent()).toEqual([]);
+  });
+
+  test("each of T3's outcomes that reset nothing says so, asked once", async () => {
+    for (const [outcome, why] of [
+      ["nothingToReset", "nothing to reset yet"],
+      ["noCredit", "no saved reset left"],
+      ["alreadyRedeemed", "already used"],
+      ["something-new", "may have been used"],
+    ] as const) {
+      const { done, spent } = spend({
+        "provider.consumeResetCredit": { outcome },
+        "server.getConfig": saved,
+      });
+      await expect(done).rejects.toThrow(why);
+      expect(spent()).toHaveLength(1);
+    }
+  });
+
+  /** `beta_2` with `count` resets saved, read at `checkedAt`. */
+  const holding = (count: number, checkedAt = usageLimits.checkedAt) =>
+    withUsage({ checkedAt, resetCredits: { availableCount: count } });
+  /** A T3 whose config is what `now` holds and whose reset is `consume`; how often it was asked. */
+  const live = (
+    now: { config: unknown },
+    consume: () => Promise<unknown>,
+    refresh: () => void = () => undefined
+  ) => {
+    let asked = 0;
+    const client: ProviderSetupClient = {
+      firstOf: () => Promise.resolve({}),
+      rpc: (tag) => {
+        if (tag === "provider.consumeResetCredit") {
+          asked += 1;
+          return consume();
+        }
+        if (tag === "server.refreshProviders") refresh();
+        return Promise.resolve(tag === "server.getConfig" ? now.config : {});
+      },
+    };
+    return { asked: () => asked, client };
+  };
+
+  test("once asked, a lost answer and T3's own refusal are both unsure, never failed, never asked again", async () => {
+    for (const [error, why] of [
+      [new T3CallFailed("gave no answer in 60 s", "lost"), "trying again."],
+      // T3 gives its own time limit as a refusal: the reset may have gone through.
+      [
+        new T3CallFailed('{"detail":"Could not redeem."}', "refused"),
+        "trying again.",
+      ],
+      [
+        new T3CallFailed('{"detail":"someone@example.test"}', "refused"),
+        "trying again.",
+      ],
+    ] as const) {
+      const t3 = live({ config: holding(2) }, () => Promise.reject(error));
+      const failed = await runAccountAct(t3.client, USE).catch(
+        (e: unknown) => e
+      );
+      expect(failed).toBeInstanceOf(ProviderActUnsure);
+      expect(String(failed)).toContain("may have been used");
+      expect(String(failed)).toEndWith(why);
+      expect(t3.asked()).toBe(1);
+    }
+  });
+
+  test("a refusal that surely spent nothing says so, and the next tap may try again", async () => {
+    for (const [detail, why] of [
+      ["Sign in to Claude again to redeem resets.", "signed out"],
+      ["Claude resets are cooling down. Try again later.", "cooling down"],
+    ] as const) {
+      const t3 = live({ config: holding(2) }, () =>
+        Promise.reject(new T3CallFailed(JSON.stringify({ detail }), "refused"))
+      );
+      for (const asked of [1, 2]) {
+        const failed = await runAccountAct(t3.client, USE).catch(
+          (e: unknown) => e
+        );
+        expect(failed).not.toBeInstanceOf(ProviderActUnsure);
+        expect(String(failed)).toContain(why);
+        expect(String(failed)).toContain("was not used");
+        expect(t3.asked()).toBe(asked);
+      }
+    }
+  });
+
+  test("a double tap spends one: refused while the first runs, and after it by the count he saw", async () => {
+    const now = { config: holding(2) };
+    const answer = Promise.withResolvers<unknown>();
+    const t3 = live(now, () => answer.promise);
+    const first = runAccountAct(t3.client, USE);
+    await expect(runAccountAct(t3.client, USE)).rejects.toThrow(
+      "already being used"
+    );
+    now.config = holding(1);
+    answer.resolve({ outcome: "reset" });
+    expect((await first).usage?.savedResets?.count).toBe(1);
+    await expect(runAccountAct(t3.client, USE)).rejects.toThrow(
+      "saved resets changed"
+    );
+    expect(t3.asked()).toBe(1);
+    // A new look and a new tap may use the other one.
+    await runAccountAct(t3.client, { ...USE, savedCount: 1 });
+    expect(t3.asked()).toBe(2);
+  });
+
+  test("after an unsure one, nothing is spent until the usage is read again", async () => {
+    const now = { config: holding(2) };
+    let answers = false;
+    let reads = false;
+    const t3 = live(
+      now,
+      () =>
+        answers
+          ? Promise.resolve({ outcome: "reset" })
+          : Promise.reject(new T3CallFailed("lost")),
+      () => {
+        if (reads) now.config = holding(2, "2099-01-01T00:00:00.000Z");
+      }
+    );
+    await expect(runAccountAct(t3.client, USE)).rejects.toThrow("may have");
+    answers = true;
+    await expect(runAccountAct(t3.client, USE)).rejects.toThrow(
+      "can't tell yet"
+    );
+    expect(t3.asked()).toBe(1);
+    reads = true;
+    await runAccountAct(t3.client, USE);
+    expect(t3.asked()).toBe(2);
+  });
+
+  test("a done act whose usage can't be read after is still done", async () => {
+    const now: { config: unknown } = { config: holding(2) };
+    const t3 = live(now, () => {
+      now.config = {};
+      return Promise.resolve({ outcome: "reset" });
+    });
+    expect(await runAccountAct(t3.client, USE)).toEqual({});
+  });
+
+  test("usage access keeps the stored account and is written only where T3 asks for it", async () => {
+    const asked = fakeT3({
+      "server.getConfig": withUsage({ needsUsageAccess: true }),
+    });
+    const ask = {
+      confirmed: true,
+      instanceId: "beta_2",
+      op: "allow-usage-access",
+    } as const;
+    await runAccountAct(asked.client, ask);
+    expect(
+      asked.calls.filter((c) => c.tag === "server.updateSettings")
+    ).toEqual([
+      {
+        payload: {
+          patch: {},
+          providerInstanceMutation: {
+            instance: {
+              displayName: "Beta work",
+              driver: "beta",
+              enabled: true,
+              usageAccess: "allowed",
+            },
+            instanceId: "beta_2",
+            operation: "upsert",
+          },
+        },
+        tag: "server.updateSettings",
+      },
+    ]);
+    const unasked = fakeT3({ "server.getConfig": withUsage({}) });
+    await expect(runAccountAct(unasked.client, ask)).rejects.toThrow(
+      "doesn't need usage access"
+    );
+    expect(
+      unasked.calls.filter((c) => c.tag === "server.updateSettings")
+    ).toEqual([]);
   });
 });
 
@@ -597,7 +874,7 @@ describe("usage limits and confirmed backup controls", () => {
     ],
     settings: {
       hostedWebSearchOffThreads: ["life-reads-"],
-      personalHooksAndPlugins: false,
+      personalConfig: false,
       toolHooks: [{ command: ["guard"] }],
       ...extraSettings,
     },

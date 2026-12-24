@@ -33,6 +33,11 @@ import {
   setSettings,
   writeSettings,
 } from "../../core/settings";
+import { withScreenArchive } from "../../sources/archive/archive-store";
+import {
+  keepScreenWords,
+  readScreenWordRows,
+} from "../../sources/screen/screen-words";
 import { designCatalogAt } from "../design/design-catalog-store";
 import { isSetUp } from "../setup/init";
 import { linesIn, rowsIn, stage } from "./export";
@@ -70,6 +75,47 @@ test("an export comes back whole into a new install: the same lines, the same ro
   expect(linesIn(to.data)).toEqual(linesIn(join(dir, "data")));
   expect(rowsIn(join(to.archive, "whatsapp.sqlite"))).toEqual({ messages: 2 });
   expect(Object.keys(linesIn(OWNER_DATA_DIR)).length).toBeGreaterThan(0);
+});
+
+test("screen-words-backup: the words of his screen are in a backup and come back beside Screen Time's rows", async () => {
+  const archive = temp("archive");
+  withScreenArchive(archive, (a) =>
+    a.appendEvents([
+      {
+        at: "2026-12-20T08:00:00.000Z",
+        bundle: "com.example.reader",
+        device: "mac",
+        domain: "",
+        seenAt: "2026-12-20T08:00:05.000Z",
+        starting: 1,
+        stream: "app",
+        visit: "",
+      },
+    ])
+  );
+  keepScreenWords(
+    {
+      app: "com.example.reader",
+      appName: "Reader",
+      lines: ["Ferry at dawn"],
+      title: "Quay",
+    },
+    { dir: archive, now: new Date("2026-12-23T09:00:00.000Z") }
+  );
+  const dir = join(temp("export"), "out");
+  await stage(dir, archive);
+  const to = install();
+  await restore(dir, to);
+  expect(rowsIn(join(to.archive, "screen.sqlite"))).toEqual({
+    events: 1,
+    screen_words: 1,
+  });
+  const words: string[] = [];
+  readScreenWordRows({ dir: to.archive }, (row) => {
+    words.push(row.words);
+    return undefined;
+  });
+  expect(words).toEqual(["Ferry at dawn"]);
 });
 
 test("an export of an install with no archive store yet comes back with an empty archive", async () => {
@@ -864,7 +910,7 @@ test(
       sha256: await sha256Of(strayFile),
       size: readFileSync(strayFile).byteLength,
     });
-    const strayBackupRel = "state/settings.json.before-flash-old";
+    const strayBackupRel = "state/settings.json.before-conversion-old";
     const strayBackupFile = join(dir, strayBackupRel);
     writeFileSync(strayBackupFile, "{}");
     m.files.push({
@@ -890,9 +936,9 @@ test(
 
     // Stray host-update & designated migration backup files were never restored, while owner's similarly-named project file was preserved!
     expect(existsSync(join(to.state, "host-update"))).toBe(false);
-    expect(existsSync(join(to.state, "settings.json.before-flash-old"))).toBe(
-      false
-    );
+    expect(
+      existsSync(join(to.state, "settings.json.before-conversion-old"))
+    ).toBe(false);
     expect(
       readFileSync(
         join(to.state, "projects", "demo", "agent-service-before-launch.md"),

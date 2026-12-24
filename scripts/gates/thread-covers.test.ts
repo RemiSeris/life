@@ -8,8 +8,7 @@ import { Glob } from "bun";
 // cases, presented from one file. A sheet, cover, alert, dialog, popover, inspector, file panel, photo picker or Quick Look anywhere else under
 // the iPhone app fails here, and so does a layer in the views that hold the thread beyond its fixed frame.
 // The thread is only turns: ThreadView's scroll content draws the turn list (his turns, Life's brought asks, the
-// notices) and the opening screen, nothing beside them, and the opening's waiting list only while no conversation is on
-// it. A row added outside the turn list (like that list once kept under the setup conversation) fails here.
+// notices), nothing beside them. A row added outside the turn list fails here.
 
 const APP = join(import.meta.dir, "../../apps/ios/Life");
 const DOOR = "Root/OutsideThread.swift";
@@ -26,7 +25,7 @@ const NOT_A_CHILD = /^[}.]|^let /;
 const OPENS = /{/g;
 const CLOSES = /}/g;
 const INTERVIEW_VISIBILITY =
-  /case \.interview\(let words\):\s*if isLatest && onboarding\.next == \.setupInterview \{\s*lifeSays\(words\)\s*\.onScrollVisibilityChange/;
+  /private var interview: some View \{[^}]*?MarkdownView\([^\n]*\)\s*\.fixedSize\([^\n]*\)\s*\.onScrollVisibilityChange/;
 // The views around the thread: each layer they draw is listed below.
 const HOLD_THE_THREAD = [
   "Root/RootView.swift",
@@ -58,6 +57,42 @@ test("a sheet, alert or overlay is recognised wherever it is written", () => {
     LAYERS.test(".overlayPreferenceValue(Key.self, alignment: .top) { a in")
   ).toBe(true);
   expect(PRESENTS.test("let sheetHeight = 3")).toBe(false);
+});
+
+/** The blocks `opener` starts, each whole: from its opening brace to the one that closes it. */
+const blocksOf = (source: string, opener: RegExp) =>
+  [...source.matchAll(opener)].map((found) => {
+    const start = found.index + found[0].length;
+    let depth = 1;
+    let end = start;
+    for (; end < source.length && depth > 0; end++) {
+      if (source[end] === "{") depth++;
+      else if (source[end] === "}") depth--;
+    }
+    return source.slice(start, end);
+  });
+
+// The system finds no zoom source in either: the page grew from the middle of the screen, not out of the button
+// (Life's top icons and the Pendant's gear, 23 Dec 2026). In a toolbar, the source goes on the item.
+test("no zoom source sits in a glass container or inside a toolbar item", () => {
+  const holders =
+    /\b(?:GlassEffectContainer|ToolbarItem)\b(?:\([^{}]*\))?\s*\{/g;
+  const source = /\.(?:pageZoomSource|matchedTransitionSource)\(/;
+  const bad =
+    "GlassEffectContainer(spacing: 4) { Row { Disc() }.pageZoomSource(id) }";
+  const good =
+    "ToolbarItem(placement: .a) { Disc() }.matchedTransitionSource(id: id, in: zoom)";
+  expect(blocksOf(bad, holders).some((block) => source.test(block))).toBe(true);
+  expect(blocksOf(good, holders).some((block) => source.test(block))).toBe(
+    false
+  );
+  expect(
+    files.filter((file) =>
+      blocksOf(code(file).join("\n"), holders).some((block) =>
+        source.test(block)
+      )
+    )
+  ).toEqual([]);
 });
 
 test("only OutsideThread presents anything over the thread", () => {
@@ -123,32 +158,29 @@ test("the system tab bar is RootView's alone, and the Messaging tab layers only 
         !file.startsWith("DesignSystem/Catalog/") &&
         code(file).some((line) => line.includes("CompactTabsSlot()"))
     )
-  ).toEqual([
-    "Items/InboxTab.swift",
-    "Messaging/MessagingTab.swift",
-    "Root/RootView.swift",
-  ]);
+  ).toEqual(["Messaging/MessagingTab.swift", "Root/RootView.swift"]);
   expect(
     code("Messaging/MessagingTab.swift")
       .filter((line) => LAYERS.test(line))
       .map((line) => line.trim())
   ).toEqual([
-    // Its search field, over the list's top (`clear-nav-glass`, the owner, 17 Dec 2026).
-    ".safeAreaBar(edge: .top, spacing: Metrics.Spacing.zero) { searchBar }",
+    // Its search field and its filters, over the list's top (`clear-nav-glass`, the owner, 17 Dec 2026).
+    ".safeAreaBar(edge: .top, spacing: Metrics.Spacing.zero) {",
     ".safeAreaBar(edge: .bottom, spacing: 0) { CompactTabsSlot() }",
     "OverlayPage(door: door, page: page).safeAreaBar(edge: .bottom, spacing: 0) { CompactTabsSlot() }",
   ]);
 });
 
-test("a chat page layers exactly its field (§10.5), its '3 new' pill (23 Nov pick) and a lifted message (9 Dec ruling)", () => {
+test("a chat page layers exactly its field (§10.5), its '3 new' pill (23 Nov pick), a lifted message (9 Dec ruling) and the review of a translation (23 Dec ruling)", () => {
   expect(
     code("Messaging/ChatPage.swift")
       .filter((line) => LAYERS.test(line))
       .map((line) => line.trim())
   ).toEqual([
-    ".safeAreaBar(edge: .bottom, spacing: Metrics.Spacing.zero) { composer }",
-    ".overlay(alignment: .bottom) { newPill }",
+    ".safeAreaBar(edge: .bottom, spacing: Metrics.Spacing.zero) {",
     ".overlay { lifted }",
+    ".overlay {",
+    ".overlay(alignment: .bottom) { newPill }",
   ]);
 });
 
@@ -196,25 +228,26 @@ const children = (file: string, after: string, start: string) => {
   return found;
 };
 
-test("the thread is only turns: its scroll content draws the turn list, pending wake, empty state and notices, nothing beside them", () => {
+test("the thread is only turns: its scroll content draws the turn list, pending wake, empty state, the interview he asked for from Settings and notices, nothing beside them", () => {
   const thread = "Thread/ThreadView.swift";
   expect(
     children(
       thread,
       "var body: some View {",
-      'LazyVStack(alignment: .leading, spacing: catalog.number("thread.itemGap")) {'
+      'VStack(alignment: .leading, spacing: catalog.number("thread.itemGap")) {'
     )
   ).toEqual([
     "if thread.hasEarlier {",
     "if timeline.lines.isEmpty { empty }",
-    "ForEach(Array(timeline.lines.enumerated()), id: \\.element.turnID) { index, item in",
+    "ForEach(Array(lines.enumerated())[first...], id: \\.element.turnID) { index, item in",
+    "if !lines.isEmpty, asksInterview(isThreadEmpty: false) { interview }",
     "Notices()",
   ]);
   expect(code(thread).join("\n")).not.toContain("openingRows");
 });
 
 test("setup interview visibility belongs to its current question, not Later", () => {
-  const setup = code("Onboarding/OnboardingView.swift").join("\n");
+  const setup = code("Thread/ThreadView.swift").join("\n");
   expect(setup).toMatch(INTERVIEW_VISIBILITY);
   expect(setup.match(/\.onScrollVisibilityChange/g)).toHaveLength(1);
 });
@@ -222,7 +255,7 @@ test("setup interview visibility belongs to its current question, not Later", ()
 test("navigating to another voice cannot leave the field naming the previous one", () => {
   const voices = code("Items/VoicesFullScreenContent.swift").join("\n");
   expect(voices).toContain(
-    ".onChange(of: current?.ref) { previous, ref in\n            if let previous, life.cards.naming == previous { life.cards.naming = nil }"
+    ".onChange(of: current?.ref) { previous, ref in\n            if let previous, cards.naming == previous { cards.naming = nil }"
   );
 });
 
@@ -240,14 +273,17 @@ test("external deep links close open modals before opening the target (deep-link
   expect(door).toContain(
     "func replace(with what: OutsideThread) {\n        animate(false) { pages.replace(with: what) }\n    }"
   );
-  // Every modal and the target tab's pages close (Life's for a modal target), a pushed target's tab is selected and kept
+  // Every modal, the target tab's pages (Life's for a modal target) and any page still landing close, a pushed target's tab is selected and kept
   // as the launch tab's target (a modal has no tab), then it opens.
   const pages = readFileSync(
     join(APP, "../Kit/Sources/LifeNavigation/Navigation/TabbedPages.swift"),
     "utf-8"
   );
   expect(pages).toContain(
-    "public func replace(with what: Page) {\n        let tab = what.isPushed ? what.tab ?? .life : .life\n        close(shown.filter { !$0.what.isPushed || $0.tab == tab })\n        if what.isPushed { selectedTab = tab; linkedTab = tab }\n        open(what)\n    }"
+    "public func replace(with what: Page) {\n        let tab = what.isPushed ? what.tab ?? .life : .life\n        closeForReplacement(in: tab)\n        if what.isPushed { selectedTab = tab; linkedTab = tab }\n        open(what)\n    }"
+  );
+  expect(pages).toContain(
+    "private func closeForReplacement(in tab: AppTab) {\n        close(shown.filter { !$0.what.isPushed || $0.tab == tab || $0.what.isLanding })\n    }"
   );
 });
 
@@ -257,7 +293,6 @@ test("external deep links close open modals before opening the target (deep-link
 const STACKS: Record<string, string> = {
   "DesignSystem/Sheets.swift":
     "sheetStack(): a sheet's own bar and Close (Pendant, Edited versions)",
-  "Items/InboxTab.swift": "the Inbox tab's stack, on the door's inboxPath",
   "Messaging/MessagingTab.swift":
     "the Messaging tab's stack, on the door's messagingPath",
   "Root/RootView.swift": "the Life tab's stack, on the door's lifePath",

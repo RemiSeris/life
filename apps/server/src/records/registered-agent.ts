@@ -112,7 +112,7 @@ export const hasMessageKeys = (f: EventFilter) =>
 
 /**
  * A filter of a registered agent's wait (never the connector's poll or a matter's watch): an `EventFilter` with how long
- * its events must be quiet before they wake (`settle_seconds`, else his `wakeSettleSeconds`) and whether it stands
+ * its events must be quiet before they wake (`settle_seconds`, else a minute) and whether it stands
  * (`standing`: kept by every later `set_assignment_wake_conditions` until `end_standing` or the work's end).
  */
 export const WaitFilter = EventFilter.extend({
@@ -223,6 +223,8 @@ export const AgentChange = z
       .string()
       .regex(/^agt_[0-9a-f]+$/)
       .optional(),
+    /** What Life adds to a start's words for the worker (what "that" was, files, findings): Life's own note, never his words. */
+    context: z.string().min(1).max(8000).optional(),
     folder: z.string().min(1).optional(),
     /** The matter he named, by its id, beside its `steps`: kept on the assignment (`matter_id`), it settles a tie between matters sharing steps. */
     matter: z.string().min(1).optional(),

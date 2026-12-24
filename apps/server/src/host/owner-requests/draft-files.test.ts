@@ -1,18 +1,18 @@
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
-import { existsSync, rmSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
-import { storeAskFile } from "../../agent-service-reads/ask-files";
 import { MIN } from "../../core/clock";
 import { OWNER_ASKER } from "../../core/life-names";
 import type { MessageDraft } from "../../memory/asks/draft";
 import { cursorAt } from "../../memory/asks/draft";
-import { editDraftByHand } from "../../memory/owner-requests/hand-edit";
+import { editDraftByHand } from "../../memory/needs-owner/hand-edit";
+import { submitOwnerRequest } from "../../memory/needs-owner/submit-owner-request";
 import { typedRequestOf } from "../../memory/owner-requests/request-submission";
-import { submitOwnerRequest } from "../../memory/owner-requests/submit-owner-request";
 import type { SubmittedRequestForOwner } from "../../memory/owner-requests/submitted-request-events";
 import { OWNER_REQUESTS } from "../../memory/owner-requests/submitted-request-events";
 import { agentQuestionsNow } from "../../memory/owner-requests/submitted-requests";
+import { keepAskFile } from "../../test-data/keep-ask-file";
 import {
   ConnectorDraft,
   DRAFT_FILES_DIR,
@@ -37,8 +37,8 @@ afterEach(() => {
 });
 
 const uploaded = async (bytes: string, name: string, type = "image/jpeg") => {
-  const { id } = await storeAskFile(new TextEncoder().encode(bytes));
-  const draft = withDraftFilesOf(
+  const { id } = await keepAskFile(bytes);
+  const draft = await withDraftFilesOf(
     {
       channel: "line",
       files: [{ name, type, upload: id }],
@@ -66,6 +66,20 @@ test("an upload is copied to draft-files/<sha256>/<name>, its name kept and safe
   // The card stamps its mime from its name (`stampFile`), and its bytes are the upload's.
   expect(Bun.file(path).type).toStartWith("image/jpeg");
   expect(await Bun.file(path).text()).toBe("made-up photo");
+});
+
+test("the same upload named by two cards at once is one whole file, with no half copy left", async () => {
+  const [path, twin] = await Promise.all([
+    uploaded("made-up film", "film.mov"),
+    uploaded("made-up film", "film.mov"),
+  ]);
+  expect(twin).toBe(path);
+  expect(await Bun.file(path).text()).toBe("made-up film");
+  expect(readdirSync(dirname(path))).toEqual(["film.mov"]);
+  // Named again later: the file another card may be sending is never written over.
+  const { ino } = statSync(path);
+  await uploaded("made-up film", "film.mov");
+  expect(statSync(path).ino).toBe(ino);
 });
 
 test("the sweep keeps a file copied a minute ago and one a card holds, and removes an unnamed one an hour old", async () => {
@@ -129,8 +143,8 @@ test("a bad upload id is refused, and an agent naming an upload is refused", asy
     to: "!kit:life.local",
   });
   expect(bad.success).toBe(false);
-  const { id } = await storeAskFile(new TextEncoder().encode("agent photo"));
-  expect(() =>
+  const { id } = await keepAskFile("agent photo");
+  await expect(
     withDraftFilesOf(
       {
         channel: "line",
@@ -139,7 +153,7 @@ test("a bad upload id is refused, and an agent naming an upload is refused", asy
       },
       "agt_1"
     )
-  ).toThrow("Not asked: an uploaded file is his own app's to send");
+  ).rejects.toThrow("Not asked: an uploaded file is his own app's to send");
 });
 
 test("hand-edit-keeps-files: his edit of a draft with a file and a reply keeps both on the copy, and the sweep keeps the file the copy names", async () => {

@@ -1,6 +1,6 @@
 // Nightly full regression and E2E sweep (`bun scripts/e2e/nightly-qa.ts [run|status|install|release-check <sha>]`):
 // Runs `bun run check --full`, `bun run e2e:phone`, and (when phone, agent service, or host code changed since the last green
-// demo) `bun run e2e:demo`, both its scenarios, in a clean temporary worktree of `origin/main`. Logs each run to
+// demo) `bun run e2e:demo`, in a clean temporary worktree of `origin/main`. Logs each run to
 // `derived/check/nightly-qa.jsonl` and delivers a failure report through Life's `sendReport` only on failure.
 
 import {
@@ -269,6 +269,17 @@ export const releaseCheckArgs = [
   String(RELEASE_CHECK_TIMEOUT_MS),
   path,
 ]);
+// `execOk` ends a command at one minute by default, which killed a passing suite partway on a loaded Mac.
+export const RELEASE_CHECK_SUITE_TIMEOUT_MS = 10 * 60_000;
+
+export async function runReleaseChecks(
+  repo: string,
+  run: typeof execOk = execOk
+): Promise<void> {
+  for (const args of releaseCheckArgs) {
+    await run(args, { cwd: repo, timeout: RELEASE_CHECK_SUITE_TIMEOUT_MS });
+  }
+}
 
 /** Launch without a login shell; only the executable search path is needed. */
 export const nightlyArgs = (bun = process.execPath): string[] => [
@@ -343,10 +354,7 @@ const buildNightlyPlan = (
   ["check --full", ["bun", "run", "check", "--full"]],
   ["e2e:phone", ["bun", "run", "e2e:phone"]],
   ...(shouldRunDemoSteps
-    ? ([
-        ["e2e:demo", ["bun", "run", "e2e:demo"]],
-        ["e2e:demo onboarding", ["bun", "run", "e2e:demo", "onboarding"]],
-      ] as [string, string[]][])
+    ? ([["e2e:demo", ["bun", "run", "e2e:demo"]]] as [string, string[]][])
     : []),
 ];
 
@@ -389,8 +397,7 @@ async function runNightly(repo: string) {
         failureTail = res.output.trim().split("\n").slice(-30).join("\n");
         break;
       }
-      // Green once both scenarios passed.
-      if (name === "e2e:demo onboarding") {
+      if (name === "e2e:demo") {
         demoSha = sha;
       }
     }
@@ -447,9 +454,7 @@ if (import.meta.main) {
     if (hasNightlyFailedAt(readNightlyLog(join(repo, LOG_FILE)), sha)) {
       throw new Error("nightly QA failed on the release SHA");
     }
-    for (const args of releaseCheckArgs) {
-      await execOk(args, { cwd: repo });
-    }
+    await runReleaseChecks(repo);
   } else if (cmd === "status") {
     for (const r of readNightlyLog(join(repo, LOG_FILE)).slice(-5)) {
       console.log(JSON.stringify(r));

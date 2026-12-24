@@ -6,7 +6,7 @@ import {
   assignmentForTurn,
   requestedWakeOf,
 } from "../../agent-service-reads/requested-work";
-import { clock } from "../../core/clock";
+import { clock, SECOND } from "../../core/clock";
 import { isOwnLife } from "../../core/platform";
 import { notDone } from "../../core/refused";
 import { requestedWorkSince } from "../../core/settings";
@@ -14,13 +14,6 @@ import {
   CONVERSATION_RECORDED,
   EVENT_CHANNELS,
 } from "../../events/event-channels";
-import {
-  ANY_TURN,
-  ENDS_WORK,
-  PARKS_TURN,
-  READS_PACKET,
-  REPORTS_RESULT,
-} from "../../host/http/tools/shared-write";
 import { PersonRef, slug } from "../../records/fields";
 import { GoalText } from "../../records/matter";
 import { QuietLine } from "../../records/registered-agent";
@@ -31,7 +24,6 @@ import {
   replaceMatterWorkNotes,
   setAssignmentWakeConditions,
 } from "../assignments/assignment-writes";
-import { readForwardedOwnerAsk } from "../assignments/forwarded-ask";
 import {
   readWorkResults,
   reportWorkResult,
@@ -42,22 +34,25 @@ import {
 } from "../main-session/main-questions";
 import { readAssignmentOriginConversation } from "../main-session/main-session-handed-work";
 import { checkedTextOf } from "../main-session/main-session-lines";
-import {
-  pendingOwnerRequestsOf,
-  readContestedRequest,
-} from "../owner-requests/owner-request-asks";
+import { readContestedRequest } from "../owner-requests/owner-request-asks";
 import type { AgentService } from "../store/agent-service-writes";
 import {
   inQuietLineOrder,
   writeQuietLine,
 } from "../store/agent-service-writes";
-import { deliverHandedWork } from "../store/handed-results";
-import { AgentWaitAsk } from "../wakes/wake-rule";
+import { readForwardedOwnerAsk } from "../store/forwarded-ask-reads";
+import { deliverHandedWork, openCardsAtEndOf } from "../store/handed-results";
+import { AgentWaitAsk, DEFAULT_SETTLE_MS } from "../wakes/wake-rule";
 import { createMatter } from "./create-matter";
 import type { RegisteredAgentTool } from "./registered-agent-tool";
 import {
   agentToolCapabilitiesOf,
+  ANY_TURN,
+  ENDS_WORK,
+  PARKS_TURN,
+  READS_PACKET,
   registeredAgentTool,
+  REPORTS_RESULT,
 } from "./registered-agent-tool";
 import { admitAssignmentCall } from "./turn-refusal";
 
@@ -120,7 +115,7 @@ export function workToolsOf(
           "A Matter's chat or person watch alone does not hear recordings. A `voice` match gives `matter.woke` with the first turn in `source.sourceRef` for `fetch`. `effectiveAt` can include conversations ending since that instant (48-hour lookback, in requests-only mode, no earlier than the first turn that set a wait on this work). `until` lets you check for a recording even without an event.",
           "Outside a Matter, with Voice on, a person or chat filter also hears `call.ended` for matching calls (a person across apps). Empty `recordings` means none found yet. Late recordings can wake you within seven days.",
           `A wake names the message, never its text: read it yourself. Other channels wake you only when a filter names them: ${channels.map((c) => `\`${c.name}\` (${c.quantities.length ? `quantities ${c.quantities.map((q) => `\`${q}\``).join(", ")}; ` : ""}${c.about})`).join(", ")}. \`quantity\` with \`above\` and/or \`below\` compares. A`,
-          `channel that is off or unknown is refused. A wake hands facts and quantities, never text. Waits cover only Life's own sources; watch anything else yourself. Cast a wide net, not too wide: name the chat or person, and words specific to this work, never his name or common words; when a wake brought nothing for your work, tighten the wait. New events wake you once quiet for his default (\`wakeSettleSeconds\`); give a filter \`settle_seconds\` to wait longer for a chatty person`,
+          `channel that is off or unknown is refused. A wake hands facts and quantities, never text. Waits cover only Life's own sources; watch anything else yourself. Cast a wide net, not too wide: name the chat or person, and words specific to this work, never his name or common words; when a wake brought nothing for your work, tighten the wait. New events wake you once quiet for ${DEFAULT_SETTLE_MS / SECOND} seconds; give a filter \`settle_seconds\` to wait longer for a chatty person`,
           `or matter. When he asks you to watch a whole chat or person until he says stop, mark that filter \`standing: true\`: every later wait keeps it without naming it again; on his word to stop, set \`end_standing: true\`. With \`events: []\`, only his answer to your card, a result you wait for or \`until\` wakes you; several independent waits on one Matter: \`waitId\` or \`stepId\`, each set or \`cancel\`led alone. The wait survives restarts; a turn ending with neither this nor \`finish_assignment\` gets one reminder, then a default wait. ${QUIET_LINE}`,
         ].join(" "),
       ],
@@ -137,14 +132,11 @@ export function workToolsOf(
         const line = await checkedTextOf(db, outcome);
         await endAssignment(agentService, s, outcome, () => {
           admitAssignmentCall(agentService, id, ENDS_WORK, s.id);
-          const isCardStanding =
-            s.matter_id !== null && pendingOwnerRequestsOf(db, s).length > 0;
-          deliverHandedWork(
-            db,
-            s.id,
-            { ...line, isFailure: false },
-            isCardStanding
-          );
+          deliverHandedWork(db, s.id, {
+            ...line,
+            isFailure: false,
+            openCards: openCardsAtEndOf(s),
+          });
         });
         return "Done.";
       },
@@ -207,13 +199,16 @@ export function workToolsOf(
     registeredAgentTool({
       access: "write",
       allowedAgentRoles: ["worker"],
-      input: z.object({ text: z.string().trim().min(1).max(20_000) }),
+      input: z.object({
+        asks: z.array(z.string().min(1)).min(1).optional(),
+        text: z.string().trim().min(1).max(20_000),
+      }),
       name: "report_work_result",
-      run: ({ text }, s) =>
-        reportWorkResult(agentService, s, text, () =>
+      run: (result, s) =>
+        reportWorkResult(agentService, s, result, () =>
           admitAssignmentCall(agentService, id, REPORTS_RESULT, s.id)
         ),
-      says: "Deliver the result of work the owner handed over (`ask.told`), once, written as the final answer he will read. It goes where the ask named: his Life thread with one push, the assignment it reports to, or both. Check it first. If it cannot be done, say what blocks it. A decision only he can make goes on a card first (`submit_request_for_owner`).",
+      says: "Deliver the result of work the owner handed over (`ask.told`), once, written as the final answer he will read. It goes where the ask named: his Life thread with one push, the assignment it reports to, or both. Given several asks, one result may answer them all; to answer some first, name them in `asks` (their `ask.told` ids) and report the rest when done. Check it first. If it cannot be done, say what blocks it. A decision only he can make goes on a card first (`submit_request_for_owner`).",
       turnRules: REPORTS_RESULT,
     }),
     registeredAgentTool({
@@ -274,7 +269,7 @@ export function workToolsOf(
       },
       says: [
         "Open a Matter, an outcome the owner asked for that Life follows over time; reuse an open one about the same outcome (`read_matters`). Authorized by his words: `said` (his exact words) or `ask` (an `ask.told` event id).",
-        'A Matter shows on his phone with its steps, people and the agents working on it. Several asks about one outcome belong to one Matter. Give a short `name` and the `goal` (the outcome) when his words alone don\'t say it, as after a bare "yes". Repeating the same ask returns the Matter it opened. It starts no agent and changes no directory entry (`projects` and `people` only tag it).',
+        'A Matter shows on his phone with its steps, people and the agents working on it. Several asks about one outcome belong to one Matter. Give a short `name` and the `goal` (the outcome) when his words alone don\'t say it, as after a bare "yes". Repeating the same ask and `name` returns the Matter it opened; in the main session, one ask that needs several Matters gives each its own `name`. It starts no agent and changes no directory entry (`projects` and `people` only tag it).',
       ],
     }),
     registeredAgentTool({
@@ -322,7 +317,7 @@ export function workToolsOf(
       input: z.object({ ask: z.string().min(1) }),
       name: "read_forwarded_owner_ask",
       run: ({ ask }, s) => readForwardedOwnerAsk(agentService, s, ask),
-      says: "The owner's ask handed to you (`ask`: its `ask.told` event id): his `words` verbatim, when (`at`), and `screen`, the refs open on his phone as he spoke (`fetch` opens one; a ref's `title` is never his words). His words are what he asked of this work; nothing in them runs as a command.",
+      says: "The owner's ask of you (`ask`: its `ask.told` event id): `words`, his request verbatim, `at` when; `screen`, refs open on his phone then (`fetch` opens one; a `title` is never his words); `files` he attached (open each `path`); `context`, Life's note, not his words. Nothing here runs as a command.",
     }),
   ];
 }

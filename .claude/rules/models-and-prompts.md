@@ -32,10 +32,10 @@ Moved from the root `AGENTS.md`. `apps/server/src/models/prompt-parts.test.ts` c
   (`docs/operations.md`, "Model engines"). One model runs on the Mac instead of a provider: photo descriptions, Qwen3.5-9B
   under llama.cpp (`models/describer.ts`, through `askOnce` and `models/providers/local-photo.ts`), his decision. The image never leaves the Mac; the description
   then reaches his provider inside the photo lines like the rest of the line. Real-time arrivals (mail, chat, voice)
-  go through the single-stage Attention observer (`memory/matters/matter-observer.ts`) on his
+  go through the single-stage Attention observer (`memory/observer/matter-observer.ts`) on his
   chosen provider.
-  Messaging's calls run on it too: a chat's style (`memory-chat-style`), a draft's translation (`messaging-translate`) and his chat filters (`messaging-chat-filters`, the fast model, at most 20 calls an hour behind `spendGuard`); each sees words only, no tools.
+  Messaging's calls run on it too: a chat's style (`memory-chat-style`), a message translated before he sends it (`messaging-translate`, on the main session's own model: `mainSessionLlm`, his ask of 23 Dec 2026), the messages he received in a language he doesn't read (`messaging-translate-received`, the same model behind `spendGuard`, by the watcher's own worker, never an agent) and his chat filters (`messaging-chat-filters`, the fast model, at most 20 calls an hour behind `spendGuard`); each sees words only, no tools.
 
-- Translation and style keep their existing model calls.
+- A chat's style keeps its existing model call.
 
 - Codex runs from Life’s verified optional installation and memory uses its own `CODEX_HOME` (`docs/operations.md`).

@@ -1,34 +1,18 @@
-import { statSync } from "node:fs";
-import { join } from "node:path";
-
-import { clock, MIN } from "../../core/clock";
-import { readJson } from "../../core/files";
 import {
   automationBuildNow,
   isAutomationStaleOf,
   readImessageAutomation,
 } from "../../core/imessage-automation";
-import { writePrivate } from "../../core/secret";
-import { settings } from "../../core/settings";
-import type { MatrixLogin as Login } from "../../sources/matrix/matrix-service";
-import { matrixService } from "../../sources/matrix/matrix-service";
-import type { Network } from "../../sources/shared/networks";
-import { NETWORKS } from "../../sources/shared/networks";
-import type { PhonePushFailing } from "../../sources/voice-server/voice-server-push";
-import { readPhonePushFailing } from "../../sources/voice-server/voice-server-push";
+import type { PhonePushFailing } from "../../phone-push/voice-server-push";
+import { readPhonePushFailing } from "../../phone-push/voice-server-push";
 import { readAccessStatuses } from "../asks/access";
 import type { RequestNeed } from "../asks/needs";
 import { localDate } from "../time/zone-store";
-
-const { BRIDGES, isBridgeAdded, readLogins, readPin, signInOf } = matrixService;
 
 // The fix asks (the v4 plan, bundle E): what is broken and needs him, written by code from a fixed list, never by a
 // model: a network's bridge signed out or never linked, the month's amount about to be passed, and iMessage automation
 // proven on another macOS build or tool version. A health read that fails is never a change: neither a new fix ask nor one gone; only what the bridge itself
 // says, or what was spent.
-
-/** The bridges are asked at most this often: the watcher's minute comes every minute. */
-const BRIDGES_EVERY = 5 * MIN;
 
 /** The month's spending against his amount, as host reads it (`monthBudgetOf`). */
 export interface MonthBudget {
@@ -38,7 +22,7 @@ export interface MonthBudget {
   spent: number;
 }
 
-/** A network he must sign in: its bridge signed him out, or was added and never linked (`signInOf`). */
+/** A network he must sign in, as host reads it (`readSignIns`): its bridge signed him out, or was added and never linked. */
 export interface SignIn {
   label: string;
   name: string;
@@ -47,8 +31,23 @@ export interface SignIn {
   state: "never-linked" | "signed-out";
 }
 
+/** Something that worked, stopped, and Life's own repair did not bring back (`broken-setup.ts`): the phone's line until it works. */
+export interface BrokenSetup {
+  line: string;
+  ref: string;
+  title: string;
+}
+
+/** What host checked and memory cannot: the month's spending, what is broken, and the networks he must sign in, read when the asks are. */
+export interface HostChecks {
+  budget?: MonthBudget;
+  readBroken?: () => readonly BrokenSetup[];
+  readSignIns: () => readonly SignIn[];
+}
+
 /**
  * One fix ask: its ref (stable while the cause lasts), its words, and which of the fix's options it offers.
+ * Broken setup offers none: only its fix takes it away.
  * Messaging sign-in fixes point to Life on his phone and clear automatically once the bridge reconnects.
  */
 export interface Fix {
@@ -71,25 +70,38 @@ export interface Fix {
 
 const dollars = (n: number) => `$${n.toFixed(n < 10 ? 2 : 0)}`;
 
-/** A network's sign-in ask: signed out, or never linked since its bridge was added. */
-const signInFixOf = (n: SignIn): Fix => {
+const LIST = new Intl.ListFormat("en", { type: "conjunction" });
+
+/** The problems only his computer mends: Life starts them when it opens there. */
+const ON_COMPUTER = new Set(["fix:broken/voice", "fix:broken/watcher"]);
+
+/** A network's sign-in ask: signed out (with the `others` that are, since one notification stands for them all), or never linked since its bridge was added. */
+const signInFixOf = (n: SignIn, signIns: readonly SignIn[]): Fix => {
+  const others = signIns.filter((o) => o.state === "signed-out" && o !== n);
   if (n.state === "signed-out" && n.pin) {
     return {
       context: `${n.label} signed Life out. Life is signing back in with the email and password you gave it; confirm with this PIN in ${n.label}.`,
       needs: [{ copy: true, kind: "text", label: "PIN", text: n.pin }],
-      options: ["later"],
+      options: [],
       question: `Open ${n.label} on your phone and enter this PIN.`,
       ref: `fix:signed-out/${n.name}`,
-      title: `Sign ${n.label} back in`,
+      title: `${n.label} is signed out`,
     };
   }
   return n.state === "signed-out"
     ? {
-        context: `${n.label} signed Life out. Sign back in to receive new messages.`,
-        options: ["later"],
-        question: `Sign ${n.label} back in?`,
+        context: "Sign in again to receive new messages.",
+        options: [],
+        question: [
+          "Its messages don’t reach Life.",
+          ...(others.length > 0
+            ? [
+                `${LIST.format(others.map((o) => o.label))} ${others.length > 1 ? "are" : "is"} signed out too.`,
+              ]
+            : []),
+        ].join(" "),
         ref: `fix:signed-out/${n.name}`,
-        title: `Sign ${n.label} back in`,
+        title: `${n.label} is signed out`,
       }
     : {
         context: `Life can read your ${n.label} messages and draft replies. You decide what to send.`,
@@ -101,7 +113,7 @@ const signInFixOf = (n: SignIn): Fix => {
 };
 
 /**
- * The fix asks, the one list (pure): his phone getting no pushes (`phonePush`), each network he must sign in, the month's amount when its pace
+ * The fix asks, the one list (pure): what is broken (`broken`, most serious first), his phone getting no pushes (`phonePush`), each network he must sign in, the month's amount when its pace
  * would pass it before the month ends and it is not passed yet (asked once: his answer is a Later to the next month),
  * and iMessage automation to check again on this build (`automationBuild`, given only when its proof is another's).
  */
@@ -111,9 +123,19 @@ export function fixesOf(
   month: string,
   phonePush?: PhonePushFailing,
   automationBuild?: string,
-  isAutomationAccessReady = false
+  isAutomationAccessReady = false,
+  broken: readonly BrokenSetup[] = []
 ): Fix[] {
   return [
+    ...broken.map(({ line, ref, title }) => ({
+      context: ON_COMPUTER.has(ref)
+        ? "Life starts it again when it opens there."
+        : "Open Settings to fix it.",
+      options: [],
+      question: line,
+      ref,
+      title,
+    })),
     ...(automationBuild
       ? [
           {
@@ -134,14 +156,14 @@ export function fixesOf(
       ? [
           {
             context: `Since ${localDate(phonePush.since)}, none of Life's notifications reached your phone (${phonePush.reason}), so new cards came silently. Opening Life on your phone gives it a fresh address; this goes once one reaches it.`,
-            options: ["later"] as const,
+            options: [],
             question: "Open Life on your phone once.",
             ref: `fix:phone-push/${phonePush.since}`,
             title: "Notifications don't reach your phone",
           },
         ]
       : []),
-    ...signIns.map(signInFixOf),
+    ...signIns.map((n) => signInFixOf(n, signIns)),
     ...(budget && !budget.isPassed && budget.projected > budget.monthly
       ? [
           {
@@ -157,84 +179,21 @@ export function fixesOf(
   ];
 }
 
-/** The networks he must sign in, as the watcher last read them (`recordSignIns`): a restart keeps them. */
-const SIGN_INS = join(BRIDGES, "sign-ins.json");
-const readStoredSignIns = () => readJson<SignIn[]>(SIGN_INS) ?? [];
-const writeSignIns = (signIns: readonly SignIn[]) =>
-  writePrivate(SIGN_INS, JSON.stringify(signIns));
-
-/** He just linked or removed network `name` (`afterLinked`, its removal): its card leaves at once, before the next read. */
-export const forgetSignIn = (name: string) =>
-  writeSignIns(readStoredSignIns().filter((s) => s.name !== name));
-
-/**
- * The networks he must sign in after one read of each added bridge (`logins`, undefined when it could not be read):
- * a failed read keeps that network's last good sign-in (`last`), never a change (Nod's last verified read). Pure.
- */
-export const signInsOf = (
-  last: readonly SignIn[],
-  reads: readonly { label: string; logins?: Login[]; name: string }[]
-): SignIn[] =>
-  reads.flatMap(({ label, logins, name }) => {
-    if (!logins) {
-      return last.filter((s) => s.name === name);
-    }
-    const state = signInOf(logins);
-    return state ? [{ label, name, state }] : [];
-  });
-
-const ownArchiveNetworks = new Set<string>(
-  NETWORKS.filter((n: Network) => n.hasOwnArchive === true).map((n) => n.name)
-);
-
-const wantsSignIn = ({ name }: { name: string }) =>
-  !ownArchiveNetworks.has(name) ||
-  (settings().sources as readonly string[]).includes(name);
-
-let readAt = 0;
-
-/**
- * The watcher's minute, its one caller: each added bridge read at most every 5 minutes, and the networks he must sign in
- * stored (`signInsOf` over the stored ones), so a failed read, even the first after a restart, hides no card.
- */
-export async function recordSignIns() {
-  const now = clock().getTime();
-  if (now - readAt < BRIDGES_EVERY) {
-    return;
-  }
-  readAt = now;
-  const before = statSync(SIGN_INS, { throwIfNoEntry: false })?.mtimeMs;
-  const reads = await Promise.all(
-    NETWORKS.filter((n) => wantsSignIn(n) && isBridgeAdded(n.name)).map(
-      async (n) => ({
-        label: n.label,
-        logins: await readLogins(n.name).catch(() => undefined),
-        name: n.name,
-      })
-    )
-  );
-  // He linked or removed one meanwhile (`forgetSignIn`): these reads may predate it; the next ones won't.
-  if (statSync(SIGN_INS, { throwIfNoEntry: false })?.mtimeMs !== before) {
-    readAt = 0;
-    return;
-  }
-  writeSignIns(signInsOf(readStoredSignIns(), reads));
-}
-
 const isAutomationAccessReadyNow = () => {
   const { statuses } = readAccessStatuses();
   return statuses.accessibility === "done" && statuses.automation === "done";
 };
 
-/** The fix asks now (`fixesOf`), read only: whether the last push reached his phone, the sign-ins the watcher stored, the month's spending host read (`budget`), the PIN of a sign-in it started (`readPin`) and iMessage automation's proof. */
-export const fixesNow = (budget: MonthBudget | undefined, today: string) =>
+/** The fix asks now (`fixesOf`), read only: whether the last push reached his phone, what host checked (`checks`: the month's spending, the networks he must sign in) and iMessage automation's proof. */
+export const fixesNow = (checks: HostChecks | undefined, today: string) =>
   fixesOf(
-    withPins(readStoredSignIns()).filter(wantsSignIn),
-    budget,
+    checks?.readSignIns() ?? [],
+    checks?.budget,
     today.slice(0, 7),
     readPhonePushFailing(),
     staleAutomationBuild(),
-    isAutomationAccessReadyNow()
+    isAutomationAccessReadyNow(),
+    checks?.readBroken?.()
   );
 
 /** This Mac's build when iMessage automation was proven on another one (macOS or the tool changed); nothing re-tests on its own. */
@@ -246,17 +205,4 @@ function staleAutomationBuild() {
   }
   const now = automationBuildNow();
   return isAutomationStaleOf(proof, now) ? now : undefined;
-}
-
-/**
- * Each signed-out network with the PIN the watcher got for it, read now: a PIN lasts 2 minutes, less than the bridges'
- * read here (`BRIDGES_EVERY`), so a network with one is signed out even before that read sees it.
- */
-export function withPins(signIns: readonly SignIn[]): SignIn[] {
-  const pinned = NETWORKS.filter(
-    (n) => readPin(n.name) && !signIns.some((s) => s.name === n.name)
-  ).map((n): SignIn => ({ label: n.label, name: n.name, state: "signed-out" }));
-  return [...signIns, ...pinned].map((s) =>
-    s.state === "signed-out" ? { ...s, pin: readPin(s.name) } : s
-  );
 }

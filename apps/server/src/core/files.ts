@@ -43,6 +43,45 @@ export function writeWhole(path: string, data: string | Uint8Array) {
   publishViaTemp(path, (temp) => writeFileSync(temp, data));
 }
 
+export const isWindowsRenameBusy = (error: unknown): boolean =>
+  error instanceof Error &&
+  "code" in error &&
+  (error.code === "EPERM" || error.code === "EBUSY" || error.code === "EACCES");
+
+/** Runs `act` again for a moment while Windows refuses it because another process still has the file open. */
+export function whileBusy(act: () => void): void {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      act();
+      return;
+    } catch (error) {
+      if (attempt >= 5 || !isWindowsRenameBusy(error)) {
+        throw error;
+      }
+      Bun.sleepSync(20 * (attempt + 1));
+    }
+  }
+}
+
+/** `whileBusy` for a program that is still ending: Windows holds its files until it is gone, which takes seconds on a busy PC. */
+export async function onceReleased(
+  act: () => void,
+  ms = 15_000
+): Promise<void> {
+  const end = performance.now() + ms;
+  for (;;) {
+    try {
+      act();
+      return;
+    } catch (error) {
+      if (performance.now() >= end || !isWindowsRenameBusy(error)) {
+        throw error;
+      }
+    }
+    await Bun.sleep(100);
+  }
+}
+
 /** Atomic copy, using clone-on-write when supported; interruption leaves the previous destination. */
 export function cloneFileAtomically(from: string, to: string) {
   mkdirSync(dirname(to), { recursive: true });
@@ -65,10 +104,14 @@ export const isThere = (path: string) =>
 /** A small JSON state file, or undefined when it is missing or unreadable. */
 export function readJson<T>(path: string): T | undefined {
   try {
-    return JSON.parse(readFileSync(path, "utf-8"));
+    return readJsonIfThere<T>(path);
   } catch {
     return undefined;
   }
+}
+/** The same where "never written" and "can't be read" must differ: undefined only when it is missing, else it throws. */
+export function readJsonIfThere<T>(path: string): T | undefined {
+  return isThere(path) ? JSON.parse(readFileSync(path, "utf-8")) : undefined;
 }
 /** When a file under `dir` last changed, entries named in `skip` aside (ms; 0: no file). */
 export const newestIn = (dir: string, skip: string[] = []): number =>

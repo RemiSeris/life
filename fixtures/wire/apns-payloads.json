@@ -35,12 +35,24 @@
     },
     "kind": "hostUpdate.available"
   },
+  "notifications.test": {
+    "aps": {
+      "alert": {
+        "body": "This is how Life reaches you.",
+        "title": "Notifications work"
+      },
+      "mutable-content": 1,
+      "sound": "default"
+    },
+    "kind": "notifications.test"
+  },
   "requestForOwner.new": {
     "aps": {
       "alert": {
         "body": "Tap to see what it asks.",
         "title": "Life needs your answer"
       },
+      "content-available": 1,
       "mutable-content": 1,
       "category": "life.requestForOwner",
       "thread-id": "life-requests-for-owner",
@@ -62,6 +74,7 @@
         "title": "Life answered you"
       },
       "mutable-content": 1,
+      "content-available": 1,
       "category": "life.thread",
       "thread-id": "life-thread",
       "sound": "default"
@@ -114,6 +127,70 @@
     },
     "kind": "voice.waiting"
   },
+  "liveActivity": {
+    "aps": {
+      "content-state": {
+        "asked": "What is on tomorrow",
+        "id": "59357cc1-6eb5-438d-88c2-85fc9484d6c0",
+        "joinsUntil": 819692802.5,
+        "phase": {
+          "answering": {
+            "entry": 4127,
+            "step": "Reading the calendar"
+          }
+        },
+        "wakes": [
+          {
+            "end": 819692802.5,
+            "start": 819692800
+          }
+        ],
+        "agentCount": 2,
+        "agents": [
+          {
+            "doing": "Comparing three quotes",
+            "done": 3,
+            "isSilent": false,
+            "provider": "claudeAgent",
+            "title": "Bike repair",
+            "total": 5
+          },
+          {
+            "isSilent": true,
+            "provider": "codex",
+            "title": "Trip to Lisbon"
+          }
+        ],
+        "agentsLead": false,
+        "needs": "faceID",
+        "at": 819692805,
+        "lead": {
+          "heyLife": {
+            "state": {
+              "asked": "What is on tomorrow",
+              "id": "59357cc1-6eb5-438d-88c2-85fc9484d6c0",
+              "joinsUntil": 819692802.5,
+              "phase": {
+                "answering": {
+                  "entry": 4127,
+                  "step": "Reading the calendar"
+                }
+              },
+              "wakes": [
+                {
+                  "end": 819692802.5,
+                  "start": 819692800
+                }
+              ]
+            }
+          }
+        }
+      },
+      "event": "update",
+      "timestamp": 1798000005,
+      "stale-date": 1798000665
+    }
+  },
   "heyLife.activity": {
     "aps": {
       "content-state": {
@@ -131,11 +208,59 @@
             "end": 819692802.5,
             "start": 819692800
           }
-        ]
+        ],
+        "agentCount": 0,
+        "agents": [],
+        "agentsLead": false,
+        "at": 819692805,
+        "lead": {
+          "heyLife": {
+            "state": {
+              "asked": "What is on tomorrow",
+              "id": "59357cc1-6eb5-438d-88c2-85fc9484d6c0",
+              "joinsUntil": 819692802.5,
+              "phase": {
+                "answering": {
+                  "entry": 4127,
+                  "step": "Reading the calendar"
+                }
+              },
+              "wakes": [
+                {
+                  "end": 819692802.5,
+                  "start": 819692800
+                }
+              ]
+            }
+          }
+        }
       },
       "event": "update",
-      "timestamp": 1798000005,
-      "stale-date": 1798000605
+      "timestamp": 1798000005
+    }
+  },
+  "liveActivity.typed": {
+    "aps": {
+      "content-state": {
+        "agentCount": 0,
+        "agents": [],
+        "agentsLead": false,
+        "at": 819692805,
+        "id": "0b8f6a52-5d0e-4c1a-9e1f-1c3a2b4d5e6f",
+        "lead": {
+          "asked": {
+            "state": {
+              "asked": "Book the bike in",
+              "phase": {
+                "answered": {
+                  "entry": 4128,
+                  "firstLine": "Booked for Friday."
+                }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }

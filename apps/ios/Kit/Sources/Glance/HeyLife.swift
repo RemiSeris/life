@@ -15,6 +15,10 @@ public struct HeyLifeState: Codable, Hashable, Sendable, Identifiable {
             self.start = start
             self.end = end
         }
+
+        /// How far apart two starts of one wake may sit: Life gives it back a moment off, through its own coding.
+        public static let sameWithin: TimeInterval = 0.5
+        public static func isSame(_ a: Date, _ b: Date) -> Bool { abs(a.timeIntervalSince(b)) <= sameWithin }
     }
 
     /// Where the ask is: the five states the owner named (21 Dec 2026), the last two split by who knows why it ended.
@@ -39,8 +43,8 @@ public struct HeyLifeState: Codable, Hashable, Sendable, Identifiable {
     /// How long "Life is answering" holds with no newer step before a surface with no clock of its own (a suspended
     /// app's Live Activity) stops claiming it: a step pushes it on again.
     public static let answeringStaleAfter: TimeInterval = 10 * 60
-    /// The longest one ask listens past its first wake's end, however long the pendant keeps hearing sound: noise
-    /// never holds "Listening" open.
+    /// The longest one ask listens past its first wake's start, however long the pendant keeps hearing sound or more
+    /// wakes join it: noise never holds "Listening" open. The voice server counts the same (`askStart`).
     public static let longestListening: TimeInterval = 120
 
     public let id: UUID
@@ -65,6 +69,9 @@ public struct HeyLifeState: Codable, Hashable, Sendable, Identifiable {
     /// What his question row says while his sent words are not on their way (waiting for a connection, failed,
     /// stopped): every surface says the same, never that Life is answering them. Nil while they are sending.
     public var sendHeld: String?
+    /// What `transcribing` really waits on, as only this phone knows it; nil: his computer has his words and writes them
+    /// down, which is also all a state it pushes can mean. Phone-local, like `words`.
+    public var waitingOn: HeyLifeWait?
     /// True when this state presents an active continuation speech interval after an earlier interval of the same wake
     /// was already submitted or entered. Phone-local (omitted from push payloads).
     public var isContinuation: Bool?
@@ -82,12 +89,13 @@ public struct HeyLifeState: Codable, Hashable, Sendable, Identifiable {
     /// True when a straddling preview snapshot was cleared while transcribing and uncovered audio should be re-heard
     /// once. Phone-local (omitted from push payloads).
     public var needsPreviewRehear: Bool?
-    /// Latest covered or submitted audio end instant in this wake, so Smart Turn never re-cuts already-submitted audio.
+    /// Latest covered or submitted audio end instant in this wake, so nothing re-cuts already-submitted audio.
     /// Phone-local (omitted from push payloads).
     public var speechCutoff: Date?
 
     /// From this live level on, the phone counts what the pendant hears as his speech: Life joins speech within its
-    /// join gap of his last, so the window stays open while he talks. A guess from loudness alone (no voice check).
+    /// join gap of his last, so the window stays open while he talks. While an ask is heard, `HeyLifeVoice` puts a frame on the side
+    /// of it that a voice check says; the loudness alone is a guess.
     public static let speechLevel: Double = 0.42
 
     public init(
@@ -126,7 +134,7 @@ public struct HeyLifeState: Codable, Hashable, Sendable, Identifiable {
         }
     }
 
-    /// Whether the phone still keeps the level listener and Smart Turn armed for this ask at `now`: stays armed
+    /// Whether the phone still keeps the level listener armed for this ask at `now`: stays armed
     /// through `joinsUntil` independently of `sent` and answer phase while continued speech is accepted, so follow-up
     /// speech after a verified send, tap, or early answer is heard and cut cleanly.
     public func isHearing(at now: Date) -> Bool {
@@ -150,16 +158,14 @@ public struct HeyLifeState: Codable, Hashable, Sendable, Identifiable {
     }
 
     /// Whether Life has an entry for it: that entry's own row then shows it in the thread.
-    public var hasEntry: Bool {
-        switch phase {
-        case .answering, .answered, .entryEnded: true
-        case .listening, .transcribing, .ended: false
-        }
-    }
+    public var hasEntry: Bool { entry != nil }
 
-    /// The latest instant `joinsUntil` may reach: `longestListening` past the first wake's end.
-    public var listensUntilAtMost: Date {
-        (wakes.first?.end ?? joinsUntil).addingTimeInterval(Self.longestListening)
+    /// Life's entry for it, once it has one.
+    public var entry: Int? {
+        switch phase {
+        case .answering(let entry, _), .answered(let entry, _), .entryEnded(let entry, _, _): entry
+        case .listening, .transcribing, .ended: nil
+        }
     }
 
     /// Whether nothing Life or the phone may still learn changes it: an answer, an ended entry, or a final end.
@@ -215,6 +221,14 @@ public struct HeyLifeState: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
+/// What an ask that says no more of his speech is waiting on before it is written down.
+public enum HeyLifeWait: String, Codable, Hashable, Sendable {
+    /// The paired computer's voice check of this ask is in flight.
+    case confirming
+    /// No check is in flight, and the pendant's audio has not reached the computer yet.
+    case sending
+}
+
 /// Why a wake ended with no answer, as only the phone can know it. An ended entry shows its own line instead
 /// (`HeyLifeState.Phase.entryEnded`), so no copy of Life's reasons lives here. Phone-local: never on a wire.
 public enum HeyLifeEnd: Codable, Hashable, Sendable, CaseIterable {
@@ -222,23 +236,42 @@ public enum HeyLifeEnd: Codable, Hashable, Sendable, CaseIterable {
     case liveLost
     case offline
     case macNotAnswering
-    case macBehind
     case uploadFailed
     case transcriptionOff
     case wakeRefused
     case noNews
 
-    /// How long a delay the phone sees (Life out of reach, uploads failing, the Mac behind) must last before an ask
+    /// How long a delay the phone sees (Life out of reach, uploads failing) must last before an ask
     /// says so: one failed read or fragment is not a delay.
     public static let holds: TimeInterval = 20
 
     /// Whether no answer can come of the wake any more. The others only delay it: his words reach Life once the
-    /// pendant syncs, the phone is back online or the Mac catches up, so an entry may still move the ask on.
+    /// pendant syncs or the phone is back online, so an entry may still move the ask on.
     public var isFinal: Bool {
         switch self {
         case .transcriptionOff, .wakeRefused, .noNews: true
-        case .pendantDropped, .liveLost, .offline, .macNotAnswering, .macBehind, .uploadFailed: false
+        case .pendantDropped, .liveLost, .offline, .macNotAnswering, .uploadFailed: false
         }
+    }
+}
+
+/// How one wake ended on this phone, logged once a wake as `hey_life.ended`: a code and instants, never words.
+public struct HeyLifeWakeEnding: Equatable, Sendable {
+    public let wake: HeyLifeState.Wake
+    public let why: String
+
+    public init(wake: HeyLifeState.Wake, why: String) {
+        self.wake = wake
+        self.why = why
+    }
+
+    public func fields(at now: Date) -> [String: String] {
+        [
+            "start_ms": "\(Int64((wake.start.timeIntervalSince1970 * 1000).rounded()))",
+            "end_ms": "\(Int64((wake.end.timeIntervalSince1970 * 1000).rounded()))",
+            "sinceWakeS": String(format: "%.1f", now.timeIntervalSince(wake.end)),
+            "why": why,
+        ]
     }
 }
 
@@ -274,7 +307,8 @@ extension HeyLifeState {
             }
         if let last, !isFinalClosing {
             if last == self { return .skip }
-            if last.phase == phase, last.words == words, last.sent == sent, last.sendHeld == sendHeld,
+            if last.phase == phase, last.waitingOn == waitingOn, last.words == words, last.sent == sent,
+                last.sendHeld == sendHeld,
                 last.isContinuation == isContinuation, last.acceptsContinuation == acceptsContinuation,
                 let lastAt,
                 now.timeIntervalSince(lastAt) < HeyLifeActivityStep.levelEvery
@@ -350,8 +384,12 @@ public struct HeyLifePresentation: Hashable, Sendable {
             )
             entry = nil
         case .transcribing:
-            let label = state.words == nil ? "Transcribing…" : "Confirming it’s you…"
-            let compact = state.words == nil ? "Transcribing" : "Confirming"
+            let (label, compact) =
+                switch state.waitingOn {
+                case .confirming: ("Confirming it’s you…", "Confirming")
+                case .sending: ("Sending it to your computer…", "Sending")
+                case nil: ("Transcribing…", "Transcribing")
+                }
             (title, subline, glyph, action, word) = (label, nil, .transcribing, nil, compact)
             entry = nil
         case .answering(let id, let step):
@@ -405,7 +443,6 @@ public struct HeyLifePresentation: Hashable, Sendable {
         case .liveLost: "Live listening stopped. Life will hear it once your pendant syncs."
         case .offline: "You’re offline. Life will hear this when you’re back."
         case .macNotAnswering: "Your computer isn’t answering. Life will hear this when it’s back."
-        case .macBehind: "Your computer hasn’t caught up with your words yet. Life will hear this once it does."
         case .uploadFailed: "This phone couldn’t send your words. It will try again."
         case .transcriptionOff: "Transcription is off, so Life can’t hear requests."
         case .wakeRefused: "Hey Life is off on your computer."
@@ -417,7 +454,7 @@ public struct HeyLifePresentation: Hashable, Sendable {
         switch end {
         case .pendantDropped: .openPendant
         case .transcriptionOff: .turnOnTranscription
-        case .liveLost, .offline, .macNotAnswering, .macBehind, .uploadFailed, .wakeRefused, .noNews: nil
+        case .liveLost, .offline, .macNotAnswering, .uploadFailed, .wakeRefused, .noNews: nil
         }
     }
 }

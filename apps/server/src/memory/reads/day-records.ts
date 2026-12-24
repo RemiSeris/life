@@ -1,9 +1,11 @@
-import { daysBefore } from "../../core/clock";
+import { clock, daysBefore } from "../../core/clock";
 import type { Episode } from "../../records/episode";
 import {
   DAY_RECORD_READ,
   DayRecord,
 } from "../../records/model-analysis-result";
+import { refuseIfDeletedSince } from "../corrections/corrections";
+import { doneOnOf } from "../lookups/read-open-items";
 import type { MatterView } from "../matters/matters";
 import {
   isMatterRecordsCurrent,
@@ -25,7 +27,6 @@ import { inDays } from "../time/zone-time";
 import { DAYS } from "../units/gather";
 import type { DayParts } from "./read-day";
 import { dayLines, readDayParts, readDayRecord } from "./read-day";
-import { doneOnOf } from "./read-open-items";
 
 // The day records (docs/glossary.md): one model call per closed day, the night after it, writing what the day was —
 // its headline, its summary, who took part and in what role, the projects it moved, where he was and what continued
@@ -145,6 +146,7 @@ export async function dayRecords(
   if (!(first && last)) {
     return run.end({ calls: 0, stored: 0 });
   }
+  const readAt = clock();
   // The night's own read of the records (`given`, none when that read failed), while nothing they were read from changed since; else read again.
   const kept =
     given?.records && isMatterRecordsCurrent(given.records) ? given : undefined;
@@ -195,7 +197,10 @@ export async function dayRecords(
         {
           at: dayStart(day).toISOString(),
           call: {
-            checked: (r) => DayRecord.parse(r),
+            checked: (r) => {
+              refuseIfDeletedSince(readAt);
+              return DayRecord.parse(r);
+            },
             day,
             firstAt: dayStart(day).toISOString(),
             input: { ...input, earlier },

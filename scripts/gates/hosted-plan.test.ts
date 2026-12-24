@@ -7,10 +7,11 @@ import { testWorkspace } from "../shared/test-workspace";
 import {
   ALL_HOSTED_MATRIX,
   canReuseDispatchProof,
+  isMacPackagedPlanned,
   isMacRunner,
   isPromotionDispatch,
   isScopedBranchDispatch,
-  MAC_BRANCH_SLOT_GROUPS,
+  isWindowsCheckPlanned,
   MAC_MAIN_SLOT_GROUP,
   MAC_PROMOTE_SLOT_GROUP,
   macConcurrencyGroupOf,
@@ -65,6 +66,21 @@ describe("hosted CI push and dispatch planning", () => {
         filter,
       })
     ).toThrow("only in the application or voice group");
+  });
+
+  it("plans the three Linux groups in one run, with no Mac, Windows or packaged job", () => {
+    const input = {
+      dispatchGroup: "linux",
+      eventName: "workflow_dispatch",
+      ref: "refs/heads/t3/feature",
+    };
+    expect(planHostedMatrix(input).map((entry) => entry.group)).toStrictEqual([
+      "static",
+      "voice",
+      "application",
+    ]);
+    expect(isWindowsCheckPlanned(input)).toBe(false);
+    expect(isMacPackagedPlanned(input)).toBe(false);
   });
 
   it("allocates only the requested group on filtered workflow_dispatch", () => {
@@ -210,7 +226,7 @@ describe("hosted CI dispatch proof reuse", () => {
       "has_jobs=false",
       "windows=false",
       "mac_packaged=false",
-      "mac_packaged_concurrency=mac-slot-branch-0",
+      "mac_packaged_concurrency=",
     ]);
     expect(skipped.stdout).toContain("reused: apple");
 
@@ -510,13 +526,6 @@ describe("branch dispatch scoping and proof isolation", () => {
       ios,
       opts
     );
-    const voiceQuietOnly = await proofKeyPlanOf(
-      digests,
-      "workflow_dispatch",
-      baseSha,
-      ["apps/voice-quiet/Sources/QuietCore/Helper.swift"],
-      opts
-    );
     const mixedSwift = await proofKeyPlanOf(
       digests,
       "workflow_dispatch",
@@ -554,14 +563,7 @@ describe("branch dispatch scoping and proof isolation", () => {
     );
 
     // Every scoped save is strictly distinct from full keys — even when all 9 Apple steps run.
-    for (const plan of [
-      macOnly,
-      iosOnly,
-      voiceQuietOnly,
-      mixedSwift,
-      allTargets,
-      nonSwift,
-    ]) {
+    for (const plan of [macOnly, iosOnly, mixedSwift, allTargets, nonSwift]) {
       expect(plan.save.apple).toContain("-scoped-");
       expect(plan.save.apple).not.toBe(fullPush.save.apple);
       expect(plan.full.apple).toBe(fullPush.save.apple);
@@ -573,7 +575,6 @@ describe("branch dispatch scoping and proof isolation", () => {
       expect(plan.full.voice).toBe(fullPush.save.voice);
     }
     expect(macOnly.save.apple).not.toBe(iosOnly.save.apple);
-    expect(voiceQuietOnly.save.apple).not.toBe(macOnly.save.apple);
     expect(mixedSwift.save.apple).not.toBe(macOnly.save.apple);
     expect(mixedSwift.save.apple).not.toBe(iosOnly.save.apple);
     expect(nonSwift.save.apple).not.toBe(macOnly.save.apple);
@@ -614,68 +615,47 @@ describe("branch dispatch scoping and proof isolation", () => {
 });
 
 describe("hosted macOS runner concurrency slot allocation", () => {
-  it("partitions Mac runners into bounded groups while keeping Linux unbounded", () => {
+  it("gives promotions and main their own group and never holds a branch back", () => {
     expect(isMacRunner("xcode-27")).toBe(true);
     expect(isMacRunner("macos-15")).toBe(true);
     expect(isMacRunner("ubuntu-24.04")).toBe(false);
 
-    // Promote refs always get their dedicated slot, independent of runId.
+    // Promote refs always get their own group.
     expect(
       macConcurrencyGroupOf({
         ref: "refs/heads/promote/v0.10.3",
-        runId: "50111744443",
         runner: "xcode-27",
       })
     ).toBe(MAC_PROMOTE_SLOT_GROUP);
     expect(
       macConcurrencyGroupOf({
         ref: "promote/v0.10.3",
-        runId: "50121256638",
         runner: "xcode-27",
       })
     ).toBe(MAC_PROMOTE_SLOT_GROUP);
 
-    // main and production share the single main slot.
+    // main and production share one group.
     expect(
       macConcurrencyGroupOf({
         ref: "refs/heads/main",
-        runId: "50130772923",
         runner: "xcode-27",
       })
     ).toBe(MAC_MAIN_SLOT_GROUP);
     expect(
       macConcurrencyGroupOf({
         ref: "refs/heads/production",
-        runId: "50130772924",
         runner: "xcode-27",
       })
     ).toBe(MAC_MAIN_SLOT_GROUP);
 
-    // Feature branches shard across the two branch buckets by runId parity.
-    expect(
-      macConcurrencyGroupOf({
-        ref: "refs/heads/t3/feature",
-        runId: "50130772924",
-        runner: "xcode-27",
-      })
-    ).toBe(MAC_BRANCH_SLOT_GROUPS[0]);
-    expect(
-      macConcurrencyGroupOf({
-        ref: "refs/heads/t3/feature",
-        runId: "50130772925",
-        runner: "xcode-27",
-      })
-    ).toBe(MAC_BRANCH_SLOT_GROUPS[1]);
-
-    // Unknown, empty, tag, or non-numeric runId fail closed into branch bucket 0.
-    for (const ref of ["refs/tags/v0.10.0", "", undefined]) {
-      expect(
-        macConcurrencyGroupOf({
-          ref,
-          runId: "not-a-number",
-          runner: "xcode-27",
-        })
-      ).toBe(MAC_BRANCH_SLOT_GROUPS[0]);
+    // A branch, tag or unknown ref waits behind no other branch: GitHub gives it the next free Mac.
+    for (const ref of [
+      "refs/heads/t3/feature",
+      "refs/tags/v0.10.0",
+      "",
+      undefined,
+    ]) {
+      expect(macConcurrencyGroupOf({ ref, runner: "xcode-27" })).toBe("");
     }
 
     // Linux runners stay unbounded regardless of ref.
@@ -687,23 +667,21 @@ describe("hosted macOS runner concurrency slot allocation", () => {
       expect(
         macConcurrencyGroupOf({
           ref,
-          runId: "50130772925",
           runner: "ubuntu-24.04",
         })
       ).toBe("");
     }
   });
 
-  it("propagates concurrencyGroup only on Mac rows in planned matrices and CLI output", async () => {
+  it("sets concurrencyGroup only on a promotion's Mac rows, never on a branch", async () => {
     const branchAll = planHostedMatrix({
       dispatchGroup: "all",
       eventName: "workflow_dispatch",
       ref: "refs/heads/t3/feature",
-      runId: "101",
     });
     expect(
       branchAll.find((entry) => entry.group === "apple")?.concurrencyGroup
-    ).toBe("mac-slot-branch-1");
+    ).toBeUndefined();
     for (const group of ["static", "voice", "application"]) {
       expect(
         branchAll.find((entry) => entry.group === group)?.concurrencyGroup
@@ -717,8 +695,6 @@ describe("hosted macOS runner concurrency slot allocation", () => {
       "apple",
       "--ref",
       "refs/heads/promote/v0.10.3",
-      "--run-id",
-      "50131693607",
     ]);
     expect(cli.code).toBe(0);
     const matrixLine = cli.output
@@ -734,5 +710,7 @@ describe("hosted macOS runner concurrency slot allocation", () => {
       )
       .parse(JSON.parse((matrixLine ?? "").slice("matrix=".length)));
     expect(parsed[0]?.concurrencyGroup).toBe(MAC_PROMOTE_SLOT_GROUP);
+    // The packaged job stays out of the Swift checks' slot.
+    expect(cli.output).toContain("mac_packaged_concurrency=\n");
   });
 });

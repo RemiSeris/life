@@ -12,12 +12,13 @@ import {
   currentAssignmentOf,
   isFull,
   openAssignmentOfMatter,
+  ownAssignmentOf,
   readCursor,
   runtimeOf,
   selectionOf,
 } from "../../agent-service-reads/agent-service-read";
 import { holderOfMatter } from "../../agent-service-reads/move-read";
-import { ASSIGNMENT_RESUMED } from "../../agent-service-reads/requested-work";
+import { ASSIGNMENT_RESUMED } from "../../agent-service-reads/wake-policy";
 import { AgentRole } from "../../core/agent-role";
 import { clock, MIN } from "../../core/clock";
 import { AGENT_SERVICE_ID } from "../../core/life-names";
@@ -25,7 +26,7 @@ import { log } from "../../core/log";
 import { errorOf } from "../../core/log-line";
 import { selectionKeyOf } from "../../core/model-selection";
 import { requestedWorkSince, settings } from "../../core/settings";
-import { asksFor } from "../../host/owner-requests/asks";
+import { asksFor } from "../../host/acts/asks";
 import {
   readScopeOfMatter,
   scopeRecipientsOf,
@@ -177,11 +178,33 @@ function resolveMatterAgentId(
   };
 }
 
+/** His Start's ask: its id and, when he asked it in his own words through Ask Life, the thread entry they are in. */
+interface StartAsk {
+  /** What Life adds beside his words (`AgentChange.context`). */
+  context?: string;
+  entry?: number;
+  id: string;
+}
+
+/** Hands the words of his Start `ask` to `assignment` as a told ask: with its thread entry, one whose result he is owed. */
+const tellStart = (
+  agentService: AgentService,
+  assignment: string,
+  words: string,
+  { context, entry, id }: StartAsk
+) =>
+  tellAssignment(agentService, assignment, words, {
+    context,
+    ...(entry !== undefined && { entry, kind: "other" as const }),
+    ref: `${START_HELD_REF_PREFIX}${id}`,
+  });
+
 function startOnMatter(
   agentService: AgentService,
   matter: string,
   brief: string,
-  { askId, taker }: { askId?: string; taker?: string }
+  told: StartAsk | undefined,
+  taker: string | undefined
 ): { error: string } | { id: string } {
   const holder = holderOfMatter(agentService.db, matter);
   if (holder !== null) {
@@ -189,14 +212,14 @@ function startOnMatter(
     if (
       open !== null &&
       open.agent_id === holder &&
-      askId !== undefined &&
-      askId !== "" &&
+      told !== undefined &&
       brief !== "" &&
-      (requestedWorkSince() !== undefined || brief !== open.said)
+      (told.entry !== undefined ||
+        told.context !== undefined ||
+        requestedWorkSince() !== undefined ||
+        brief !== open.said)
     ) {
-      tellAssignment(agentService, open.id, brief, {
-        ref: `${START_HELD_REF_PREFIX}${askId}`,
-      });
+      tellStart(agentService, open.id, brief, told);
     }
     return { id: holder };
   }
@@ -204,11 +227,14 @@ function startOnMatter(
   if ("error" in resolved) {
     return resolved;
   }
-  openAssignment(agentService, resolved.id, {
+  const opened = openAssignment(agentService, resolved.id, {
     matter,
     openedBy: "owner",
     said: brief,
   });
+  if (told?.entry !== undefined || told?.context !== undefined) {
+    tellStart(agentService, opened, brief, told);
+  }
   replaceStoppedOnMatter(agentService, matter, resolved.id);
   return resolved;
 }
@@ -217,12 +243,23 @@ function startNewWorker(
   agentService: AgentService,
   c: AgentChange,
   brief: string,
+  told: StartAsk | undefined,
   blocked: string | undefined
 ): { error: string } | { id: string } {
   const runtime = runtimeOf(c);
+  const started = (id: string) => {
+    const own = ownAssignmentOf(agentService.db, id);
+    if (
+      (told?.entry !== undefined || told?.context !== undefined) &&
+      own !== undefined
+    ) {
+      tellStart(agentService, own, brief, told);
+    }
+    return { id };
+  };
   const repeat = activeAgentIdForBrief(agentService.db, brief);
   if (repeat !== undefined && repeat !== "") {
-    return { id: repeat };
+    return started(repeat);
   }
   if (runtime === undefined || runtime === "") {
     return { error: NO_AGENT_CHOICE };
@@ -247,14 +284,15 @@ function startNewWorker(
     options: c.options,
     runtime,
   });
-  return { id };
+  return started(id);
 }
 
 /**
  * Starts on his words (`brief`). On a matter: binds `matter_id` + `matter_work` on the capable registered agent
  * (`taker`, selected by step needs, its scope or his explicit pick; with none its scope takes, a worker registered on
  * his choice for that scope, `scopeSelectionOf`); an agent already holding it answers. Otherwise: registers a
- * new worker, leaving existing stopped agents stopped.
+ * new worker, leaving existing stopped agents stopped. Asked in his own words through Ask Life (`entry`, his thread
+ * entry), the words are handed over as a told ask too, so its result reaches him like any work he hands on.
  */
 export function startOnHisWords(
   agentService: AgentService,
@@ -263,13 +301,18 @@ export function startOnHisWords(
   {
     askId,
     blocked,
+    entry,
     taker,
-  }: { askId?: string; blocked?: string; taker?: string } = {}
+  }: { askId?: string; blocked?: string; entry?: number; taker?: string } = {}
 ): { error: string } | { id: string } {
+  const told =
+    askId === undefined || askId === ""
+      ? undefined
+      : { context: c.context, entry, id: askId };
   if (c.matter !== undefined && c.matter !== "") {
-    return startOnMatter(agentService, c.matter, brief, { askId, taker });
+    return startOnMatter(agentService, c.matter, brief, told, taker);
   }
-  return startNewWorker(agentService, c, brief, blocked);
+  return startNewWorker(agentService, c, brief, told, blocked);
 }
 
 /** Closes stopped agents' open assignments on `matter` when he starts it on `id`. Never touches their own assignments. */
@@ -340,6 +383,7 @@ function apply(
       return startOnHisWords(agentService, c, ask.quote, {
         ...facts,
         askId: ask.id,
+        ...(typeof ask.entry === "number" && { entry: ask.entry }),
       });
     case "hand_over":
       return recordReassignmentOrRuntimeSwitch(agentService, ask.id, c, facts);
@@ -689,7 +733,7 @@ async function followRoleRuntimeSetting(
     switchTo !== undefined
       ? await blockOf(agentService, switchTo.instanceId)
       : undefined;
-  // Setup saves the choice before browser sign-in. Wait for readiness before recording a move.
+  // The first setup saves the choice before browser sign-in. Wait for readiness before recording a move.
   if (
     blocked !== undefined &&
     blocked !== "" &&

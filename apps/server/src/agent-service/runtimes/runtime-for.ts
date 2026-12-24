@@ -1,4 +1,7 @@
-import { readAgentChoices } from "../../agent-service-reads/agent-choices";
+import {
+  accountLabelOf,
+  readAgentChoices,
+} from "../../agent-service-reads/agent-choices";
 import type { AgentRow } from "../../agent-service-reads/agent-service-read";
 import {
   readActiveAgentRuntimes,
@@ -20,7 +23,7 @@ const now = () => clock().toISOString();
 
 /** A start's refusal while nothing he set names what it runs on (a fresh install): his to pick. */
 export const NO_AGENT_CHOICE =
-  "no agent choice is set: pick one in Settings › Agents";
+  "no agent choice is set: pick one in Settings › AI usage";
 
 /** The runtime `agentService` drives for instance `name`, if any: the one lookup every agent service caller uses. */
 export const runtimeFor = (
@@ -56,25 +59,12 @@ export function instanceIdsOf(agentService: AgentService) {
     .toSorted();
 }
 
-/** Human-facing program name for an instance id, from T3's cached choices or known drivers. */
-export const programLabelOf = (instanceId: string): string => {
-  const known = readAgentChoices()?.instances.find(
-    (i) => i.instanceId === instanceId
-  )?.label;
-  if (known !== undefined && known !== "") {
-    return known;
-  }
-  if (instanceId === "codex") {
-    return "Codex";
-  }
-  if (instanceId === "claudeAgent" || instanceId === "claude") {
-    return "Claude";
-  }
-  if (instanceId === "pi") {
-    return "Pi";
-  }
-  return instanceId;
-};
+/** Human-facing program name for an instance id; one from before T3's instances (`claude`) still reads as its program. */
+export const programLabelOf = (instanceId: string): string =>
+  accountLabelOf(
+    readAgentChoices(),
+    instanceId === "claude" ? "claudeAgent" : instanceId
+  );
 
 /** Why `runtime` can't run now: its own block, or none the agent service drives by that name. */
 export const blockOf = async (
@@ -85,7 +75,7 @@ export const blockOf = async (
   const r = runtimeFor(agentService, runtime);
   return r
     ? await r.block(mode)
-    : `${runtime} is not an instance the agent service runs: pick another in Settings › Agents`;
+    : `${runtime} is not an instance the agent service runs: pick another in Settings › AI usage`;
 };
 
 /** Classified refusal for `runtime`, keeping raw provider or host diagnostics out of owner-facing text. */
@@ -97,7 +87,7 @@ export async function runtimeRefusalOf(
   const r = runtimeFor(agentService, runtime);
   if (!r) {
     return {
-      detail: `${runtime} is not an instance the agent service runs: pick another in Settings › Agents`,
+      detail: `${runtime} is not an instance the agent service runs: pick another in Settings › AI usage`,
       refusal: {
         program: programLabelOf(runtime),
         reason: "account_unavailable",

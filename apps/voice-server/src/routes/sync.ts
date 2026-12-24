@@ -1,4 +1,4 @@
-// Sync: the feed, the phone's playback quiet ranges and the Mac helper's socket.
+// Sync: the feed and the phone's quiet ranges.
 import { createRoute, z } from "@hono/zod-openapi";
 import {
   conversationKinds,
@@ -9,7 +9,6 @@ import {
   waitingReasons,
 } from "@voice/db/schema";
 
-import { MAC_PROTOCOL } from "../mac/index";
 import { feed, parseCursor, SEQ, waitForChange } from "../reads/index";
 import type { Services } from "../services";
 import { Instant, OffsetInstant } from "../shared/index";
@@ -26,10 +25,6 @@ import { json, router, TimedWords } from "./common";
 import { Person } from "./speakers";
 import { SwitchesView } from "./switches";
 
-// Opened by the Mac helper's own token only (app.ts), at `?protocol=` MAC_PROTOCOL. Its events
-// travel on it.
-export const MAC_SOCKET_PATH = "/quiet-ranges/socket";
-
 const QuietRange = z
   .object({
     endedAt: OffsetInstant,
@@ -42,19 +37,6 @@ const QuietRange = z
 
 const QuietRangeInput = quietRangeInput.openapi("QuietRangeInput");
 
-const MacWatchView = z
-  .object({
-    asleep: z
-      .boolean()
-      .describe(
-        "The Mac was going to sleep: nothing could be dictated to it from then on"
-      ),
-    heardAt: Instant.describe("When the server last heard from the Mac"),
-    watchedThrough: Instant.describe(
-      "Every dictation before this is already a quiet range: now while the Mac's socket is open and nothing is pending, else the last time it was heard"
-    ),
-  })
-  .openapi("MacWatch");
 const MacLlmView = z
   .object({
     able: z
@@ -176,18 +158,21 @@ const Feed = z
         sourceId: z.string().nullable(),
         state: z.enum(jobStates),
         wakeRange: z
-          .object({ end: Instant, start: Instant })
+          .object({
+            closed: z.boolean(),
+            end: Instant,
+            speechEnd: Instant.nullable(),
+            start: Instant,
+          })
           .nullable()
           .optional()
           .describe(
-            "Matched on-device wake detector interval when a live wake mark covered this job"
+            "Matched on-device wake detector interval when a live wake mark covered this job; `speechEnd`, when his speech after it ended as his phone heard it; `closed`, that his request ended there: nothing starting later joins it"
           ),
       })
     ),
     mac: z.object({
-      dictatingSince: OffsetInstant.nullable(),
       llm: MacLlmView,
-      watch: MacWatchView.nullable(),
     }),
     more: z.boolean().describe("Ask again at once with the new cursor"),
     people: z.array(Person),
@@ -201,7 +186,7 @@ const Feed = z
         })
       )
       .describe(
-        "Settled live short button presses: instants and ids only, emitted once audio and Mac proof cover pressedAt"
+        "Settled live short button presses: instants and ids only, emitted once audio covers pressedAt"
       ),
     pushTokenRegistered: z
       .boolean()
@@ -267,6 +252,11 @@ const Feed = z
               .describe(
                 'What every reader calls it: the person\'s name, else "Speaker N" in its conversation, as the summaries do'
               ),
+            isNoOne: z
+              .boolean()
+              .describe(
+                "The owner's answer names no one, or the voice sounds like one called a stranger: no guess may name it"
+              ),
             isOwner: z.boolean(),
             label: z.string().nullable(),
             personId: z.uuid().nullable(),
@@ -293,27 +283,11 @@ const Feed = z
   .openapi("Feed");
 
 export function syncRoutes({
+  calls,
   config,
   db,
-  mac,
-}: Pick<Services, "config" | "db" | "mac">) {
-  const app = router();
-  // The Mac helper's socket (mac-socket.ts), with Bun's own upgrade. A helper speaking another
-  // protocol is refused, never misread.
-  app.get(MAC_SOCKET_PATH, (c) => {
-    const spoken = (c.req.query("protocol") ?? "1").slice(0, 10);
-    if (spoken !== String(MAC_PROTOCOL)) {
-      record(db, "mac.refused", { protocol: spoken });
-      return c.text(
-        `This server speaks the Mac helper's protocol ${MAC_PROTOCOL}, not ${spoken}: install the helper built with it.`,
-        426
-      );
-    }
-    return mac.upgrade(c.req.raw, c.env)
-      ? new Response(null)
-      : c.text("Expected a WebSocket upgrade", 426);
-  });
-  return app
+}: Pick<Services, "calls" | "config" | "db">) {
+  return router()
     .openapi(
       createRoute({
         description:
@@ -340,15 +314,11 @@ export function syncRoutes({
         if (wait) {
           await waitForChange(db, from, wait, c.req.raw.signal);
         }
-        const { watch, ...page } = feed(db, from, mac.live(), undefined, began);
+        const page = feed(db, from, undefined, began);
         return c.json(
           {
             ...page,
-            mac: {
-              dictatingSince: mac.dictatingSince(),
-              llm: mac.llmState(),
-              watch,
-            },
+            mac: { llm: calls.state() },
             pushTokenRegistered: Boolean(latestPushToken(db)),
             switches: {
               ...switches(),
@@ -364,7 +334,7 @@ export function syncRoutes({
       createRoute({
         description:
           'A stretch to leave out of transcription, from the phone (its device token): `source` "playback" ' +
-          "while it plays a recording out loud. (The Mac's dictation ranges come on its socket.) Words " +
+          "while it plays a recording out loud. Words " +
           "already bought inside it are hidden. Idempotent by id: a retry returns the range as stored.",
         method: "post",
         path: "/quiet-ranges",

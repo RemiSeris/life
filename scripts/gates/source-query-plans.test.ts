@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
+import { writeJson } from "@life/server/src/core/files";
 import type { SourceName } from "@life/server/src/core/source-name";
 import { SOURCES } from "@life/server/src/memory/units/sources";
 import {
@@ -20,6 +21,7 @@ import {
   openWhatsapp,
 } from "@life/server/src/sources/archive/archive-store";
 import {
+  archiveCheckpointPath,
   archiveDb,
   archivedMessageId,
   incomingArchived,
@@ -62,6 +64,7 @@ import {
   networkNamed,
 } from "@life/server/src/sources/shared/networks";
 import { readWhatsapp } from "@life/server/src/sources/whatsapp/whatsapp";
+import { incomingWhatsapp } from "@life/server/src/sources/whatsapp/whatsapp-bridge";
 import { whatsappMessaging } from "@life/server/src/sources/whatsapp/whatsapp-chats";
 import {
   ANA,
@@ -81,7 +84,11 @@ import {
 } from "@life/server/src/test-data/store-fixtures";
 
 import { testWorkspace } from "../shared/test-workspace";
-import { METADATA_BASELINE, metadataRuns } from "./source-metadata-query-plans";
+import {
+  METADATA_BASELINE,
+  bridgedMetadataPlans,
+  metadataRuns,
+} from "./source-metadata-query-plans";
 
 const SINCE = new Date("2026-12-01T00:00:00Z");
 const BEFORE = new Date("2026-12-02T00:00:00Z");
@@ -101,6 +108,7 @@ const READ_PATHS: Record<
   CodeMembers<Descriptor>,
   "plan" | "messaging" | `no: ${string}`
 > = {
+  activity: "no: the source's words in Activity",
   backgroundSync: "no: Apple Health's upload sync, a writer",
   bridge: "no: the network's terms",
   callsWith: "plan",
@@ -122,6 +130,10 @@ const READ_PATHS: Record<
   ownAccounts: "plan",
   photos: "plan",
   pictures: "plan",
+  isPortalGroup:
+    "no: the bridge's own portals, read whole once its database moved",
+  portalHandleOf:
+    "no: the bridge's own portals, read whole once its database moved",
   proveAutomation: "no: Messages.app automation, on his tap",
   reach: "no: pure, handles from a directory entry",
   read: "plan",
@@ -131,6 +143,7 @@ const READ_PATHS: Record<
   readSentTo: "plan",
   send: "no: a card's send, never a read",
   shownNameOf: "plan",
+  shownTextOf: "no: pure, a message's words from its text",
   stints: "no: the screen read, planned as `read`",
   store: "no: the copier's app store, its reads in the copier tests",
   storeAbsent: "no: a local file's ENOENT check",
@@ -159,6 +172,30 @@ const NON_SQLITE: SourceName[] = [
   "told-life",
   "voice",
 ];
+const BRIDGED: readonly Network[] = NETWORKS.filter(
+  (n) => n.name !== "whatsapp"
+);
+/** What each bridged network's reads may cost: they share one reader, so one more network is no new row. */
+const BRIDGED_BASELINE: Record<string, Record<string, number>> = {
+  incoming: { "CORRELATED SCALAR SUBQUERY 1": 1 },
+  messageAt: {},
+  read: { "CORRELATED SCALAR SUBQUERY 6": 1 },
+  readEnded: {},
+};
+const bridgedPlansOf = ({ callOf, name }: Network) =>
+  Object.fromEntries(
+    Object.entries(BRIDGED_BASELINE)
+      .filter(([member]) => member !== "readEnded" || callOf !== undefined)
+      .map(([member, plans]) => [
+        `${name}.${member}`,
+        Object.fromEntries(
+          Object.entries(plans).map(([plan, times]) => [
+            `${name}.${member}: ${plan}`,
+            times,
+          ])
+        ),
+      ])
+  );
 const BASELINE: Record<string, Record<string, number>> = {
   "apple-health.read": {},
   "github.messageAt": {},
@@ -176,29 +213,6 @@ const BASELINE: Record<string, Record<string, number>> = {
   "imessage.read": {
     "imessage.read: CORRELATED SCALAR SUBQUERY 1": 1,
   },
-  "instagram.incoming": {
-    "instagram.incoming: CORRELATED SCALAR SUBQUERY 1": 1,
-  },
-  "instagram.messageAt": {},
-  "instagram.read": {
-    "instagram.read: CORRELATED SCALAR SUBQUERY 6": 1,
-  },
-  "instagram.readEnded": {},
-  "line.incoming": {
-    "line.incoming: CORRELATED SCALAR SUBQUERY 1": 1,
-  },
-  "line.messageAt": {},
-  "line.read": {
-    "line.read: CORRELATED SCALAR SUBQUERY 6": 1,
-  },
-  "line.readEnded": {},
-  "linkedin.incoming": {
-    "linkedin.incoming: CORRELATED SCALAR SUBQUERY 1": 1,
-  },
-  "linkedin.messageAt": {},
-  "linkedin.read": {
-    "linkedin.read: CORRELATED SCALAR SUBQUERY 6": 1,
-  },
   "mail.incoming": {
     "mail.incoming: CORRELATED SCALAR SUBQUERY 1": 1,
   },
@@ -209,28 +223,12 @@ const BASELINE: Record<string, Record<string, number>> = {
   "mail.readSentTo": {
     "mail.readSentTo: CORRELATED SCALAR SUBQUERY 1": 1,
   },
-  "messenger.incoming": {
-    "messenger.incoming: CORRELATED SCALAR SUBQUERY 1": 1,
-  },
-  "messenger.messageAt": {},
-  "messenger.read": {
-    "messenger.read: CORRELATED SCALAR SUBQUERY 6": 1,
-  },
-  "messenger.readEnded": {},
   "notes.read": {},
   "phone.callsWith": {},
   "phone.read": {},
   "phone.readEnded": {},
   "photos.read": {},
   "screen.read": {},
-  "telegram.incoming": {
-    "telegram.incoming: CORRELATED SCALAR SUBQUERY 1": 1,
-  },
-  "telegram.messageAt": {},
-  "telegram.read": {
-    "telegram.read: CORRELATED SCALAR SUBQUERY 6": 1,
-  },
-  "telegram.readEnded": {},
   "whatsapp.incoming": {
     "whatsapp.incoming: CORRELATED SCALAR SUBQUERY 1": 1,
   },
@@ -255,6 +253,12 @@ test("architecture-query-plan-ratchet: every SQLite SOURCES read has a disposabl
   im.close();
   // Every archive store opens through its production opener: no index here that the opener doesn't make.
   openWhatsapp(archive).close();
+  // Linked, so an arrival is read under the bridge's own rule, as on the owner's Mac.
+  writeJson(archiveCheckpointPath("whatsapp-bridge", archive), {
+    baseline: 0,
+    linkedAt: SINCE.getTime(),
+    login: "1",
+  });
   const callHistory = new Database(join(root, "CallHistory.sqlite"));
   callHistory.run(
     "create table ZWACDCALLEVENT (ZCALLIDSTRING text, ZDATE real, ZDURATION real)"
@@ -407,7 +411,7 @@ test("architecture-query-plan-ratchet: every SQLite SOURCES read has a disposabl
       readScreen(SINCE, BEFORE, { biome: root, dir: archive });
     },
     "whatsapp.incoming": () => {
-      incomingArchived("whatsapp", "id", 1, archive);
+      incomingWhatsapp(1, archive);
     },
     "whatsapp.messageAt": () => {
       readArchivedMessageAt(
@@ -421,7 +425,7 @@ test("architecture-query-plan-ratchet: every SQLite SOURCES read has a disposabl
     },
   };
   const networks: readonly Network[] = NETWORKS;
-  for (const network of networks.filter((n) => n.name !== "whatsapp")) {
+  for (const network of BRIDGED) {
     openBridged(network.name, archive).close();
     runs[`${network.name}.read`] = () => {
       readBridged(network, SINCE, BEFORE, { archive, synapse: hs.synapse });
@@ -491,7 +495,14 @@ test("architecture-query-plan-ratchet: every SQLite SOURCES read has a disposabl
         flagIndexScans: true,
       });
     }
-    expect(problems).toStrictEqual({ ...BASELINE, ...METADATA_BASELINE });
+    expect(problems).toStrictEqual({
+      ...Object.fromEntries(
+        BRIDGED.flatMap((n) => Object.entries(bridgedPlansOf(n)))
+      ),
+      ...BASELINE,
+      ...bridgedMetadataPlans(),
+      ...METADATA_BASELINE,
+    });
   } finally {
     noAddresses.mockRestore();
   }

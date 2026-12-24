@@ -70,8 +70,11 @@ export interface TranscriptionSettings {
   keyterms: string[];
   languageCode: string | null;
   numSpeakers: number | null;
-  /** Matched on-device wake detector interval (epoch ms), persisted when a wake mark covers this job. */
-  wake?: { end: number; start: number };
+  /**
+   * Matched on-device wake detector interval (epoch ms), persisted when a wake mark covers this job. `speechEnd`: when
+   * his speech after it ended, as his phone heard it; `closed`: his request ended there, nothing later joins it.
+   */
+  wake?: { closed?: boolean; end: number; speechEnd?: number; start: number };
 }
 
 export interface Word {
@@ -281,7 +284,8 @@ export const turns = sqliteTable(
   },
   (t) => [
     primaryKey({ columns: [t.jobId, t.turnIndex] }),
-    index("turns_start_at").on(t.startAt),
+    // Its last two columns let a range of time say which turns it holds without reading their wide rows (runs.ts).
+    index("turns_start_at").on(t.startAt, t.jobId, t.turnIndex),
   ]
 );
 

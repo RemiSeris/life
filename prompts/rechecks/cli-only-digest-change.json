@@ -537,5 +537,174 @@
       }
     },
     "diff": "diff --git a/apps/server/src/agent-service/main-session/main-session-prompt.ts b/apps/server/src/agent-service/main-session/main-session-prompt.ts\nindex 02a783f5df..630d44294a 100644\n--- a/apps/server/src/agent-service/main-session/main-session-prompt.ts\n+++ b/apps/server/src/agent-service/main-session/main-session-prompt.ts\n@@ -29,7 +29,7 @@ export const SETUP_INTERVIEW = \"setup interview\";\n \n /** An ask, or one of his spoken asks (`spoken-and-told-ask-intake.ts`: its conversation and the turn it starts at; never on the strict wire). */\n export type Ask = MainSessionAsk & {\n-  spoken?: { conversation?: string; turn?: number };\n+  spoken?: { conversation?: string; trigger?: \"press\" | \"wake\"; turn?: number };\n };\n \n /** A duration in words: seconds under a minute and a half, else minutes. */\n@@ -152,7 +152,9 @@ const reactionsSinceOf = (db: AgentService[\"db\"], entry: number) => {\n /** His words of an ask as he spoke or wrote them, or that he sent files alone. */\n function wordsLineOf(ask: Ask) {\n   if (ask.spoken) {\n-    return `His words, spoken to Life (\"hey Life\"${ask.spoken.conversation ? `, turn ${ask.spoken.turn} of conversation \\`${ask.spoken.conversation}\\`` : \"\"}): ${JSON.stringify(ask.words)}`;\n+    const how =\n+      ask.spoken.trigger === \"press\" ? \"pendant short press\" : '\"hey Life\"';\n+    return `His words, spoken to Life (${how}${ask.spoken.conversation ? `, turn ${ask.spoken.turn} of conversation \\`${ask.spoken.conversation}\\`` : \"\"}): ${JSON.stringify(ask.words)}`;\n   }\n   const words = hisOwnWordsOf(ask);\n   const about = ask.screen?.title\n"
+  },
+  "memoryFolders": {
+    "kind": "non-prompt-code-digest-reattestation",
+    "sourceCommit": "1be5f4c6c4f9f3774534701dd39736774e63de3e",
+    "reason": "Plan 2026-12-22 separation of concerns, step M2: memory/ files moved between folders, so two import paths in agent-packet.ts changed and nothing else. Every rendered agent-service-brief case system prompt is byte-identical to prompts/rechecks/agent-service-brief.calls.json. No paid rerun.",
+    "file": "apps/server/src/agent-service/assignments/agent-packet.ts",
+    "beforeFileSha256": "879db2325bc75fee776c0e5b5f9fab10ebc6044f7a38374af4ba2e2df9dae28c",
+    "afterFileSha256": "64c4e3b64bb018a3860a8cb8b2a900a5b7431c19b03e9fd97d186f641103c1c8",
+    "receipts": {
+      "prompts/rechecks/agent-service-brief.json": {
+        "before": "9624a2f5afd4fade756ce1997bfcfa33228908f681874a10b3b8e5ef6aa3c989",
+        "after": "72d3ded9d440f30b01a479e6a1bd86094c263af0d86488c7f4c9931c69957fad"
+      }
+    },
+    "diff": "diff --git a/apps/server/src/agent-service/assignments/agent-packet.ts b/apps/server/src/agent-service/assignments/agent-packet.ts\nindex 93121580b1..1a099e2568 100644\n--- a/apps/server/src/agent-service/assignments/agent-packet.ts\n+++ b/apps/server/src/agent-service/assignments/agent-packet.ts\n@@ -24,13 +24,13 @@ import {\n   PROJECT_NOTES_MAX,\n   projectHeaderOf,\n } from \"../../memory/identity/read-truth\";\n-import { lifeVoice } from \"../../memory/ledger/instructions\";\n+import { lifeVoice } from \"../../memory/matters/instructions\";\n import { renderMatterDocument } from \"../../memory/matters/matter-document\";\n import {\n   readMatterById,\n   readMergedInto,\n } from \"../../memory/matters/matter-index-reads\";\n-import { readPacketMatter } from \"../../memory/matters/matter-list\";\n+import { readPacketMatter } from \"../../memory/needs-owner/matter-list\";\n import { RECIPIENT_RULE } from \"../../memory/owner-requests/owner-request-pages\";\n import { clip } from \"../../memory/units/units\";\n import { briefText } from \"../../models/prompt-parts\";\n"
+  },
+  "hostFoldersPrompt": {
+    "kind": "non-prompt-code-digest-reattestation",
+    "sourceCommit": "1454d8c102c0b2e1db3eb7b06cc761aa52918fd4",
+    "reason": "Plan 2026-12-22 separation of concerns, step M3: host/ files moved between folders, so import lines in this file changed and nothing else. The rendered system prompt of every case of these stages is byte-identical before and after. No paid rerun.",
+    "file": "apps/server/src/agent-service/main-session/main-session-prompt.ts",
+    "beforeFileSha256": "aa8b4922a69f7f07e454b01d2a0c263e5091d5e5b440c446651b9f246e580049",
+    "afterFileSha256": "9e5e255b793380da839c2ade8bee731ee2b7b2e01024d03678babe85f8820f4c",
+    "receipts": {
+      "prompts/rechecks/main-session-health.json": {
+        "before": "5421224229150e8036ff8e99626ebfa7db91b5bf6112260cce63cf81a16791a2",
+        "after": "9eaca8a35d782d39b897561da78ca2cfbef79dc00ab87fc637d4fc48798c450a"
+      },
+      "prompts/rechecks/main-session-steer.json": {
+        "before": "07968a33a8a9731303b5c0d249763a422a237009d898ee317d0dced235d479ac",
+        "after": "21823da6e15577e552054c023e778b2a0cf8630cac9b87b53f49f6795cc7eeb9"
+      },
+      "prompts/rechecks/setup-interview.json": {
+        "before": "4af06cdc3280781ba1b2a53b0f139455249369376070a07ca341aa810c41f80e",
+        "after": "dd60900f40b817e5d37890bd5eb5aaab8ff41404c4833d6f5067f7c9c2a15dc6"
+      }
+    },
+    "diff": "diff --git a/apps/server/src/agent-service/main-session/main-session-prompt.ts b/apps/server/src/agent-service/main-session/main-session-prompt.ts\nindex 49429c5be4..5cc002db02 100644\n--- a/apps/server/src/agent-service/main-session/main-session-prompt.ts\n+++ b/apps/server/src/agent-service/main-session/main-session-prompt.ts\n@@ -15,7 +15,7 @@ import {\n import { clock, MIN, realTime } from \"../../core/clock\";\n import { asDataOf } from \"../../core/data-tag\";\n import { wakePartsOf } from \"../../core/wake-words\";\n-import { isGoneOf, spokenAsksOf } from \"../../host/owner-requests/life-thread\";\n+import { isGoneOf, spokenAsksOf } from \"../../host/life-thread/life-thread\";\n import { deletionsNow } from \"../../memory/corrections/corrections\";\n import { isGone } from \"../../memory/corrections/deletions\";\n import { isSourceHidden } from \"../../memory/corrections/hidden-sources\";\n"
+  },
+  "hostFoldersHealth": {
+    "kind": "non-prompt-code-digest-reattestation",
+    "sourceCommit": "1454d8c102c0b2e1db3eb7b06cc761aa52918fd4",
+    "reason": "Plan 2026-12-22 separation of concerns, step M3: host/ files moved between folders, so import lines in this file changed and nothing else. The rendered system prompt of every case of these stages is byte-identical before and after. No paid rerun.",
+    "file": "apps/server/src/agent-service/main-session/main-session-health.ts",
+    "beforeFileSha256": "7d8c26c62b7cba1c5442c17b821069356447eb41a5ffd2e338cb4f6d58eeb027",
+    "afterFileSha256": "008a4b4ddc1c20077dec6d002fe91a9cf73beb0442de3ee8c37bce73f3414f92",
+    "receipts": {
+      "prompts/rechecks/main-session-health.json": {
+        "before": "5421224229150e8036ff8e99626ebfa7db91b5bf6112260cce63cf81a16791a2",
+        "after": "9eaca8a35d782d39b897561da78ca2cfbef79dc00ab87fc637d4fc48798c450a"
+      }
+    },
+    "diff": "diff --git a/apps/server/src/agent-service/main-session/main-session-health.ts b/apps/server/src/agent-service/main-session/main-session-health.ts\nindex 81a1e37ae5..87dc194a9b 100644\n--- a/apps/server/src/agent-service/main-session/main-session-health.ts\n+++ b/apps/server/src/agent-service/main-session/main-session-health.ts\n@@ -6,11 +6,11 @@ import { WINDOWS } from \"../../core/platform\";\n import { settings } from \"../../core/settings\";\n import type { Settings } from \"../../core/settings\";\n import { readNetworkReachIssues } from \"../../host/messaging/chat-changes\";\n-import { readHostUpdateStatus } from \"../../host/status/host-update-status\";\n import {\n   readLinkFailure,\n   WHATSAPP_LINK_HEALTH,\n-} from \"../../host/status/whatsapp-link-health\";\n+} from \"../../host/platform/whatsapp-link-health\";\n+import { readHostUpdateStatus } from \"../../host/updates/host-update-status\";\n import { appHere, enabledSources } from \"../../memory/units/sources\";\n import { signedOutProvidersAt } from \"../runtimes/t3/t3-catalog\";\n \n"
+  },
+  "hostFoldersSpendingStop": {
+    "kind": "non-prompt-code-digest-reattestation",
+    "sourceCommit": "1454d8c102c0b2e1db3eb7b06cc761aa52918fd4",
+    "reason": "Plan 2026-12-22 separation of concerns, step M3: host/ files moved between folders, so import lines in this file changed and nothing else. The rendered system prompt of every case of these stages is byte-identical before and after. No paid rerun.",
+    "file": "apps/server/src/agent-service/owner-requests/spending-stop.ts",
+    "beforeFileSha256": "be8dda91cbb42f35247e88b26e5bc74330328aa208c05e71700d5e972ea3169f",
+    "afterFileSha256": "9b6d572fcc3468fda093319fb7e106d174fb0d4ed97cd65de0c2829b52cfccbd",
+    "receipts": {
+      "prompts/rechecks/spending-stop-waiting.json": {
+        "before": "da9441751f13bf15ce49ad0b3ee9c2988b831aeff0e3da5dd7d100867ab9c8c3",
+        "after": "1de747ef5169e315f964513de59d4a4df06f520d7c3a85a728be34e213baf3ac"
+      },
+      "prompts/rechecks/spending-stop.json": {
+        "before": "0d4d594233b5f63fbda83df08f9fa3869318fe351514cc96da74c8b6d0aee8ef",
+        "after": "9f38cc49827c556196efddb5601353be788a34ca28679d92a92668e1ea158ac6"
+      }
+    },
+    "diff": "diff --git a/apps/server/src/agent-service/owner-requests/spending-stop.ts b/apps/server/src/agent-service/owner-requests/spending-stop.ts\nindex e1b1deb8ac..8544eb5ae4 100644\n--- a/apps/server/src/agent-service/owner-requests/spending-stop.ts\n+++ b/apps/server/src/agent-service/owner-requests/spending-stop.ts\n@@ -23,7 +23,7 @@ import {\n   budgetOf,\n   monthBudgetOf,\n   spendingStopOf,\n-} from \"../../host/status/spending\";\n+} from \"../../host/health/spending\";\n import { readMergedInto } from \"../../memory/matters/matter-index-reads\";\n import { deliveryOf } from \"../../memory/owner-requests/owner-request-delivery\";\n import { readSubmittedRequestsByIds } from \"../../memory/owner-requests/submitted-requests\";\n"
+  },
+  "voiceLayersPrompt": {
+    "kind": "non-prompt-code-digest-reattestation",
+    "sourceCommit": "1dd06c8fcd0c3e8293a7af0383176027bfe47f60",
+    "reason": "Plan 2026-12-22 separation of concerns, step M4: the voice client and phone push moved to their own folders, so import lines in this file changed and nothing else. The rendered system prompt of every case of these stages is byte-identical before and after. No paid rerun.",
+    "file": "apps/server/src/agent-service/main-session/main-session-prompt.ts",
+    "beforeFileSha256": "9e5e255b793380da839c2ade8bee731ee2b7b2e01024d03678babe85f8820f4c",
+    "afterFileSha256": "b7bb1f9f6857f41dbf0649503f7d98d08b3abd5e096b74c43c6a9a253304a165",
+    "receipts": {
+      "prompts/rechecks/main-session-health.json": {
+        "before": "9eaca8a35d782d39b897561da78ca2cfbef79dc00ab87fc637d4fc48798c450a",
+        "after": "95436356c71ef698a37a3f5489c460e0bee1edaad067b6d081fd1555dc62cd17"
+      },
+      "prompts/rechecks/main-session-steer.json": {
+        "before": "21823da6e15577e552054c023e778b2a0cf8630cac9b87b53f49f6795cc7eeb9",
+        "after": "954bebc4258dff309074cd07b4fb5e228470d57781d3d927b7ec63fdd64be219"
+      },
+      "prompts/rechecks/setup-interview.json": {
+        "before": "dd60900f40b817e5d37890bd5eb5aaab8ff41404c4833d6f5067f7c9c2a15dc6",
+        "after": "c95f73ae677c4af903293028083ad45280c0bbeba8d975b77b8ade5356222596"
+      }
+    },
+    "diff": "diff --git a/apps/server/src/agent-service/main-session/main-session-prompt.ts b/apps/server/src/agent-service/main-session/main-session-prompt.ts\nindex 5cc002db02..d3824196b8 100644\n--- a/apps/server/src/agent-service/main-session/main-session-prompt.ts\n+++ b/apps/server/src/agent-service/main-session/main-session-prompt.ts\n@@ -27,11 +27,8 @@ import {\n import { localTime } from \"../../memory/time/zone-store\";\n import { listening } from \"../../memory/units/sources\";\n import { briefText } from \"../../models/prompt-parts\";\n-import { latestLiveConversationBefore } from \"../../sources/voice-server/voice-server-conversations\";\n-import {\n-  readCaughtUpStore,\n-  storeFiles,\n-} from \"../../sources/voice-server/voice-store\";\n+import { latestLiveConversationBefore } from \"../../voice-server/voice-server-conversations\";\n+import { readCaughtUpStore, storeFiles } from \"../../voice-server/voice-store\";\n import type {\n   MainSessionAsk,\n   MainSessionScreen,\n"
+  },
+  "handedWorkPerAskPrompt": {
+    "kind": "non-prompt-code-digest-reattestation",
+    "sourceCommit": "307c0173b023277de489be41c509f5b9c4c9c973",
+    "reason": "PR #4719 passes handedActivityOf the handed work's own row instead of two of its fields, and landed while PR #4716 was open, so #4716 recorded a digest computed without it. #4716's import lines are in the diff too. The rendered system prompt of every case of these stages is byte-identical to its recorded one. No paid rerun.",
+    "files": {
+      "apps/server/src/agent-service/main-session/main-session-prompt.ts": {
+        "before": "9e5e255b793380da839c2ade8bee731ee2b7b2e01024d03678babe85f8820f4c",
+        "after": "0526c63c3ccb0495d33aa2ba3ad427b8a19935a6ab4a78b5cdbd9c707801b51d"
+      }
+    },
+    "receipts": {
+      "prompts/rechecks/main-session-health.json": {
+        "before": "95436356c71ef698a37a3f5489c460e0bee1edaad067b6d081fd1555dc62cd17",
+        "after": "0f8d4399a3e4c4d0cb82e975c41a515aa9347d935fcdeea4ed6e8af510d2f5d8"
+      },
+      "prompts/rechecks/main-session-steer.json": {
+        "before": "954bebc4258dff309074cd07b4fb5e228470d57781d3d927b7ec63fdd64be219",
+        "after": "3b5baa5873821702f62487a43792657de9723b1e08d79e1e8d50d11b7e76d41a"
+      },
+      "prompts/rechecks/setup-interview.json": {
+        "before": "c95f73ae677c4af903293028083ad45280c0bbeba8d975b77b8ade5356222596",
+        "after": "9d84357fccd9007963fd9b4e3e6cad4728506c0f75389f4d95603641addb655d"
+      }
+    },
+    "diff": "diff --git a/apps/server/src/agent-service/main-session/main-session-prompt.ts b/apps/server/src/agent-service/main-session/main-session-prompt.ts\nindex 5cc002db02..7eb9423567 100644\n--- a/apps/server/src/agent-service/main-session/main-session-prompt.ts\n+++ b/apps/server/src/agent-service/main-session/main-session-prompt.ts\n@@ -27,11 +27,8 @@ import {\n import { localTime } from \"../../memory/time/zone-store\";\n import { listening } from \"../../memory/units/sources\";\n import { briefText } from \"../../models/prompt-parts\";\n-import { latestLiveConversationBefore } from \"../../sources/voice-server/voice-server-conversations\";\n-import {\n-  readCaughtUpStore,\n-  storeFiles,\n-} from \"../../sources/voice-server/voice-store\";\n+import { latestLiveConversationBefore } from \"../../voice-server/voice-server-conversations\";\n+import { readCaughtUpStore, storeFiles } from \"../../voice-server/voice-store\";\n import type {\n   MainSessionAsk,\n   MainSessionScreen,\n@@ -224,7 +221,7 @@ const interruptedBefore = (\n       handed: handedWorkOfEntry(db, e.id).map((h) => ({\n         assignment: h.assignment_id,\n         kind: h.kind,\n-        state: handedActivityOf(db, e.id, h.assignment_id, h.handed_at),\n+        state: handedActivityOf(db, e.id, h),\n       })),\n     }));\n };\n"
+  },
+  "ownerRequestPushWords": {
+    "kind": "non-prompt-code-digest-reattestation",
+    "sourceCommit": "5a5ed78bbf755b664374dfce84231464a22d567d",
+    "reason": "PRs #4704 and #4711 reworded the comment and the schema description of a card's `push`, which these stages do not render, and PR #4676 moved sizeWords to its own file, so an import line changed. The rendered system prompt of every case of these stages is byte-identical to its recorded one. No paid rerun.",
+    "files": {
+      "apps/server/src/memory/owner-requests/request-submission.ts": {
+        "before": "cb0b60a40a1120806ef8966ecaa02981bede4c422f1188e952f37659b5e7946c",
+        "after": "5791b9e9f398568d1cc09e3f9a3bf47d7e66e35faf3e0367a1ae016679dbde7f"
+      },
+      "apps/server/src/memory/owner-requests/owner-request-preview.ts": {
+        "before": "9501fff22073acd1fd33264d934d06841461eced5b7baa2a6bbb10872da026c8",
+        "after": "d8c728ca6736019eadfe7a9d7cea6d226f4a136f8192e347c991cd63c3ed72fb"
+      }
+    },
+    "receipts": {
+      "prompts/rechecks/owner-request-rules.json": {
+        "before": "98c02ec9793b8b46faee3a1c159865831a9e54e63243a681ea766e3722abcf24",
+        "after": "dfc467a33b68101ebce41adabafad331fdf8b191ca5a2af0c89ce92fafa807a1"
+      },
+      "prompts/rechecks/owner-request-self-check.json": {
+        "before": "84ca687b7d146bc45ddce41be7e8d8ff68ea7a6f9b7d9998a1df69b9b6038110",
+        "after": "3e94420bc296cac201ae6cc3c4962abde365f2555030d971685668682bc98c52"
+      }
+    },
+    "diff": "diff --git a/apps/server/src/memory/owner-requests/owner-request-preview.ts b/apps/server/src/memory/owner-requests/owner-request-preview.ts\nindex 9e3909a8b5..883811ac4a 100644\n--- a/apps/server/src/memory/owner-requests/owner-request-preview.ts\n+++ b/apps/server/src/memory/owner-requests/owner-request-preview.ts\n@@ -1,10 +1,11 @@\n import type { z } from \"zod\";\n \n import { sliceWellFormedOf } from \"../../core/clip-words\";\n+import { sizeWords } from \"../../core/size-words\";\n import { SourceName } from \"../../core/source-name\";\n import { optionRoleOf } from \"../../wire/answer-icon\";\n import type { StoredDraft } from \"../asks/draft\";\n-import { bubblesOf, quotedWordsOf, sizeWords } from \"../asks/draft\";\n+import { bubblesOf, quotedWordsOf } from \"../asks/draft\";\n import { needsShownOf } from \"../asks/needs\";\n import { sourceOf } from \"../units/sources\";\n import type { HisMail } from \"./draft-ask\";\ndiff --git a/apps/server/src/memory/owner-requests/request-submission.ts b/apps/server/src/memory/owner-requests/request-submission.ts\nindex 7c2223b892..f5e203302c 100644\n--- a/apps/server/src/memory/owner-requests/request-submission.ts\n+++ b/apps/server/src/memory/owner-requests/request-submission.ts\n@@ -181,12 +181,12 @@ export const Ask = z\n     options: z.array(Option).min(2).max(4),\n     /** What happens after his yes, its steps in order (`fetch(\"ask/plan\")`), on any card. */\n     plan: z.array(PlanStep).min(1).max(12).optional(),\n-    /** The asker's call on telling him (`gate.ts`): `now` pushes at once, `good_moment` when his moment allows, `none` lands in his inbox with no push. Unset: pushed only when due within his `cardMaxHoldHours` (12 by default). His `interrupt`, `quiet`, `batch` and a bad moment still decide. */\n+    /** The asker's call on telling him (`gate.ts`): what each value does at his interruption level is `gateVerdictOf`'s table, told to the asker by `interruptionLevelLine`. Unset: `now` when due within 12 h, else `none`. His `interrupt`, `quiet`, `batch` and a bad moment still decide. */\n     push: z\n       .enum([\"now\", \"good_moment\", \"none\"])\n       .optional()\n       .describe(\n-        \"Your call on telling him: `now` (push at once), `good_moment` (push when his moment allows), `none` (his inbox, no push). Unset: pushed only when due within 12 h. His interrupt, quiet, batch and a bad moment still decide.\"\n+        \"Your call on telling him: `now` (push at once), `good_moment` (push when his moment allows), `none` (his inbox, no push). Unset: `now` when due within 12 h, else `none`. His interruption level, interrupt, quiet, batch and a bad moment still decide (`ask/push`).\"\n       ),\n     question: oneLine(120),\n     /** The id of the option Life recommends, drawn full width; required of a new card. */\n"
+  },
+  "aiAccountsHealthPrompt": {
+    "kind": "non-prompt-code-digest-reattestation",
+    "sourceCommit": "e1dc54a3133695bf5a6a48985e650314262ceba9",
+    "reason": "main-session-health moves to v2, which names the AI accounts page, so this file's one version pointer changed. The rendered system prompt of every case of these stages is byte-identical to its recorded one. main-session-health itself was re-run live. No other model run.",
+    "files": {
+      "apps/server/src/agent-service/main-session/main-session-prompt.ts": {
+        "before": "b0026a9c89db281c8ecea5e734359fbd3699a0b4b90c0f26a5e8bc5b6d4ed18a",
+        "after": "71eef53adfbd2e79b33022223e5180a94cae12fb764ff2e0baad9a5034d3ddf1"
+      }
+    },
+    "receipts": {
+      "prompts/rechecks/main-session-steer.json": {
+        "before": "4947eee42cc5384eb80d249ccb66d0a2f1168ef811c7f75745aec7488a8066a7",
+        "after": "7029988482717ed98cbfd4f97ce96f15d2fe1854f8e89e1413e2f9146aa497ce"
+      },
+      "prompts/rechecks/setup-interview.json": {
+        "before": "a9ec2b05b9565ba8d2468a8d90071f8e798f58213f93ebde26d5594d30238ab1",
+        "after": "af52750d1bc2ede08d149652db30dac8d2c272efd8b07efff4ecee3a39038359"
+      }
+    },
+    "diff": "diff --git a/apps/server/src/agent-service/main-session/main-session-prompt.ts b/apps/server/src/agent-service/main-session/main-session-prompt.ts\nindex 0bff44c417..090aee5d10 100644\n--- a/apps/server/src/agent-service/main-session/main-session-prompt.ts\n+++ b/apps/server/src/agent-service/main-session/main-session-prompt.ts\n@@ -329,7 +329,7 @@ export const healthLinesOf = (\n ) =>\n   health\n     ? [\n-        briefText(\"main-session-health.v1\"),\n+        briefText(\"main-session-health.v2\"),\n         asDataOf(\"life_health\", JSON.stringify(health)),\n       ]\n     : [];\n"
   }
 }

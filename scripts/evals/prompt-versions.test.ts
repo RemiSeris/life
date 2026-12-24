@@ -9,9 +9,12 @@ import { LIFE_CODE_DIR, OWNER_DATA_DIR } from "@life/server/src/core/paths";
 import { readPromptFiles } from "../gen/prompts-doc";
 import type { StageFixture } from "./prompt-versions";
 import {
+  casePasses,
   bootstrapFabricatedPromptDir,
+  evaluateNamedCases,
   evaluateStage,
   jsonDigest,
+  outputOf,
   planStageCalls,
   portableSystemOf,
   primaryRouteProblemOf,
@@ -31,6 +34,116 @@ const filesNow = () =>
     file,
     text: readFileSync(join(LIFE_CODE_DIR, "prompts", file), "utf-8"),
   }));
+
+test("a case's `oneOf` takes any listed value and refuses the rest", () => {
+  const item = { checks: [{ oneOf: [0, 1], path: "n" }], id: "one-of" };
+  expect([0, 1, 3].map((n) => casePasses(item, { n }))).toEqual([
+    true,
+    true,
+    false,
+  ]);
+  expect(casePasses(item, {})).toBe(false);
+  const either = { checks: [{ equals: 2, path: "acts.kind=b.n" }], id: "any" };
+  const acts = [
+    { kind: "a", n: 1 },
+    { kind: "b", n: 2 },
+  ];
+  expect(casePasses(either, { acts })).toBe(true);
+  expect(casePasses(either, { acts: acts.toReversed() })).toBe(true);
+  expect(casePasses(either, { acts: acts.slice(0, 1) })).toBe(false);
+});
+
+test("a case's `not` refuses that value alone, and passes one left out", () => {
+  const item = { checks: [{ not: "none", path: "why" }], id: "not" };
+  expect(
+    [{ why: "none" }, { why: "legal" }, {}].map((o) => casePasses(item, o))
+  ).toEqual([false, true, true]);
+});
+
+test("a question case reads the block as his phone gets it: the reply alone is a reply, and wrong fields are no question", () => {
+  const caseOf = (id: string) => {
+    const item = STAGES["main-session"]?.cases.find((c) => c.id === id);
+    if (!item) {
+      throw new Error(`no case ${id}`);
+    }
+    return item;
+  };
+  const settled = caseOf("question-settled-by-averys-words");
+  const reply = (body: unknown) =>
+    `Done.\n\n\`\`\`life:question\n${JSON.stringify(body)}\n\`\`\``;
+  const settling = { settles: [{ entry: 812, how: "You took the 8:00" }] };
+  // The model's own answer of 23 Dec 2026: the reply, not wrapped; the only JSON in it is the block's.
+  const passes = (item: typeof settled, body: unknown) =>
+    casePasses(item, outputOf(item, body, reply(body)));
+  expect(passes(settled, settling)).toBe(true);
+  expect(casePasses(settled, { reply: reply(settling) })).toBe(true);
+  expect(passes(settled, { settles: [{ entry: 811 }] })).toBe(false);
+  expect(passes(settled, { settles: [{ id: 812 }] })).toBe(false);
+  expect(casePasses(settled, { reply: "Done. 812" })).toBe(false);
+  // Plain or explained answers are both a question; settling one is not.
+  const hotel = caseOf("question-when-the-choice-is-averys");
+  const explained = (field: string) => ({
+    questions: [
+      {
+        answers: ["Hafenblick", "Stadtgarten"].map((name) => ({
+          [field]: name,
+          why: "It suits.",
+        })),
+        name: "Hotel",
+        question: "Which hotel?",
+      },
+    ],
+  });
+  expect(passes(hotel, { answers: ["Hafenblick", "Stadtgarten"] })).toBe(true);
+  expect(passes(hotel, explained("answer"))).toBe(true);
+  expect(passes(hotel, explained("label"))).toBe(false);
+  expect(
+    casePasses(hotel, {
+      reply: `Hafenblick or Stadtgarten? ${reply({ settles: [{ entry: 812 }] })}`,
+    })
+  ).toBe(false);
+  const together = caseOf("questions-asked-together");
+  const asked = (answer: string, why: string) => ({
+    questions: ["Train", "Hotel", "Saturday"].map((name) => ({
+      answers: ["16:40", "Hafenblick"].map((words) => ({
+        [answer]: words,
+        [why]: "It suits.",
+      })),
+      name,
+      question: "Which?",
+    })),
+  });
+  expect(passes(together, asked("answer", "why"))).toBe(true);
+  expect(passes(together, asked("label", "why"))).toBe(false);
+});
+
+test("a spoken date passes as a number or in words, and never when it is missing", () => {
+  const item = STAGES["main-session"]?.cases.find(
+    (c) => c.id === "siri-answer-spoken-plainly"
+  );
+  const passes = (spoken: string) =>
+    item && casePasses(item, { hasRefOrMarkdown: false, spoken });
+  expect(passes("The plumber came yesterday, Thursday the 18th.")).toBe(true);
+  expect(passes("The plumber came yesterday, Thursday the eighteenth.")).toBe(
+    true
+  );
+  expect(passes("The plumber came yesterday, Thursday.")).toBe(false);
+});
+
+test("a case's `excludes` refuses a text its pattern finds: a link that repeats the words before it", () => {
+  const pattern = STAGES["life-first-message"]?.cases
+    .flatMap((c) => c.checks ?? [])
+    .find((c) => c.excludes !== undefined)?.excludes;
+  const item = { checks: [{ excludes: pattern, path: "m" }], id: "excludes" };
+  const link = "(life:obs_00000000000e)";
+  expect(
+    [
+      `The spare keys need to reach Dana [the spare keys]${link}.`,
+      `You said you would [bring Dana the spare keys]${link} today.`,
+      null,
+    ].map((m) => casePasses(item, { m }))
+  ).toEqual([false, true, false]);
+});
 
 test("every prompt file is frozen by its digest, with its re-check recorded", async (): Promise<void> => {
   expect(versionProblemsOf(filesNow(), readPromptVersions())).toEqual([]);
@@ -436,6 +549,14 @@ describe("an agent-packet edit", (): void => {
     expect(rendered).toEqual([[], []]);
   });
 
+  it("a main brief version bump edits no stage's code digest; the rendered check below catches its text", (): void => {
+    expect(
+      staleStagesFor({
+        "apps/server/src/agent-service/assignments/main-brief-prompt.ts": "v2",
+      })
+    ).toStrictEqual([]);
+  });
+
   it("still stales main-session and answer-first when their rendered system text changes", async (): Promise<void> => {
     const results = await Promise.all(
       stageEntries.map(async ({ entry: [file, version], stage }) => ({
@@ -526,6 +647,29 @@ test("the actual case runner's injected replay cannot emit an accepted live rece
   expect(receipt.outcomes.every((outcome) => outcome.passed)).toBe(true);
 });
 
+test("named-cases-run-to-the-end: each asked case is reported, one failing stops no other, an unknown one runs none", async () => {
+  writeFileSync(join(OWNER_DATA_DIR, "fabricated-prompt-cases.json"), "{}");
+  const stage = "memory-matter-observer";
+  const asked: string[] = [];
+  const answer = (_input: unknown, _system: string, id: string) => {
+    asked.push(id);
+    return Promise.resolve({ actions: [] });
+  };
+  const results = await evaluateNamedCases(
+    stage,
+    ["request-serves-open-matter", "promo-owes-nothing"],
+    answer
+  );
+  expect(results[0]?.problem).toContain(
+    "failed case: request-serves-open-matter"
+  );
+  expect(results[1]).toEqual({ id: "promo-owes-nothing" });
+  await expect(
+    evaluateNamedCases(stage, ["promo-owes-nothing", "no-such"], answer)
+  ).rejects.toThrow("no case no-such");
+  expect(asked).toHaveLength(2);
+});
+
 test("receipt writer neutralizes machine paths and validator rejects receipts carrying them", async () => {
   const sample =
     '{"argv":["/Users/alice/.bun/bin/bun","/home/alice/life/entry.ts"],"env":{"LIFE_OWNER_DATA_DIR":"/private/tmp/life-prompt-cases-abc","WIN":"C:\\\\Users\\\\alice\\\\life"},"url":"https://example.com","ref":"life:note:1"}';
@@ -578,7 +722,7 @@ describe("registered worker composition", () => {
       cases.map(async (item): Promise<boolean> => {
         const system = await readStageSystem(
           stage,
-          "agent-service-brief.v18.md",
+          "agent-service-brief.v19.md",
           item
         );
         const isOwnLife = item.ownLife ?? false;
@@ -589,6 +733,17 @@ describe("registered worker composition", () => {
     expect(new Set(variants).size).toBe(2);
   });
 });
+
+/** A question block of each form, for the replayed cases that read one (`reply.question`). */
+const QUESTION_BODIES: Record<string, unknown> = {
+  answers: ["Hafenblick", "Stadtgarten"],
+  questions: ["Train", "Hotel", "Saturday"].map((name) => ({
+    answers: [{ answer: "One", why: "It suits." }, { answer: "Two" }],
+    name,
+    question: "Which?",
+  })),
+  settles: [{ entry: 812, name: "Hotel" }],
+};
 
 // A newly versioned prompt must replay even when its earlier fixture had only case IDs.
 const liveStages = new Set(
@@ -615,7 +770,14 @@ for (const [stage, fixture] of Object.entries(STAGES).filter(
         expect(system).toContain(line);
       }
       const result: Record<string, unknown> = {};
+      let block = "";
       for (const check of item?.checks ?? []) {
+        const [reply, kind, asked = "answers"] = check.path.split(".");
+        if (reply === "reply" && kind === "question") {
+          const body = JSON.stringify({ [asked]: QUESTION_BODIES[asked] });
+          block = `\`\`\`life:question\n${body}\n\`\`\`\n`;
+          continue;
+        }
         let into = result;
         const parts = check.path.split(".");
         const key = parts.pop();
@@ -628,7 +790,13 @@ for (const [stage, fixture] of Object.entries(STAGES).filter(
         }
         into[key] = Object.hasOwn(check, "equals")
           ? check.equals
-          : [into[key], check.includes].filter(Boolean).join(" ");
+          : (check.oneOf?.[0] ??
+            [into[key], check.includes, check.includesOneOf?.[0]]
+              .filter(Boolean)
+              .join(" "));
+      }
+      if (block) {
+        result.reply = `${block}${String(result.reply)}`;
       }
       return Promise.resolve(result);
     });

@@ -31,12 +31,6 @@ test("option-role-matches-kit: one fixture per group", () => {
     ["false", "not-yet"],
   ]);
   expect(
-    rolesOf({ group: "new matter" }, LIFE_OWNER_REQUESTS["new matter"].options)
-  ).toEqual([
-    ["start", "start"],
-    ["dismiss", null],
-  ]);
-  expect(
     rolesOf({ group: "name" }, LIFE_OWNER_REQUESTS.name.options).find(
       ([id]) => id === "organization"
     )
@@ -75,7 +69,7 @@ test("option-role-matches-kit: one fixture per group", () => {
       { icon: "later", id: "snooze", label: "Snooze" },
       { id: "x", label: "Not yet" },
       { id: "send", label: "Send it", outgoing: true },
-      { id: "handle", label: "I'll handle it", takesOver: true },
+      { id: "handle", label: "Discard", discards: true },
       {
         closesReply: true,
         icon: "drop",
@@ -92,7 +86,7 @@ test("option-role-matches-kit: one fixture per group", () => {
     ["snooze", "put-off"],
     ["x", "put-off"],
     ["send", "send"],
-    ["handle", "take-over"],
+    ["handle", "discard"],
     ["no-reply-2", "no-reply"],
     ["y", null],
   ]);

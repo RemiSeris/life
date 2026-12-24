@@ -8,6 +8,9 @@ import type {
 import {
   hasRawPages,
   holdsPages,
+  isOwnRecorder,
+  isOwnRecorderSql,
+  ownRecorderOfSql,
   transcriptionJobs as jobs,
   sources,
   speechFragments,
@@ -41,6 +44,7 @@ import type { AudioStore } from "./audio-store";
 import { logChange } from "./change-log";
 import { reportError } from "./error-reporting";
 import { isJobHeldSql } from "./held-jobs";
+import type { WakeMark } from "./job-claim";
 
 // One send of a job: the row as it was read, `requestSentAt` set when it left: to the speech
 // service at its claim, to MAI at its POST. A queued job picked for MAI is one not sent yet.
@@ -209,11 +213,17 @@ export function alreadyBought(
   if (!range) {
     return false;
   }
+  // Two recorders' audio never cover each other: either may hold what the other missed. Life hides the words a
+  // computer heard too (`heard_turns`).
+  if (isOwnRecorder(sourceId)) {
+    return false;
+  }
   const [hit] = db.all(sql`
     select 1 from transcription_jobs j, json_each(j.map, '$.segments') s,
       json_each(${JSON.stringify(map.segments)}) b
     where j.state in ('completed', 'submitted')
       and coalesce(j.source_id, '') not like 'import:%'
+      and not ${sql.raw(isOwnRecorderSql("coalesce(j.source_id, '')"))}
       and (j.pages is null or j.source_id is not ${sourceId}
         or j.created_at < (select handed_over_at from sources where id = ${sourceId}))
       and j.capture_start < ${range.end} and j.capture_end > ${range.start}
@@ -557,7 +567,8 @@ export const completedJobTimes = (db: Db, since: Date) =>
     .from(jobs)
     .where(
       and(
-        eq(jobs.state, "completed"),
+        // Unary `+` keeps SQLite on the day's `completed_at`, not on every completed job ever.
+        sql`+${jobs.state} = 'completed'`,
         isNotNull(jobs.pages),
         gt(jobs.completedAt, since)
       )
@@ -689,15 +700,19 @@ export const storedJobAudioOfSource = (db: Db, sourceId: string) =>
     )
     .all();
 
-export const earliestBusyCapture = (db: Db, start: Date, end: Date) =>
+export const earliestBusyCapture = (
+  db: Db,
+  c: { captureEndedAt: Date; captureStartedAt: Date; sourceId: string | null }
+) =>
   db
     .select({ at: min(jobs.captureStart) })
     .from(jobs)
     .where(
       and(
         inArray(jobs.state, unfinishedJobStates),
-        lt(jobs.captureStart, end),
-        gt(jobs.captureEnd, start)
+        lt(jobs.captureStart, c.captureEndedAt),
+        gt(jobs.captureEnd, c.captureStartedAt),
+        sql`(${sql.raw(ownRecorderOfSql("source_id"))}) is ${isOwnRecorder(c.sourceId) ? c.sourceId : null}`
       )
     )
     .all();
@@ -772,23 +787,39 @@ export const readJobsByIds = (db: Db, ids: string[]) =>
     ? db.select().from(jobs).where(inArray(jobs.id, ids)).all()
     : [];
 
-/** Persists the matched on-device wake interval on a job's settings JSON and emits a feed change. */
+/**
+ * Persists the matched on-device wake interval on a job's settings JSON, with where his speech after it ended, and
+ * emits a feed change. Without `start` and `end`, only the end of the speech: his phone's word came after the job was
+ * done. A request that closed stays closed there.
+ */
 export const recordJobWake = (
   db: Db,
   id: string,
-  wake: { end: number; start: number }
+  { closed, speechEnd, ...range }: Partial<Omit<WakeMark, "sourceId">>
 ): void => {
   db.transaction((tx) => {
-    const row = tx
+    const settings = tx
       .select({ settings: jobs.settings })
       .from(jobs)
       .where(eq(jobs.id, id))
-      .get();
-    if (!row) {
+      .get()?.settings;
+    const { end = settings?.wake?.end, start = settings?.wake?.start } = range;
+    if (
+      !settings ||
+      end === undefined ||
+      start === undefined ||
+      settings.wake?.closed === true
+    ) {
       return;
     }
+    const wake = {
+      end,
+      start,
+      ...(speechEnd !== undefined && { speechEnd }),
+      ...(closed === true && { closed }),
+    };
     tx.update(jobs)
-      .set({ settings: { ...row.settings, wake } })
+      .set({ settings: { ...settings, wake } })
       .where(eq(jobs.id, id))
       .run();
     logChange(tx, "job", id);

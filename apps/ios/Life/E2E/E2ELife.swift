@@ -1,9 +1,12 @@
 import Wire
 import LifeTransport
 #if DEBUG
+    import LifeUI
     import Foundation
+    import LifeWire
     import MacLink
     import ServerAPI
+    import Sharing
     import Synchronization
     import UIKit
 
@@ -13,6 +16,8 @@ import LifeTransport
     ///   `-e2eDir <dir>`: where the test and the app meet: the app appends every call to `calls.jsonl`, the test writes
     ///   the number of the scenario's current step to `step`.
     /// - `-e2ePaired <origin>`: starts paired to that fake Life; `-e2eReset`: forgets the pairing and the kept reads first;
+    ///   `-e2eShare now|away`: a picture, a text file and a link wait as if just shared from another app, from the
+    ///   launch or each time the app goes to the background;
     ///   `-e2eOpenURL <link>`: opens a pairing link once the app is up; `-e2eClock <instant>`: the stores' `now` starts there.
     ///
     /// A `URLProtocol` answers every request to `life-<origin>.e2e.test`: the sign-in and `/mcp` (streamed progress,
@@ -39,8 +44,8 @@ import LifeTransport
 
         /// The stores' clock: from the instant `-e2eClock` gives, ticking (a stopped clock dates every read alike, so the
         /// store never sees a newer one).
-        internal static let now: @Sendable () -> Date = {
-            let start = defaults.string(forKey: "e2eClock").flatMap { try? Date($0, strategy: .iso8601) }
+        nonisolated internal static let now: @Sendable () -> Date = {
+            let start = UserDefaults.standard.string(forKey: "e2eClock").flatMap { try? Date($0, strategy: .iso8601) }
             let launched = Date()
             return { start.map { $0 + Date().timeIntervalSince(launched) } ?? Date() }
         }()
@@ -61,6 +66,7 @@ import LifeTransport
             FakeLife.state.withLock { $0 = nil }
             pendingOpenURL = nil
             E2EReplay.reset()
+            try? FileManager.default.removeItem(at: AppGroup.shares)
             MacLinkURLProtocol.protocolsOfTests = [FakeLife.self]
             URLProtocol.registerClass(FakeLife.self)
             DeviceToken.app.clear()
@@ -84,7 +90,33 @@ import LifeTransport
             ClipAudio.writeTone(job: "11111111-2222-3333-4444-555555555555", seconds: 5)
             seedPairing(tokens)
             pendingOpenURL = defaults.string(forKey: "e2eOpenURL").flatMap(URL.init(string:))
+            switch defaults.string(forKey: "e2eShare") {
+            case "now": seedShare()
+            case "away":
+                NotificationCenter.default.addObserver(
+                    forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+                ) { _ in MainActor.assumeIsolated { seedShare() } }
+            default: break
+            }
             if scenario.voice != nil { seedVoiceServer() }
+        }
+
+        private static func seedShare() {
+            let picture = UIGraphicsImageRenderer(size: CGSize(width: 600, height: 400)).pngData { context in
+                UIColor.systemTeal.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 600, height: 400))
+            }
+            do {
+                let draft = try SharedInbox(folder: AppGroup.shares).begin(now: .now)
+                for (index, file) in [("Beach.png", picture), ("notes.txt", Data("Made up".utf8))].enumerated() {
+                    let url = URL.temporaryDirectory.appending(path: file.0)
+                    try file.1.write(to: url)
+                    try draft.add(url, at: index, named: nil)
+                }
+                _ = try draft.finish(words: ["https://a.test/trip"])
+            } catch {
+                assertionFailure("The made-up share could not be written: \(error)")
+            }
         }
 
         private static func readScenario(at file: String) -> (Data, E2EScenario)? {
@@ -103,6 +135,8 @@ import LifeTransport
             guard removeCaches else { return }
             // A clean start plays clips at 1×, as a fresh install does.
             UserDefaults.standard.removeObject(forKey: SpeedPill.key)
+            // Setup another flow left halfway would cover the chat.
+            UserDefaults.standard.removeObject(forKey: Onboarding.key)
             let support = URL.applicationSupportDirectory.appending(path: "lifelog")
             for name in ["life-reads", "life-thread"] {
                 try? FileManager.default.removeItem(at: support.appending(path: name))
@@ -138,6 +172,7 @@ import LifeTransport
                     let step = FakeLife.step(in: dir)
                     guard step != seen else { continue }
                     seen = step
+                    if defaults.bool(forKey: "e2eHeyLife") { E2EHeyLife.reach(step, on: life.thread) }
                     await life.refresh()
                 }
             }
@@ -154,6 +189,8 @@ import LifeTransport
             var reads: [String: String]?
             /// A write tool Life refuses from this step on, with its error text (`change_setting`, `change_local_chat_state`).
             var refuses: [String: String]?
+            /// The app opened on the thread: Life says its first message, and the next step begins.
+            var speaksFirst: Bool?
         }
         struct Answer: Decodable, Sendable {
             var ref: String
@@ -183,12 +220,16 @@ import LifeTransport
         var items: [String] = []
         /// The answer's words before its block (`life:` links to open a page from); by default a line that counts the asks ("Five things wait on you:").
         var text: String?
+        /// Life's answers to what he says after his first words, in order; the last one stands for the rest.
+        internal var replies: [String]?
         /// Also paired to the fake voice server (`FakeLife.voiceHost`), which answers a cited turn and conversation from
         /// the server's wire fixtures (`turn-clip`, `conversation`).
         internal var voice: VoiceServer?
         /// Seconds between the lines of that answer, which then comes as it is written: a step, its words a few at a time,
         /// then its block (for watching motion).
         var pace: Double?
+        /// Seconds a read tool takes to answer, by tool, so a run can look at a screen while it loads.
+        var slow: [String: Double]?
         var steerWords: String?
         /// Life's own answer to the steered words, given while the answer under way goes on.
         internal var steerAnswer: String?
@@ -224,7 +265,9 @@ import LifeTransport
             var used: Set<Int> = []
             /// An answered ask's first result: a repeat of the same answer gets it, under any key.
             var answered: [String: String] = [:]
-            /// What Settings → Messaging wrote and Life kept: each network's notify level (nil: the default) and each
+            /// The keys of his asks so far, in order: a scenario's `replies` go by it.
+            var askKeys: [String] = []
+            /// What Settings’ Messaging networks wrote and Life kept: each network's notify level (nil: the default) and each
             /// signal's per network, served by every later `read_chat_list` (`kept(in:)`).
             var notify: [String: String?] = [:]
             var signals: [String: [String: Bool]] = [:]
@@ -237,9 +280,25 @@ import LifeTransport
         static func origin(of name: String) -> URL {
             URL(string: "https://life-\(name).e2e.test") ?? URL(filePath: "/")
         }
+        /// A file's bytes; nil when it isn't there (a step or a status the test has not written, a fixture nobody made).
+        private static func contents(of file: URL) -> Data? {
+            do { return try Data(contentsOf: file) } catch { return nil }
+        }
         static func step(in dir: URL) -> Int {
-            (try? String(contentsOf: dir.appending(path: "step"), encoding: .utf8))
-                .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+            contents(of: dir.appending(path: "step"))
+                .flatMap { Int(String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)) }
+                ?? 0
+        }
+        /// The test's `held` file is there: what comes slowly waits until the test takes it away.
+        private static func isHeld() -> Bool {
+            state.withLock { $0?.dir }.flatMap { contents(of: $0.appending(path: "held")) } != nil
+        }
+        private static func advance(from step: Int, in dir: URL) {
+            do {
+                try String(step + 1).write(to: dir.appending(path: "step"), atomically: true, encoding: .utf8)
+            } catch {
+                // The test already took its folder away: no one reads the step any more.
+            }
         }
 
         override class func canInit(with request: URLRequest) -> Bool {
@@ -252,22 +311,34 @@ import LifeTransport
             Self.note("stopped \(request.url?.path() ?? "")")
         }
         static func note(_ text: String) {
-            guard let dir = state.withLock({ $0?.dir }),
-                let data = try? JSONSerialization.data(withJSONObject: ["note": text])
-            else { return }
-            let file = dir.appending(path: "calls.jsonl")
-            if let handle = try? FileHandle(forWritingTo: file) {
-                handle.seekToEndOfFile()
-                handle.write(data + Data("\n".utf8))
-                try? handle.close()
+            guard let dir = state.withLock({ $0?.dir }) else { return }
+            append(["note": text], to: dir.appending(path: "calls.jsonl"))
+        }
+        private static func append(_ line: [String: Any], to file: URL) {
+            do {
+                let handle = try FileHandle(forWritingTo: file)
+                try handle.seekToEnd()
+                try handle.write(contentsOf: data(of: line) + Data("\n".utf8))
+                try handle.close()
+            } catch {
+                // No call was logged yet, or the test already took its folder away: there is no log to add to.
             }
         }
 
         // MARK: Answering
 
         private static func json(_ object: Any, status: Int = 200) -> Reply {
-            Reply(status: status, chunks: [(try? JSONSerialization.data(withJSONObject: object)) ?? Data()])
+            Reply(status: status, chunks: [data(of: object)])
         }
+        /// An answer or a log line as JSON. One that can't be written is a mistake in this fake: the run stops on it.
+        private static func data(of object: Any) -> Data {
+            do {
+                return try JSONSerialization.data(withJSONObject: object, options: .sortedKeys)
+            } catch {
+                preconditionFailure("The fake Life made something that is not JSON: \(error)")
+            }
+        }
+        private static func text(_ object: Any) -> String { String(decoding: data(of: object), as: UTF8.self) }
 
         override func startLoading() {
             guard let url = request.url, let host = url.host() else {
@@ -292,7 +363,14 @@ import LifeTransport
             // Never block URLProtocol's loading queue. A second ask can arrive mid-answer.
             let paced: Task<Void, Never> = Task { @Sendable [self, reply, pace] in
                 for chunk in reply.chunks {
-                    do { try await Task.sleep(for: .seconds(pace)) } catch { return }
+                    do {
+                        try await Task.sleep(for: .seconds(pace))
+                        while Self.isHeld() {
+                            // A blank line, so the app never takes the wait for a computer gone silent.
+                            client?.urlProtocol(self, didLoad: Data("\n".utf8))
+                            try await Task.sleep(for: .milliseconds(100))
+                        }
+                    } catch { return }
                     client?.urlProtocol(self, didLoad: chunk)
                 }
                 // A long poll has a delay too, but is not an answer.
@@ -322,7 +400,7 @@ import LifeTransport
                 }
                 stream.close()
             }
-            return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+            return Self.object(data) ?? [:]
         }
 
         private func form(_ data: Data) -> [String: String] {
@@ -344,16 +422,11 @@ import LifeTransport
             func log(_ fields: [String: Any]) {
                 var line = fields
                 line["origin"] = name
-                guard let data = try? JSONSerialization.data(withJSONObject: line, options: .sortedKeys) else { return }
                 let file = held.dir.appending(path: "calls.jsonl")
                 if !FileManager.default.fileExists(atPath: file.path) {
                     FileManager.default.createFile(atPath: file.path, contents: nil)
                 }
-                if let handle = try? FileHandle(forWritingTo: file) {
-                    handle.seekToEndOfFile()
-                    handle.write(data + Data("\n".utf8))
-                    try? handle.close()
-                }
+                Self.append(line, to: file)
             }
             guard host.hasSuffix(".e2e.test") else {
                 log(["blocked_external_host": host, "path": url.path()])
@@ -393,20 +466,53 @@ import LifeTransport
             case "/host-update":
                 let status = held.dir.appending(path: "host-update.json")
                 guard request.httpMethod != "POST" else { return Reply(status: 202) }
-                guard let body = try? Data(contentsOf: status) else { return Reply(status: 404) }
+                guard let body = Self.contents(of: status) else { return Reply(status: 404) }
                 return Reply(headers: ["content-type": "application/json", "Life-Protocol": "1-1"], chunks: [body])
+            // Backup from the phone: the folders the server's test wrote, then a made-up key, never logged.
+            case "/backup":
+                return Self.contents(of: held.fixtures.appending(path: "wire/life/backup.json")).map {
+                    Reply(headers: ["content-type": "application/json"], chunks: [$0])
+                } ?? Reply(status: 404)
+            case "/backup/start":
+                log(["backup": "started"])
+                return Self.json(["key": "made-up-backup-key"])
+            case "/backup/key-saved":
+                log(["backup": "key_saved"])
+                return Self.json(["isKeyUnsaved": false])
+            case "/computer-sign-in":
+                return Self.contents(of: held.fixtures.appending(path: "wire/life/computer-sign-in.json")).map {
+                    Reply(chunks: [$0])
+                } ?? Reply(status: 404)
+            // The page is the run's own (`sign-in-page`, a URL the test serves); without one, the computer keeps it.
+            case "/computer-sign-in/start":
+                let page = Self.contents(of: held.dir.appending(path: "sign-in-page"))
+                    .flatMap { String(bytes: $0, encoding: .utf8) }
+                log(["computerSignIn": "started"])
+                guard let page else { return Self.json(["atComputer": true]) }
+                return Self.json(["flow": "made-up-flow", "url": page.trimmingCharacters(in: .whitespacesAndNewlines)])
+            case "/computer-sign-in/finish":
+                let fields = Self.object(request.httpBody ?? Data(request.httpBodyStream.flatMap(Self.read) ?? Data()))
+                // Made-up values only reach this fake: the test reads where the page ended.
+                log(["computerSignIn": "finished", "callback": fields?["callback"] as? String ?? ""])
+                return Self.json(["done": true])
+            case "/computer-sign-in/cancel":
+                log(["computerSignIn": "cancelled"])
+                return Self.json(["done": true])
+            case "/notifications-test":
+                log(["testNotification": true])
+                return Self.json(["sent": true])
             case "/sign-in/matches":
                 return Self.json(["matches": []])
             // His card's sign-in form: the password asks a code, the code signs him in and the card settles (the
             // scenario's next step). Only the field names are logged, never a value.
             case "/sign-in", "/sign-in/code", "/sign-in/1password":
                 let body = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
-                let fields = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+                let fields = Self.object(body) ?? [:]
                 log(["signIn": url.path(), "fields": fields.keys.sorted()])
                 guard url.path() == "/sign-in/code" else {
                     return Self.json(["outcome": "codeNeeded", "why": "The site asked for a code."])
                 }
-                try? String(step + 1).write(to: held.dir.appending(path: "step"), atomically: true, encoding: .utf8)
+                Self.advance(from: step, in: held.dir)
                 return Self.json(["outcome": "signedIn", "why": "Signed in."])
             case "/files":
                 log(["blocked_upload": url.path(), "method": request.httpMethod ?? ""])
@@ -414,14 +520,14 @@ import LifeTransport
             case let path where path.hasPrefix("/files/dec_"):
                 // A card's file: one made-up PDF for any of them.
                 log(["file": path])
-                let pdf = try? Data(contentsOf: held.fixtures.appending(path: "e2e/files/sample.pdf"))
+                let pdf = Self.contents(of: held.fixtures.appending(path: "e2e/files/sample.pdf"))
                 return pdf.map { Reply(headers: ["content-type": "application/pdf"], chunks: [$0]) }
                     ?? Self.json([:], status: 404)
             case let path where path.hasPrefix("/chat-files/"):
                 // A chat's file, in any form: one made-up picture for all of them.
                 log(["chatFile": path])
-                let picture = try? Data(
-                    contentsOf: held.fixtures.appending(path: "design/pictures/04f62921efb80bf5e97b0bb91b04e881.jpg"))
+                let picture = Self.contents(
+                    of: held.fixtures.appending(path: "design/pictures/04f62921efb80bf5e97b0bb91b04e881.jpg"))
                 return picture.map { Reply(headers: ["content-type": "image/jpeg"], chunks: [$0]) }
                     ?? Self.json([:], status: 404)
             default: return Self.json([:], status: 404)
@@ -447,9 +553,11 @@ import LifeTransport
             log(["voice": url.path()])
             switch url.path() {
             case "/owner-voice":
-                return json(["state": held.scenario.voice?.ownerVoice ?? "needed"])
+                let state = held.scenario.voice?.ownerVoice ?? "needed"
+                return json(["state": state, "exemplars": state == "ready" ? 4 : 0])
             case "/owner-voice/wake-seeds":
                 return json(["state": "needed", "count": 0, "target": 3])
+            case "/notifications/push-token": return json([:])
             default: break
             }
             let file: String? =
@@ -458,7 +566,7 @@ import LifeTransport
                 case let path where path.hasPrefix("/conversations/"): "wire/conversation.json"
                 default: nil
                 }
-            guard let file, let data = try? Data(contentsOf: held.fixtures.appending(path: file)) else {
+            guard let file, let data = contents(of: held.fixtures.appending(path: file)) else {
                 return json(["error": "not_found", "message": "not on the fake voice server"], status: notFound)
             }
             return Reply(chunks: [data])
@@ -469,7 +577,7 @@ import LifeTransport
         /// others follow), and its `without` ids leave the base's items out.
         private func fixture(_ path: String, in held: Held) -> String {
             func text(_ path: String) -> String? {
-                try? String(contentsOf: held.fixtures.appending(path: path), encoding: .utf8)
+                Self.contents(of: held.fixtures.appending(path: path)).map { String(decoding: $0, as: UTF8.self) }
             }
             guard var read = text(path).flatMap(Self.object), let base = read.removeValue(forKey: "base") as? String,
                 let under = text(base).flatMap(Self.object)
@@ -483,10 +591,10 @@ import LifeTransport
             }
             read["items"] = kept + own
             let whole = under.merging(read) { $1 }
-            return String(decoding: (try? JSONSerialization.data(withJSONObject: whole)) ?? Data(), as: UTF8.self)
+            return Self.text(whole)
         }
 
-        /// A Settings → Messaging or info sheet write (`change_setting` of `messaging.<signal>`, a notify pick's
+        /// A Settings’ Messaging networks or info sheet write (`change_setting` of `messaging.<signal>`, a notify pick's
         /// `change_local_chat_state`, a chat's, a person's or a network's): the step's refusal, else kept, answered in its
         /// recorded fixture's shape with what Life now keeps. Nil: another call.
         private func settingWrite(
@@ -518,9 +626,7 @@ import LifeTransport
                 marks["marks"] = (scopes ?? []).map { ["scope": $0, "notify": level.map { $0 as Any } ?? NSNull()] }
                 answer = marks
             }
-            return (
-                String(decoding: (try? JSONSerialization.data(withJSONObject: answer)) ?? Data(), as: UTF8.self), false
-            )
+            return (Self.text(answer), false)
         }
 
         /// A `change_local_chat_state`' scopes as its answer names them: its network, its person, or each of its chats.
@@ -541,7 +647,7 @@ import LifeTransport
             return changes.isEmpty ? nil : Dictionary(changes) { $1 }
         }
 
-        /// A chat list read with what Settings → Messaging wrote here over its networks' notify and signals.
+        /// A chat list read with what Settings’ Messaging networks wrote here over its networks' notify and signals.
         private static func kept(in read: String) -> String {
             let (notify, signals) = state.withLock { ($0?.notify ?? [:], $0?.signals ?? [:]) }
             guard var list = object(read), var reach = list["networkReach"] as? [[String: Any]] else { return read }
@@ -553,7 +659,7 @@ import LifeTransport
                 reach[i]["signals"] = on
             }
             list["networkReach"] = reach
-            return String(decoding: (try? JSONSerialization.data(withJSONObject: list)) ?? Data(), as: UTF8.self)
+            return text(list)
         }
 
         /// A chat list read as his chat filters leave it (`E2EChatFilters`), while the step says what they catch.
@@ -563,12 +669,19 @@ import LifeTransport
             return text(E2EChatFilters.applied(to: list, caught: chats, filter: arguments["filter"] as? String))
         }
 
-        private static func text(_ object: [String: Any]) -> String {
-            (try? JSONSerialization.data(withJSONObject: object)).flatMap { String(bytes: $0, encoding: .utf8) } ?? "{}"
+        private static func order(ofAsk key: String) -> Int {
+            state.withLock { held in
+                if let at = held?.askKeys.firstIndex(of: key) { return at }
+                held?.askKeys.append(key)
+                return (held?.askKeys.count ?? 1) - 1
+            }
         }
 
         private static func object(_ text: String) -> [String: Any]? {
-            try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+            object(Data(text.utf8))
+        }
+        private static func object(_ data: Data) -> [String: Any]? {
+            do { return try JSONSerialization.jsonObject(with: data) as? [String: Any] } catch { return nil }
         }
 
         private static func message(_ result: String, isError: Bool = false) -> String {
@@ -576,16 +689,15 @@ import LifeTransport
             let object: [String: Any] = [
                 "jsonrpc": "2.0", "id": 1, "result": ["content": content, "isError": isError],
             ]
-            return String(decoding: (try? JSONSerialization.data(withJSONObject: object)) ?? Data(), as: UTF8.self)
+            return text(object)
         }
 
         private static func progress(_ token: String, _ line: Any) -> String {
-            let text = String(decoding: (try? JSONSerialization.data(withJSONObject: line)) ?? Data(), as: UTF8.self)
             let object: [String: Any] = [
                 "jsonrpc": "2.0", "method": "notifications/progress",
-                "params": ["progressToken": token, "progress": 1, "message": text],
+                "params": ["progressToken": token, "progress": 1, "message": text(line)],
             ]
-            return String(decoding: (try? JSONSerialization.data(withJSONObject: object)) ?? Data(), as: UTF8.self)
+            return text(object)
         }
 
         private static func stream(_ events: [String], then failure: URLError.Code? = nil, pace: Double? = nil) -> Reply
@@ -605,8 +717,8 @@ import LifeTransport
             }
             log(["poll": "chat.changed"])
             let read =
-                (try? Data(contentsOf: held.fixtures.appending(path: "wire/life/events_poll_chat_changed.json")))
-                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                Self.contents(of: held.fixtures.appending(path: "wire/life/events_poll_chat_changed.json"))
+                .flatMap { Self.object($0) } ?? [:]
             let quiet = read.merging(["events": [Any](), "hasMore": false]) { $1 }
             var reply = Self.json(["jsonrpc": "2.0", "id": 1, "result": quiet])
             reply.pace = 2
@@ -635,7 +747,7 @@ import LifeTransport
                     at: idx, fallback: answer.progress ?? [])
                 let text: String =
                     answer.error ?? answer.then.flatMap {
-                        try? String(contentsOf: now.fixtures.appending(path: $0), encoding: .utf8)
+                        Self.contents(of: now.fixtures.appending(path: $0)).map { String(decoding: $0, as: UTF8.self) }
                     } ?? "{}"
                 if answer.error == nil, text.contains("\"state\": \"answered\"") { now.answered[ref] = text }
                 let outcome: String =
@@ -658,6 +770,42 @@ import LifeTransport
             }
         }
 
+        /// A made-up read's `"@askKey"`: the key of the last ask Life got, an earlier launch's too, so its entry settles it.
+        private static func withLastAskKey(_ text: String, in dir: URL) -> String {
+            guard text.contains("@askKey"), let log = contents(of: dir.appending(path: "calls.jsonl")),
+                let calls = String(bytes: log, encoding: .utf8)
+            else { return text }
+            let ask = calls.split(separator: "\n").compactMap { object(String($0)) }
+                .last { $0["tool"] as? String == "ask_life" }
+            return text.replacing("@askKey", with: ask?["key"] as? String ?? "")
+        }
+
+        /// The reminder a tap answers, as Life would have it after: `read`'s own, moved on.
+        private static func answered(_ tap: [String: Any], in read: [String: Any]) -> [String: Any] {
+            let items = read["items"] as? [[String: Any]] ?? []
+            let all = items.flatMap { item in
+                [item["reminder"] as? [String: Any]].compactMap(\.self)
+                    + (item["reminders"] as? [[String: Any]] ?? [])
+            }
+            guard var reminder = all.last(where: { $0["id"] as? String == tap["id"] as? String }) else { return [:] }
+            reminder["revision"] = tap["revision"]
+            let answer = tap["answer"] as? String ?? ""
+            if answer == "undo" {
+                reminder["undo"] = nil
+                reminder["revision"] = (tap["revision"] as? Int ?? 1) + 1
+                return reminder
+            }
+            reminder["state"] = ["done": "done", "later": "later", "stop": "stopped"][answer]
+            reminder["undo"] = true
+            if answer == "stop" {
+                reminder["revision"] = (tap["revision"] as? Int ?? 1) + 1
+            } else {
+                reminder["answeredAt"] = E2E.now().ISO8601Format()
+                reminder["again"] = tap["at"]
+            }
+            return reminder
+        }
+
         /// One `tools/call`.
         private func tool(
             held: Held, step: Int, steps: [E2EScenario.Step], log: ([String: Any]) -> Void
@@ -671,7 +819,9 @@ import LifeTransport
             let token = meta["progressToken"] as? String
             let key = meta["life/answerKey"] as? String
             func ended(_ text: String, isError: Bool = false, lines: [Any] = [], pace: Double? = nil) -> Reply {
-                guard let token else { return Reply(chunks: [Data(Self.message(text, isError: isError).utf8)]) }
+                guard let token else {
+                    return Reply(chunks: [Data(Self.message(text, isError: isError).utf8)], pace: pace)
+                }
                 return Self.stream(
                     lines.map { Self.progress(token, $0) } + [Self.message(text, isError: isError)], pace: pace)
             }
@@ -682,7 +832,9 @@ import LifeTransport
             switch tool {
             case "submit_request_for_owner":
                 let scripted: E2EReplay.SubmitReply? = E2EReplay.nextSubmit()
-                log(["tool": tool, "outcome": scripted?.outcome ?? "blocked"])
+                let typed = arguments["typed"] as? [String: Any]
+                let channel = (typed?["draft"] as? [String: Any])?["channel"] as? String
+                log(["tool": tool, "outcome": scripted?.outcome ?? "blocked", "channel": channel ?? ""])
                 guard let scripted else { return ended("Blocked in inert E2E mode.", isError: true) }
                 return ended(scripted.text, isError: scripted.isError)
             case "answer_request_for_owner":
@@ -698,7 +850,7 @@ import LifeTransport
                     "outcome": reply?.outcome ?? "unmatched",
                 ])
                 if reply?.advances == true {
-                    try? String(step + 1).write(to: held.dir.appending(path: "step"), atomically: true, encoding: .utf8)
+                    Self.advance(from: step, in: held.dir)
                 }
                 guard let reply else { return Self.stream([Self.message("No scripted answer.", isError: true)]) }
                 if reply.drop, let token {
@@ -707,37 +859,46 @@ import LifeTransport
                 }
                 return ended(reply.text, isError: reply.isError, lines: reply.lines, pace: reply.pace)
             case "ask_life":
+                if let reminder = arguments["reminder"] as? [String: Any] {
+                    log(["tool": tool, "reminder": reminder])
+                    let path = steps.reversed().compactMap { $0.reads?["read_life_conversation"] }.first
+                    let read = path.map { fixture($0, in: held) }.flatMap(Self.object) ?? [:]
+                    return ended(Self.text(["done": true, "reminder": Self.answered(reminder, in: read)]))
+                }
                 guard let words = arguments["words"] as? String else {
+                    if arguments["opened"] as? Bool == true, steps.last?.speaksFirst == true {
+                        Self.advance(from: step, in: held.dir)
+                        return ended(#"{"done":true,"spoke":true}"#)
+                    }
                     return ended(#"{"kind":"reply","entry":0,"text":"","refs":[],"acts":[]}"#)
                 }
-                log(["tool": tool, "words": words])
+                let about = (arguments["screen"] as? [String: Any])?["title"] as? String
+                log(
+                    ["tool": tool, "words": words, "key": key ?? ""].merging(about.map { ["about": $0] } ?? [:]) { $1 })
                 if held.scenario.isInterrupted == true, arguments["continues"] == nil {
                     return ended(
-                        #"{"kind":"error","entry":3,"what":"Life restarted before it finished this.","code":"interrupted"}"#,
-                        lines: [["kind": "thinking", "entry": 3]])
+                        #"{"kind":"error","entry":903,"what":"Life restarted before it finished this.","code":"interrupted"}"#,
+                        lines: [["kind": "thinking", "entry": 903]])
                 }
-                // The conversation fixture already has entry 2.
+                // Numbers no conversation fixture uses: one it lists as deleted would take his question off the screen.
                 if words == held.scenario.steerWords {
                     let own: [String: Any] = [
-                        "kind": "reply", "entry": 3, "text": held.scenario.steerAnswer ?? "", "refs": [String](),
+                        "kind": "reply", "entry": 903, "text": held.scenario.steerAnswer ?? "", "refs": [String](),
                         "acts": [String](),
                     ]
                     return ended(
-                        (try? JSONSerialization.data(withJSONObject: own))
-                            .flatMap { String(bytes: $0, encoding: .utf8) } ?? "{}",
-                        lines: [["kind": "thinking", "entry": 3, "replyEntry": 1]])
+                        Self.text(own), lines: [["kind": "thinking", "entry": 903, "replyEntry": 901]])
                 }
                 let blocks =
                     held.scenario.items.isEmpty
                     ? ""
-                    : "\n\n```life:items\n"
-                        + (String(
-                            decoding: (try? JSONSerialization.data(withJSONObject: held.scenario.items)) ?? Data(),
-                            as: UTF8.self)) + "\n```"
+                    : "\n\n```life:items\n" + Self.text(held.scenario.items) + "\n```"
                 let lead = held.scenario.text ?? Self.lead(counting: held.scenario.items.count)
-                let text = lead + blocks
+                let nth = held.scenario.replies == nil ? 0 : Self.order(ofAsk: key ?? words)
+                let later = held.scenario.replies.flatMap { nth == 0 ? nil : $0.dropFirst(nth - 1).first ?? $0.last }
+                let text = later ?? lead + blocks
                 let reply: [String: Any] = [
-                    "kind": "reply", "entry": 1, "text": text, "refs": held.scenario.items, "acts": [],
+                    "kind": "reply", "entry": 901 + nth, "text": text, "refs": held.scenario.items, "acts": [],
                 ]
                 let spokenWords = lead.split(separator: " ").map(String.init)
                 let spoken: [[String: Any]] =
@@ -752,17 +913,18 @@ import LifeTransport
                 var lines: [[String: Any]] = [["kind": "step", "verb": "Reading", "what": "your asks"]]
                 if held.scenario.steerWords != nil {
                     lines = [
-                        ["kind": "thinking", "entry": 1],
+                        ["kind": "thinking", "entry": 901],
                         ["kind": "step", "verb": "Checking", "what": "your schedule"],
                     ]
                 }
                 lines += spoken
                 return ended(
-                    String(decoding: (try? JSONSerialization.data(withJSONObject: reply)) ?? Data(), as: UTF8.self),
-                    lines: lines, pace: held.scenario.pace)
+                    Self.text(reply), lines: lines, pace: held.scenario.pace)
             default:
                 let path: String? =
-                    E2EReplay.keyedFixture(tool: tool, arguments: arguments, upTo: step)
+                    (arguments["before"] as? String).flatMap { b in
+                        steps.reversed().compactMap { $0.reads?["\(tool).\(b)"] }.first
+                    } ?? E2EReplay.keyedFixture(tool: tool, arguments: arguments, upTo: step)
                     ?? steps.reversed().compactMap { $0.reads?[tool] }.first
                 if path == nil, E2EReplay.isBlockedWrite(tool) {
                     log(["tool": tool, "outcome": "blocked"])
@@ -770,6 +932,8 @@ import LifeTransport
                 }
                 var read = path.map { fixture($0, in: held) } ?? "{}"
                 if tool == "read_agent_work" { read = Self.relativeTimes(read) }
+                if tool == "read_life_conversation" { read = Self.withLastAskKey(read, in: held.dir) }
+                if tool == "read_messaging_chat_page" { read = E2EReplay.newest(arguments["limit"] as? Int, of: read) }
                 let caught = steps.reversed().compactMap { $0.reads?["read_chat_list.filter"] }.first
                 let text =
                     tool == "read_chat_list"
@@ -783,7 +947,7 @@ import LifeTransport
                 } else {
                     log(["tool": tool, "bytes": text.utf8.count])
                 }
-                return ended(text)
+                return ended(text, pace: held.scenario.slow?[tool])
             }
         }
     }

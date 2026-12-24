@@ -1,7 +1,9 @@
 import type { AutomationAct } from "../../core/imessage-automation";
 import { AUTOMATION_ACTS } from "../../core/imessage-automation";
 import WORDS from "./mac-step-words.json";
+import { MESSAGING_WORDS } from "./messaging-words";
 import type { SettingSection } from "./setting-sections";
+import { TEACH_VOICE_WORDS } from "./teach-voice-words";
 
 // A Mac step: a sign-in, key or permission only his Mac can take, opened from his phone's Settings (`openMacSetupStep`,
 // `host/setup/mac-steps.ts`); not an access card, which is a request for a permission. The closed list: each step has a pane
@@ -23,21 +25,24 @@ export const SETUP_PAGES = [
   "agents",
   "ai",
   "backup",
+  "computer_screen",
   "langs",
   "messaging",
   "pair",
   "power",
   "sources",
   "unlock",
+  "voice",
 ] as const;
 export type SetupPage = (typeof SETUP_PAGES)[number];
 
 /** Setup's first-run pages in the order he meets them (Life.app's `SetupStep`; Windows' page draws those it has).
  * Optional connections (`langs`, `sources`, `messaging`, `backup`, `address`, `power`, `agents`, `unlock`) are outside
- * first-run (`SETUP_PAGES`), and `far` stays inline inside the source-connection flow. */
+ * first-run (`SETUP_PAGES`), `voice` shows only to an owner whose voice Life doesn't know, and `far` stays inline inside the source-connection flow. */
 const FIRST_RUN_PAGES = [
   "computer",
   "full_disk_access",
+  "computer_screen",
   "you",
   "ai",
   "pair",
@@ -55,6 +60,7 @@ export const ALL_SETUP_PAGES = [
   "power",
   "agents",
   "unlock",
+  "voice",
 ] as const;
 
 /** The words of iMessage automation's acts, as its tile under the iMessage source names them. */
@@ -70,7 +76,7 @@ const AUTOMATION_ACT_WORDS: Record<AutomationAct, string> = {
 /** The one setup catalog, read by Life.app (in `life app`'s answer) and Windows' setup page (`setup-catalog.js`): the
  * pages in order and those a Mac step opens, the languages offered (with the code a computer reports for each), the
  * three answers of "How far back" by the range's place, the AI's picks (`init --engine`'s names) with their
- * words, the web address's suffix, and the acts iMessage automation's test proves. */
+ * words, the web address's suffix, the acts iMessage automation's test proves, and the messaging and voice steps' words. */
 export const SETUP_CATALOG = {
   addressSuffix: ".hostedbyme.app",
   aiPicks: [
@@ -116,7 +122,9 @@ export const SETUP_CATALOG = {
     { code: "pt", name: "Portuguese" },
     { name: "Other" },
   ],
+  messaging: MESSAGING_WORDS,
   outsidePages: SETUP_PAGES,
+  teachVoice: TEACH_VOICE_WORDS,
 };
 
 /** The permissions a Mac step opens (the access checks but free space, which is no permission). */
@@ -126,23 +134,27 @@ export const PERMISSION_STEPS = [
   "calendars",
   "contacts",
   "photos",
+  "screen_recording",
+  "microphone",
 ] as const;
 export type PermissionStep = (typeof PERMISSION_STEPS)[number];
 
-export interface MacStep {
+/** Opens setup's page, or a permission's pane through the permissions helper: always exactly one of the two. */
+type MacStepPane =
+  | { page: SetupPage; permission?: undefined }
+  | { page?: undefined; permission: PermissionStep };
+
+export type MacStep = MacStepPane & {
   caption: string;
   id: string;
   label: string;
-  /** Setup's page it opens; none for a permission, whose pane the permissions helper opens. */
-  page?: SetupPage;
-  permission?: PermissionStep;
   section: SettingSection;
-}
+};
 
 const stepOf = (
   id: keyof typeof WORDS.steps,
   section: SettingSection,
-  at: { page: SetupPage } | { permission: PermissionStep }
+  at: MacStepPane
 ): MacStep => ({ ...WORDS.steps[id], id, section, ...at });
 
 /** The steps that are not one per messaging network, in the screen's order. */
@@ -153,6 +165,7 @@ export const FIXED_MAC_STEPS: readonly MacStep[] = [
   stepOf("google", "sources", { page: "sources" }),
   stepOf("pair", "devicesAndPairing", { page: "pair" }),
   stepOf("reach", "devicesAndPairing", { page: "address" }),
+  stepOf("computer_screen", "host", { page: "computer_screen" }),
   stepOf("power", "host", { page: "power" }),
   stepOf("unlock", "host", { page: "unlock" }),
   stepOf("backup", "host", { page: "backup" }),

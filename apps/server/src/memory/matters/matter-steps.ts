@@ -6,7 +6,10 @@ import type { MatterLifecycle } from "../../records/matter-event";
 import type { Observation } from "../../records/observation";
 import { KEEP_AT, TOP_AT } from "../../records/unit";
 import type { LedgerTodoItem } from "../../todo-list/todo-items-from-ledger";
-import { isOpenTodoItem } from "../../todo-list/todo-items-from-ledger";
+import {
+  isOpenTodoItem,
+  isTickedOrRemoved,
+} from "../../todo-list/todo-items-from-ledger";
 import { OWNER } from "../identity/read-truth";
 import { successorsOf } from "../observations/re-read-succession";
 import { dayStart, localDate } from "../time/zone-store";
@@ -153,11 +156,24 @@ export const episodeAt = (m: Pick<Episode, "day" | "start">) =>
     .toISOString()
     .replace(".000", "");
 /** Whether a step ended. */
-export const isEnded = (s: Pick<MatterStepNow, "ending">) =>
+export const isEnded = (s: Partial<Pick<MatterStepNow, "ending">>) =>
   s.ending !== undefined;
 /** Whether a step is open: one that can be (`ACTIONABLE`) and has not ended. */
 export const isOpenStep = (s: Pick<MatterStepNow, "ending" | "kind">) =>
   isActionable(s.kind) && !isEnded(s);
+/** The steps that say who a matter is with now: its open ones, or all of them when none can be open. */
+export const currentStepsOf = <
+  S extends Partial<Pick<MatterStepNow, "ending" | "kind">>,
+>(
+  steps: readonly S[]
+): S[] => {
+  const actionable = steps.filter(
+    (s) => s.kind !== undefined && isActionable(s.kind)
+  );
+  return actionable.length > 0
+    ? actionable.filter((s) => !isEnded(s))
+    : [...steps];
+};
 /** Whether a step still waits on his word to end: open, or ended only by a link ("probably", until his word). */
 const isOpenUntilHisWord = (s: MatterStepNow) =>
   isOpenStep(s.ending?.by === "link" ? { ...s, ending: undefined } : s);
@@ -222,7 +238,10 @@ function recordsOf(line: Line, ix: Index) {
   }
   for (const id of observations.keys()) {
     for (const item of ix.byRef.get(id) ?? []) {
-      items.set(item.key, item);
+      // One his lists only lost adds no second step: its observation still stands (case lost-item-of-a-promise).
+      if (isOpenTodoItem(item) || isTickedOrRemoved(item)) {
+        items.set(item.key, item);
+      }
     }
   }
   return {
@@ -273,7 +292,7 @@ export function rolesOf(
   refOf: (ref: string) => string
 ): Pick<MatterReading, "hasOwnOpenStep" | "owedTo" | "waitingOn" | "with"> {
   const openSteps = steps.filter(isOpenStep);
-  const current = steps.some((s) => isActionable(s.kind)) ? openSteps : steps;
+  const current = currentStepsOf(steps);
   const roleOf = (isRole: (s: MatterStepNow) => boolean) =>
     uniq(current.flatMap((s) => (s.with && isRole(s) ? [refOf(s.with)] : [])));
   // A to-do is owed to its person only when that person asked it (its speaker), never to whom his own or his agent's names.
@@ -338,14 +357,15 @@ function stepsOf(
       return {
         at,
         day: localDate(at),
-        ending: isOpenTodoItem({ fields: f })
-          ? undefined
-          : {
+        // One his lists only lost has not ended: he may still owe it (case lost-item-step-stays-open).
+        ending: isTickedOrRemoved({ fields: f })
+          ? {
               at: closedAt ?? at,
               by: "todo_item",
               // Removed without being ticked: dropped; ticked, then cleared from his list: still done.
               ...(f.deleted && !f.completed ? { dropped: true as const } : {}),
-            },
+            }
+          : undefined,
         kind: "todo_item",
         priority: (f.priority as string | null) ?? undefined,
         quote: title,
@@ -450,7 +470,7 @@ export const isOpenAndNotDormant = (
   v: Pick<MatterReading, "lifecycle" | "status">
 ) => isOpenMatter(v) && v.status !== "dormant";
 
-/** A lone unconditional owner promise/to-do always gets a row (owner, 27 Nov 2026); waits require top importance. Conditional promises owe nothing yet (`conditional-promise-no-matter`). */
+/** What makes a lone observation an owner step: any unconditional promise or to-do of his; waits require top importance. It is read, never carded (owner, 22 Dec 2026). Conditional promises owe nothing yet (`conditional-promise-no-matter`). */
 const isOpenKind = (o: StepObservation) =>
   o.modality !== "conditional" &&
   (o.type === "promise" ||

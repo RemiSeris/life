@@ -14,13 +14,14 @@ import {
   isComplaint,
   isTaskLine,
   LedgerEntry,
+  withoutHandedContext,
 } from "../../records/ledger-entry";
 import { Observation, ObservationId } from "../../records/observation";
 import { Supersession } from "../../records/supersession";
 import type { Unit } from "../../records/unit";
-import { withCaughtUpStore } from "../../sources/voice-server/voice-store";
-import type { VoiceTurn } from "../../sources/voice-server/voice-turns";
-import { turnsBetween } from "../../sources/voice-server/voice-turns";
+import { withCaughtUpStore } from "../../voice-server/voice-store";
+import type { VoiceTurn } from "../../voice-server/voice-turns";
+import { turnsBetween } from "../../voice-server/voice-turns";
 import { readCorrections } from "../corrections/corrections";
 import type { Deletions } from "../corrections/deletions";
 import {
@@ -83,6 +84,7 @@ import { PAGE } from "../store/page-cursor";
 import { readIndex } from "../store/read-index";
 import { readUnit, readUnitsFor } from "../units/read-units";
 import { kindOf } from "../units/sources";
+import { readTwinDeletions } from "../units/twin-deletions";
 import { turnsOnUnitDay } from "../units/unit-words";
 import type { Source } from "./feed-page";
 import { feedPage, fileSource, listSource, parseCursor } from "./feed-page";
@@ -374,7 +376,7 @@ function itemOf(
       about: refs([taskRef(a)]),
       happenedAt: a.instruction?.at ?? a.at,
       id,
-      record: a,
+      record: withoutHandedContext(a),
       recordedAt: a.at,
       run,
       // An ask is handed to the agent, not done by Life, and its task's lines are the agent's or Life's chasing: no outcome of their own.
@@ -442,7 +444,7 @@ const goneCitesOf = (lines: string[], ctx: Context) =>
   readGoneObservations(lines.flatMap(citesOf), ctx);
 
 /**
- * The voice units among `units` holding a turn he deleted or cut, by the turns the watcher's store holds in their span
+ * The voice units among `units` holding a turn he deleted or cut, here or in the other recording of that moment, by the turns the watcher's store holds in their span
  * (as `spokenLines` reads their words). A chapter is never read again under a new hash, nor is a day not yet read again.
  */
 async function readUnitsWithDeletedTurns(units: string[], d: Deletions) {
@@ -461,19 +463,23 @@ async function readUnitsWithDeletedTurns(units: string[], d: Deletions) {
   if (voice.length === 0) {
     return [];
   }
-  const isDeletedTurn = (t: VoiceTurn) =>
-    isGone(`${t.jobId}:${t.turnIndex}`, d) ||
-    isCut(`${t.jobId}:${t.turnIndex}`, d);
   try {
-    return await withCaughtUpStore((store) =>
-      voice
-        .filter((u) =>
-          turnsOnUnitDay(turnsBetween(store, u.key, u.start, u.end), u).some(
-            isDeletedTurn
-          )
-        )
-        .map((u) => u.id)
-    );
+    return await withCaughtUpStore((store) => {
+      const held = voice.map((u) => ({
+        id: u.id,
+        turns: turnsOnUnitDay(turnsBetween(store, u.key, u.start, u.end), u),
+      }));
+      const twins = readTwinDeletions(
+        store,
+        held.flatMap((u) => u.turns.map((t) => t.jobId)),
+        d
+      );
+      const isDeletedTurn = (t: VoiceTurn) => {
+        const ref = `${t.jobId}:${t.turnIndex}`;
+        return isGone(ref, d) || isCut(ref, d) || twins.has(ref);
+      };
+      return held.filter((u) => u.turns.some(isDeletedTurn)).map((u) => u.id);
+    });
   } catch {
     // No caught-up store to tell which turns they hold: their quotes may be his deleted words.
     return voice.map((u) => u.id);

@@ -118,6 +118,7 @@ private actor FakeStream: MacLinkStream {
         writes += 1
     }
     func finish() { isFinished = true }
+    func reset() { /* Nothing to tell. */  }
     func read() throws -> Data { reads.isEmpty ? Data() : try reads.removeFirst().get() }
 }
 
@@ -289,6 +290,7 @@ private struct StalledStream: MacLinkStream {
 
     func write(_ data: Data) {}
     func finish() {}
+    func reset() { /* Nothing to tell. */  }
     func read() async -> Data {
         reading.yield()
         return await withUnsafeContinuation { _ in }
@@ -380,37 +382,38 @@ private actor OutageDials {
         recorded.withLock { $0.filter { $0.mac == short }.map(\.name) } == ["maclink.dropped", "maclink.redialed"])
 }
 
-/// The connections a dialer is handed, in order: the first dial fails as one to a Mac that is out of reach, the next
-/// connects.
-private actor FirstDialFails {
+/// The connections a dialer is handed, in order: the first two dials fail as ones to a Mac that is out of reach, the
+/// next connects.
+private actor FirstDialsFail {
     private(set) var count = 0
 
     func next() throws -> any MacLinkConnection {
         count += 1
-        guard count > 1 else { throw URLError(.cannotConnectToHost) }
+        guard count > 2 else { throw URLError(.cannotConnectToHost) }
         return FakeConnection([FakeStream([piece("HTTP/1.1 200 OK\r\n\r\nok")])])
     }
 }
 
-/// A dial that failed is no drop: only a link the Mac dropped makes the next dial a redial, so a Mac that was out of
-/// reach and then answered records nothing.
+/// Failed dials are no drop, so the next is no redial. A run of them is two events: its first, and the dial that ends it.
 @Test(.timeLimit(.minutes(1))) func aFailedDialIsNoRedial() async throws {
     let recorded = Mutex<[String]>([])
     let mac = String(repeating: "ef56", count: 16)
     let short = String(mac.prefix(8))
     let address = try #require(MacLinkAddress(mac: mac, relay: "https://relay.example./"))
     let request = URLRequest(url: URL(string: "http://127.0.0.1:46200/mcp")!)
-    let dials = FirstDialFails()
+    let dials = FirstDialsFail()
     let dialer = MacLinkDialer(
         dial: { _ in try await dials.next() },
         events: { name, fields in recorded.withLock { if fields["mac"] == short { $0.append(name) } } })
-    do {
-        try await dialer.exchange(request, with: address) { _ in
-        } body: { _ in
+    for _ in 1...2 {
+        do {
+            try await dialer.exchange(request, with: address) { _ in
+            } body: { _ in
+            }
+            Issue.record("a dial that failed answered")
+        } catch {
+            #expect((error as? URLError)?.code == .cannotConnectToHost)
         }
-        Issue.record("a dial that failed answered")
-    } catch {
-        #expect((error as? URLError)?.code == .cannotConnectToHost)
     }
     nonisolated(unsafe) var status: Int?  // written by the exchange's callback, read once it has ended
     try await dialer.exchange(request, with: address) {
@@ -418,8 +421,8 @@ private actor FirstDialFails {
     } body: { _ in
     }
     #expect(status == 200)
-    #expect(await dials.count == 2)
-    #expect(recorded.withLock { $0 } == [])
+    #expect(await dials.count == 3)
+    #expect(recorded.withLock { $0 } == ["maclink.dial_failed", "maclink.dial_recovered"])
 }
 
 @Test func pairAttemptRetainsSucceededHalvesAndSkipsSpentCodeProofOnRetry() throws {
@@ -656,4 +659,103 @@ private actor FirstDialFails {
         temporaryDirectory: tempDir
     )
     #expect(unresolved == nil && resolved == groupDir && unbundled == tempDir)
+}
+
+// MARK: Uploads
+
+/// The Mac's side of an upload: it takes `takes` bytes, each write after `pace`, then stalls or refuses, and answers.
+private actor UploadStream: MacLinkStream {
+    enum End { case takesAll, stalls, refuses }
+    private let (takes, pace, end): (Int, Duration, End)
+    private var answer: [Data]
+    private(set) var taken = 0
+    private(set) var isReset = false
+    let began: AsyncStream<Void>.Continuation?
+
+    init(
+        takes: Int = .max, pace: Duration = .zero, end: End = .takesAll, answer: String = "HTTP/1.1 200 OK\r\n\r\nok",
+        began: AsyncStream<Void>.Continuation? = nil
+    ) {
+        (self.takes, self.pace, self.end, self.began) = (takes, pace, end, began)
+        self.answer = [Data(answer.utf8)]
+    }
+
+    func write(_ data: Data) async throws {
+        if pace > .zero { try? await Task.sleep(for: pace) }
+        guard taken + data.count > takes else {
+            taken += data.count
+            return
+        }
+        began?.yield()
+        // iroh's own write never ends on a cancel.
+        if end == .stalls { await withUnsafeContinuation { (_: UnsafeContinuation<Void, Never>) in } }
+        throw Dropped()
+    }
+    func finish() { /* Nothing to end. */  }
+    func reset() { isReset = true }
+    func read() -> Data { answer.isEmpty ? Data() : answer.removeFirst() }
+}
+
+private func upload(
+    _ bytes: Int, over stream: UploadStream, idle: Duration = .seconds(20)
+) async throws -> (status: Int?, body: String, sent: [Int64]) {
+    var request = URLRequest(url: URL(string: "http://127.0.0.1:46200/files")!)
+    request.httpMethod = "POST"
+    request.httpBodyStream = InputStream(data: Data(repeating: 7, count: bytes))
+    request.setValue("\(bytes)", forHTTPHeaderField: "Content-Length")
+    let told = Mutex<(status: Int?, body: String, sent: [Int64])>((nil, "", []))
+    try await MacLinkExchange.run(request, over: stream, idle: idle) {
+        let count = $0
+        told.withLock { $0.sent.append(count) }
+    } response: {
+        let status = $0.statusCode
+        told.withLock { $0.status = status }
+    } body: {
+        let text = String(bytes: $0, encoding: .utf8) ?? ""
+        told.withLock { $0.body += text }
+    }
+    return told.withLock { $0 }
+}
+
+@Test func anUploadTellsEachPieceUntilTheWhole() async throws {
+    let done = try await upload(200_000, over: UploadStream())
+    #expect(done.status == 200 && done.body == "ok")
+    #expect(done.sent.count > 1 && done.sent == done.sent.sorted() && done.sent.last == 200_000)
+}
+
+/// The Mac may refuse before the body is whole: its answer is read, never a lost connection.
+@Test(arguments: [(401, ""), (507, "The Mac’s disk is full.")])
+func aRefusalMidUploadComesBackAsItself(status: Int, words: String) async throws {
+    let stream = UploadStream(takes: 100_000, end: .refuses, answer: "HTTP/1.1 \(status) No\r\n\r\n\(words)")
+    let refused = try await upload(300_000, over: stream)
+    #expect(refused.status == status && refused.body == words)
+    #expect((refused.sent.last ?? 0) < 300_000)
+}
+
+@Test func anUploadThatMovesNothingEndsAndASlowOneDoesNot() async throws {
+    await #expect(throws: URLError(.timedOut)) {
+        try await upload(300_000, over: UploadStream(takes: 100_000, end: .stalls), idle: .milliseconds(200))
+    }
+    // Longer in all than its limit, never idle that long.
+    let slow = UploadStream(pace: .milliseconds(150))
+    #expect(try await upload(500_000, over: slow, idle: .milliseconds(600)).status == 200)
+}
+
+@Test(.timeLimit(.minutes(1))) func anUploadGivenUpOnEndsAtOnceAndTellsTheMac() async throws {
+    let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    try Data(repeating: 7, count: 300_000).write(to: file)
+    defer { try? FileManager.default.removeItem(at: file) }
+    let address = try #require(
+        MacLinkAddress(mac: String(repeating: "ab12", count: 16), relay: "https://relay.example./"))
+    let (stalled, began) = AsyncStream<Void>.makeStream()
+    let stream = UploadStream(takes: 100_000, end: .stalls, began: began)
+    let connection = FakeConnection([stream])
+    let dialer = MacLinkDialer { _ in connection }
+    var request = URLRequest(url: URL(string: "http://127.0.0.1:46200/files")!)
+    request.httpMethod = "POST"
+    let going = Task { [request] in try await dialer.upload(file, as: request, with: address) { _ in /* Unread. */ } }
+    for await _ in stalled { break }
+    going.cancel()
+    await #expect(throws: (any Error).self) { try await going.value }
+    while await !stream.isReset { await Task.yield() }
 }

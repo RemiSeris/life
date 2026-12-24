@@ -9,9 +9,16 @@ interface OpenPiece {
   piece: Piece;
 }
 type LateRows = Map<string, typeof pagePieces.$inferInsert>;
+// Where the labeled pages end when no piece is open, and why the audio after them can't follow the last piece: a page
+// without audio is in no piece, and only its reading told a quiet one from one that couldn't be read or placed.
+export interface PageTrail {
+  breaks: string[];
+  page: number;
+}
 interface PendingLabels {
   late?: LateRows;
   open?: OpenPiece;
+  trail?: PageTrail;
 }
 
 export class PageLabelState {
@@ -20,7 +27,7 @@ export class PageLabelState {
 
   private prune(sourceId: string) {
     const state = this.pending.get(sourceId);
-    if (state && !(state.open || state.late)) {
+    if (state && !(state.open || state.late || state.trail)) {
       this.pending.delete(sourceId);
     }
   }
@@ -42,18 +49,9 @@ export class PageLabelState {
     this.workerChanged(life);
     return this.pending.get(sourceId)?.open?.piece;
   }
-  snapshot(sourceId: string) {
-    return this.pending.get(sourceId)?.open;
-  }
   holdOpen(sourceId: string, open: OpenPiece) {
     this.workerChanged(open.life);
     this.source(sourceId).open = open;
-  }
-  restoreOpen(sourceId: string, open: OpenPiece, life: number) {
-    this.workerChanged(life);
-    if (open.life === life) {
-      this.source(sourceId).open = open;
-    }
   }
   releaseOpen(sourceId: string) {
     const state = this.pending.get(sourceId);
@@ -61,6 +59,13 @@ export class PageLabelState {
       state.open = undefined;
       this.prune(sourceId);
     }
+  }
+  trail(sourceId: string) {
+    return this.pending.get(sourceId)?.trail;
+  }
+  setTrail(sourceId: string, trail: PageTrail | undefined) {
+    this.source(sourceId).trail = trail;
+    this.prune(sourceId);
   }
   completedLate(sourceId: string) {
     return this.pending.get(sourceId)?.late;

@@ -5,6 +5,7 @@ export {
   archiveFile,
   assertEmptyArchive,
   lastArchiveCheck,
+  OccupiedError,
   readArchiveCounts,
   readLiveRanges,
   readReferencedAudioKeys,
@@ -109,7 +110,6 @@ export {
 export {
   changePage,
   conversationsByIds,
-  feedMacRows,
   feedOwner,
   feedTurns,
   holdersAroundInstants,
@@ -133,8 +133,9 @@ export {
   upsert,
 } from "./grouping";
 export {
-  latestHeartbeat,
   latestHeartbeatPerPhone,
+  latestHeartbeats,
+  pendantHeartbeat,
   pendantRecording,
   pendantRecords,
   refreshOwnerTimeZone,
@@ -282,7 +283,10 @@ export {
   clearHeyLifeTokens,
   deleteStartToken,
   dropHeyLifeToken,
+  closeHeyLifeAsk,
   followUpPendingOf,
+  HEY_LIFE_LONGEST_LISTENING_MS,
+  hasNewerAsk,
   heyLifeJoinsUntilOf,
   heyLifeNow,
   keepHeyLifeState,
@@ -307,17 +311,13 @@ export {
   addQuietRange,
   dictationRanges,
   heldBack,
-  macRow,
   quietForTurns,
   quietIn,
+  quietOf,
   quietRangeInput,
   quietRangesByIds,
   quietView,
   touchesQuiet,
-  writeApplyMacEvent,
-  writeBlockMac,
-  writeSettleMac,
-  writeStoreMacHeard,
 } from "./quiet-ranges";
 export {
   type ExcerptJobMeta,
@@ -387,6 +387,7 @@ export {
   readTurn,
   RECENT_TURNS,
   storedTranscript,
+  ownRecorderJobs,
   turnsIn,
 } from "./transcript-rows";
 export {

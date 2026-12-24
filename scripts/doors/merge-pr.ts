@@ -4,7 +4,7 @@ import { git as runGitProc } from "@life/server/src/core/git";
 
 import policy from "../../.work-on-code.json" with { type: "json" };
 import { checkBaselinesMerge } from "../gates/baselines";
-import { readChangedPaths } from "../gates/check-scope";
+import { canRaiseBaselines, readChangedPaths } from "../gates/check-scope";
 import { hasPublicationProof } from "../gates/check-trees";
 import type { RetiringEntry } from "../gates/retiring";
 import {
@@ -14,10 +14,12 @@ import {
   runGitGrep,
 } from "../gates/retiring";
 import { execSyncResult } from "../shared/script-cli";
+import { creditLinesOf, readCommitAuthors } from "./commit-credits";
 import {
   baseFetchOf,
   blockersOf,
   execGhWithRetry,
+  fetchPastRefRace,
   findUntickedCheckboxes,
   focusedReviewSectionOf,
   isBaseInHead,
@@ -335,6 +337,8 @@ export interface MergeTarget extends Pick<
   "baseRefName" | "headRefOid" | "title"
 > {
   admittedBaseOid: string;
+  /** A line for each commit author but the PR's opener (`creditLinesOf`). */
+  credits?: string[];
   cwd?: string;
   expectedTree: string;
   label: string;
@@ -423,7 +427,9 @@ const fetchRemoteBase = (
   cwd: string,
   baseRef: string
 ): string | { oid: string } => {
-  const f = runGitProc(cwd, baseFetchOf(baseRef).slice(1));
+  const f = fetchPastRefRace(() =>
+    runGitProc(cwd, baseFetchOf(baseRef).slice(1))
+  );
   if (f.exitCode !== 0) {
     const err = f.stderr.toString().trim();
     return `failed to fetch origin/${baseRef} after merge: ${err.length > 0 ? err : String(f.exitCode)}`;
@@ -499,6 +505,7 @@ export const mergeArgs = (t: MergeTarget): string[] => {
         ...(t.proof === undefined || t.proof === ""
           ? []
           : [`Shown-outcome: #${t.number} Focused review`]),
+        ...(t.credits ?? []),
       ].join("\n")}`,
     ].flatMap((x: string): string[] => ["-f", x]),
   ];
@@ -652,8 +659,9 @@ const checkRetiringForMerge = (
 const main = (): void => {
   const { checkOnly, ignoreBase, pr } = parseMergeArgs();
   const prFields =
-    "baseRefName,body,closingIssuesReferences,headRefOid,mergeable,number,title,url";
+    "author,baseRefName,body,closingIssuesReferences,headRefOid,mergeable,number,title,url";
   const data = JSON.parse(gh("pr", "view", pr, "--json", prFields)) as {
+    author?: { login?: string };
     baseRefName?: string;
     body?: string;
     closingIssuesReferences?: { number: number }[];
@@ -709,11 +717,7 @@ const main = (): void => {
     const retiring = checkRetiringForMerge(baseOid, tree, readIssue);
     errors.push(...retiring.errors);
     retiringIssues = retiring.issues;
-    if (
-      files.some(
-        (f) => f.startsWith("scripts/gates/") || f.includes("baseline")
-      )
-    ) {
+    if (canRaiseBaselines(files)) {
       errors.push(...checkBaselinesMerge(baseOid, tree));
     }
   } catch (error) {
@@ -757,6 +761,10 @@ const main = (): void => {
     }
     return;
   }
+  const credits = creditLinesOf(
+    readCommitAuthors(data.number, repository),
+    data.author?.login ?? ""
+  );
   const refApi = `repos/${repository}/git/ref/heads/${baseRefName}`;
   const currentBase = gh("api", refApi, "--jq", ".object.sha")
     .trim()
@@ -772,6 +780,7 @@ const main = (): void => {
   mergePullRequest({
     admittedBaseOid: baseOid,
     baseRefName,
+    credits,
     expectedTree: mergedTree,
     headRefOid: data.headRefOid,
     label: data.url ?? pr,

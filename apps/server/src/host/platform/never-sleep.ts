@@ -1,6 +1,6 @@
 // Never sleep (`host.neverSleep`): the host stays awake with its lid closed so the phone always reaches Life. The watcher
 // owns it (Life's supervised child, restarted on a crash; it stops with Life, so his Quit lifts Life's own hold first):
-// each minute it matches the OS to the setting, and lifts it on a low battery or a hot machine. Each platform's `power` does the OS part (`power-mac.ts`, `windows/power-windows.ts`).
+// each minute it matches the OS to the setting, and lifts it on a low battery or a hot machine. Each platform's `power` does the OS part (`power-mac.ts`, `platform/power-windows.ts`).
 
 import { join } from "node:path";
 
@@ -53,6 +53,8 @@ interface Kept {
 }
 const KEPT_FILE = () => join(LIFE_STATE_DIR, "never-sleep.json");
 const readKept = (): Kept => readJson<Kept>(KEPT_FILE()) ?? { held: false };
+/** Whether the hold in place, if any, is Life's own. */
+export const isHeldByLife = () => readKept().held;
 const keep = (kept: Kept) => writeJson(KEPT_FILE(), kept);
 
 /**
@@ -73,13 +75,21 @@ export async function reconcileNeverSleep(
 ) {
   const now = await power.read();
   const state = neverSleepOf(isNeverSleepWanted(), now);
-  if (!now.isGranted) {
-    return state;
-  }
   const kept = readKept();
-  if (isLeftAsleepOf(kept.idleAtSleep, now.idleSeconds)) {
+  const isLeftAsleep = isLeftAsleepOf(kept.idleAtSleep, now.idleSeconds);
+  // Wanted without the admin rule: on power, an open Mac at least never sleeps by itself.
+  power.stayAwake(
+    state === "needsGrant" && now.isOnBattery === false && !isLeftAsleep
+  );
+  if (isLeftAsleep) {
     // Each untouched tick keeps its own reading: his input anywhere after it reads lower at the next tick.
     keep({ ...kept, idleAtSleep: now.idleSeconds ?? undefined });
+    return state;
+  }
+  if (!now.isGranted) {
+    if (kept.idleAtSleep !== undefined) {
+      keep({ held: kept.held });
+    }
     return state;
   }
   if (state === "on") {

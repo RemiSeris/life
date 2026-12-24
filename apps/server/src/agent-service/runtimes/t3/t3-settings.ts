@@ -8,7 +8,7 @@ import {
   ModelSelection,
 } from "../../../core/model-selection";
 import { writePrivate } from "../../../core/secret";
-import { READS_THREAD } from "../send-guard";
+import { MAIN_THREAD, READS_THREAD } from "../send-guard";
 
 // The settings Life holds in the embedded T3 server's own settings file (`<base>/userdata/settings.json`, T3's server settings file,
 // `apps/server/src/config.ts` at the pin): each upstream feature that would start work without a turn Life authorized,
@@ -19,8 +19,11 @@ import { READS_THREAD } from "../send-guard";
 // catalog): Life writes none of them; he turns instances on or off, signs in and updates from setup's Agents page
 // (`t3-provider-setup.ts`), through T3's own calls.
 
-/** Thread id prefix of Life's main-session threads: the only threads T3 predicts prompt suggestions for (patch 0010). */
-export const MAIN_THREAD = "life-main-";
+/**
+ * How long T3 keeps the main session's idle provider session loaded after a turn, so his next words start none (T3's
+ * own default is 2 minutes). The one number of its kind: change it here (`.claude/rules/agent-service.md`).
+ */
+export const MAIN_SESSION_READY_MS = 20 * 60_000;
 
 /** Each key Life sets, and why. */
 export const T3_SETTINGS_LIFE_HOLDS = {
@@ -45,6 +48,8 @@ export const T3_SETTINGS_LIFE_HOLDS = {
   hostArmedMcpServers: ["agent_service", "life_connector"],
   // Prevent Claude's resume_return AskUserQuestion dialog (which Life does not answer) while leaving native auto-compaction intact.
   idleCompaction: "off",
+  // Life's T3 patch 0017: the main session's threads alone; every other thread keeps T3's 2 minutes.
+  idleTimeoutMsOnThreads: { [MAIN_THREAD]: MAIN_SESSION_READY_MS },
   // Hold an OS sleep inhibitor while any run is active (upstream default; explicitly held).
   keepAwakeWhileAgentsWork: true,
   // Predict the owner's next prompt on main-session threads only (line 1616; scoped by Life's T3 patch 0010).
@@ -52,12 +57,20 @@ export const T3_SETTINGS_LIFE_HOLDS = {
   promptSuggestionsOnThreads: [MAIN_THREAD],
   // No workflow runs (line 1610).
   workflowsEnabled: false,
-  // Life's T3 patch 0006: no hook or plugin of his own Claude Code, Codex or Pi home runs in an agent's session; his
-  // instruction files, skills and MCP servers stay (the owner's rulings of 17 Dec 2026 for Codex, 18 Dec for Claude).
-  personalHooksAndPlugins: false,
+  // Life's T3 patch 0006 and the server's `CODEX_HOME`: agents start fresh, with only what Life gives them (the owner's ruling of 23 Dec
+  // 2026). Nothing of his own setup loads: instruction files, skills, plugins, hooks, MCP servers, apps and connectors;
+  // Codex runs in Life's own home, and Pi on his Pi sign-in and model list with its flags keeping the rest out.
+  personalConfig: false,
   // Life's T3 patch 0006: a `reads` turn's thread runs with Codex's hosted web search off: its open-page fetch would let
   // work a stranger's words started send what it read to any address (Claude's reads turn refuses its WebSearch too).
   hostedWebSearchOffThreads: [READS_THREAD],
+  // Life's T3 patch 0006: the main session's Claude threads start without tools it has no use for, about a third of
+  // their descriptions (the owner's ask of 23 Dec 2026): a claude.ai page the send guard refuses on every thread anyway,
+  // a scripted workflow is a worker's, and a wakeup dies with the turn (`change_reminder` and a Matter's waits do that
+  // job). A worker keeps its own list.
+  claudeDisallowedToolsOnThreads: {
+    [MAIN_THREAD]: ["Artifact", "Workflow", "ScheduleWakeup", "ReportFindings"],
+  },
 } as const;
 
 /** What the server stored: any object; anything else is replaced whole. */
@@ -78,7 +91,7 @@ export interface T3LifeSettings {
 
 /**
  * The keys a project's override never sets: Life's holds and its MCP servers (T3's `mcpServers` is project-scoped:
- * an override could switch Life's bridges off). T3 reads `toolHooks` from the server's settings alone.
+ * an override could switch Life's tool doors off). T3 reads `toolHooks` from the server's settings alone.
  */
 const PROJECT_HELD_KEYS = new Set([
   ...Object.keys(T3_SETTINGS_LIFE_HOLDS),
@@ -113,7 +126,7 @@ const projectOverridesOf = (overrides: unknown): unknown => {
   );
 };
 
-/** Personal agent MCP server names Life switches off inside its embedded T3 (its own `life_connector` + `agent_service` bridges already serve Life over loopback; a remote personal `life` entry stalls Codex resume by ~5 s). */
+/** Personal agent MCP server names Life switches off inside its embedded T3 (its own `life_connector` + `agent_service` doors already serve Life over loopback; a remote personal `life` entry stalls Codex resume by ~5 s). */
 const DISABLED_AGENT_MCP_SERVERS = ["life"] as const;
 
 const disabledAgentMcpServersOf = (stored: unknown): string[] => {

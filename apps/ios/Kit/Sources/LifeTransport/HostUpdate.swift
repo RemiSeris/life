@@ -6,7 +6,7 @@ public struct HostUpdate: Decodable, Sendable, Equatable {
         case current, available, desktop, downloading, waiting, installing, checking, updated, rolledBack, failed,
             manual
     }
-    public enum Platform: String, Decodable, Sendable { case mac, windows }
+    public enum Platform: String, Codable, Sendable { case mac, windows }
 
     public struct Progress: Codable, Sendable, Equatable {
         public enum Unit: String, Codable, Sendable { case bytes, steps }
@@ -41,8 +41,6 @@ public struct HostUpdate: Decodable, Sendable, Equatable {
     public let reason: String?
     public let requiredBytes: Int64?
     public let dataState: String?
-    public let targetProtocolRange: String?
-    public let targetPhoneProtocolRange: String?
     public let capabilities: [String]?
     public let lastCheckedAt: Int64?
     private let offerId: String?

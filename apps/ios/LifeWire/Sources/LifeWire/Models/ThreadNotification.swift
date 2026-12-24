@@ -1,4 +1,5 @@
 import Foundation
+import Wire
 
 /// A spoken/thread notification rewritten locally on the phone from an authenticated
 /// `read_life_conversation(pushId:)` response. Zero owner text ever leaves through APNs or the push relay.
@@ -8,24 +9,48 @@ public struct ThreadNotification: Sendable, Equatable {
     public static let endedCategory = "life.thread.ended"
     public static let reply = "life.thread.reply"
     public static let stop = "life.thread.stop"
+    /// A reminder's ring: Done, Later and Reply.
+    public static let reminderCategory = "life.reminder"
+    public static let done = "life.reminder.done"
+    public static let later = "life.reminder.later"
+    /// Where the service extension keeps the ring a notification shows (JSON), so its Done answers that ring and no other.
+    public static let reminderKey = "reminder"
     /// Fixed identifier and routing payload for the instant local "On it." wake notification, shared with
     /// `NotificationService` so a real `thread.*` APNs push clears it even while the phone is locked.
     public static let localWakeId = "life.hey-life.local"
     public static let localWakeUserInfo: [String: String] = ["kind": "thread.heard"]
     public enum Action: Sendable, Equatable {
-        case reply(String)
+        /// His typed words; `about`, the reminder they answer, for when its entry can't be read.
+        case reply(String, about: String? = nil)
         case stop
+        case reminder(ReminderAnswer)
+    }
+
+    /// The ring kept on a reminder's notification, else nil.
+    public static func reminder(in userInfo: [AnyHashable: Any]) -> ThreadWireEntry.Reminder? {
+        guard let text = userInfo[reminderKey] as? String else { return nil }
+        do {
+            return try JSONDecoder.json().decode(ThreadWireEntry.Reminder.self, from: Data(text.utf8))
+        } catch {
+            return nil
+        }
     }
 
     public static func replyScreen(for entry: ThreadWireEntry) -> MainSessionScreen {
+        let result = entry.answer?.wordsOrNil ?? entry.error?.wordsOrNil ?? entry.handed.first?.title
+        return MainSessionScreen(tab: "thread", title: replyTitle(entry: entry.id, words: entry.words, result: result))
+    }
+
+    /// Names the entry his words reply to, from its notification or its Reply button.
+    public static func replyTitle(entry: Int, words: String?, result: String?) -> String {
         // The screen title is context, separate from his words. Leave room for both sides in 500 UTF-16 units.
         func excerpt(_ text: String) -> String {
             String(decoding: text.utf16.prefix(220), as: UTF16.self)
         }
-        let question = entry.words?.wordsOrNil.map { "Ask: " + excerpt($0) }
-        let result = entry.answer?.wordsOrNil ?? entry.error?.wordsOrNil ?? entry.handed.first?.title
-        let context = [question, result.map { "Life: " + excerpt($0) }].compactMap { $0 }.joined(separator: " · ")
-        return MainSessionScreen(tab: "thread", title: "Reply to #\(entry.id) · \(context)")
+        let question = words?.wordsOrNil.map { "Ask: " + excerpt($0) }
+        let context = [question, result?.wordsOrNil.map { "Life: " + excerpt($0) }].compactMap { $0 }.joined(
+            separator: " · ")
+        return "Reply to #\(entry) · \(context)"
     }
 
     /// Where the service extension stores the matched `thread_entry.id` for immediate reveal on tap.
@@ -37,6 +62,8 @@ public struct ThreadNotification: Sendable, Equatable {
     public let entryId: Int
     public let title: String
     public let body: String
+    /// The ring it shows, as `reminder(in:)` reads it back; nil for anything but a reminder.
+    public var reminder: String?
 
     /// Builds a private local preview for `kind` (`thread.heard`, `thread.answered`, `thread.failed`)
     /// from the authenticated `ThreadRead` returned for `pushId`. Returns `nil` when no matching entry exists.
@@ -48,6 +75,21 @@ public struct ThreadNotification: Sendable, Equatable {
         guard let entry = matched else { return nil }
         let sharedReply: ThreadWireEntry? = entry.replyEntry.flatMap { id in read.entries.first { $0.id == id } }
         let failedTitle: String = "Life couldn’t do what you asked"
+
+        if let reminder = entry.reminder {
+            let said = entry.answer ?? ""
+            let rest = said.hasPrefix(reminder.title) ? String(said.dropFirst(reminder.title.count)) : said
+            let encoded: String?
+            do {
+                encoded = String(bytes: try JSONEncoder().encode(reminder), encoding: .utf8)
+            } catch {
+                encoded = nil
+            }
+            return Self(
+                kind: "thread.answered", entryId: entry.id, title: reminder.title,
+                body: clipped(plainPreview(of: rest), to: previewLimit),
+                reminder: encoded)
+        }
 
         // Direct answer or own error always takes precedence over a shared steered reply.
         if let answer = entry.answer?.wordsOrNil {

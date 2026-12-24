@@ -40,7 +40,11 @@ export async function readCallsToday(prompts: string[]) {
 // --- runs ----------------------------------------------------------------------------------------------------------
 
 /** The processing runs: one launchd start that runs several steps (`memory.backfill`: past runs still in the log). */
-export const PROCESSING_RUNS = new Set(["memory.nightly", "memory.backfill"]);
+export const PROCESSING_RUNS = new Set([
+  "memory.nightly",
+  "memory.day",
+  "memory.backfill",
+]);
 /** The steps a processing run runs, in their order (the night alone maps repos and judges closeness). */
 export const STEPS = [
   "memory.repos",
@@ -186,7 +190,7 @@ export function useText(u: Use | null) {
 
 /**
  * What the runs started since `since` spent, oldest first, in words: a line per run, a processing run's steps each under it
- * (every row, no cap). `night` is the run whose quota ends at the reading just made for the email.
+ * (every row, no cap), the day's passes together on one line. `night` is the run whose quota ends at the reading just made for the email.
  */
 export function spendLines(
   recent: Run[],
@@ -197,8 +201,17 @@ export function spendLines(
     .filter((r) => (r.startedAt ?? "") >= since && r.use)
     .toSorted((a, b) => (a.startedAt ?? "").localeCompare(b.startedAt ?? ""));
   const name = (r: Run) => r.step.replace("memory.", "");
-  return used.flatMap((r) =>
-    r.processingRun
+  const passes = used.filter((r) => r.step === "memory.day");
+  const inPasses = passes
+    .flatMap((r) => r.use ?? [])
+    .reduce<Calls>(addCalls, NO_CALLS);
+  return used.flatMap((r) => {
+    if (r === passes[0]) {
+      return [
+        `Model use, ${passes.length} ${passes.length === 1 ? "pass" : "passes"} through the day: ${useText({ ...inPasses, quota: null })}`,
+      ];
+    }
+    return r.processingRun || r.step === "memory.day"
       ? []
       : [
           r.id === night.id && r.use
@@ -207,8 +220,8 @@ export function spendLines(
           ...used
             .filter((c) => c.processingRun === r.id)
             .map((c) => `  ${name(c)}: ${useText(c.use ?? null)}`),
-        ]
-  );
+        ];
+  });
 }
 
 /**
@@ -409,6 +422,12 @@ export const runEvents = (name: string, dir = LOG_DIR) => [
   ...logEvents<LogEvent>(name, "model.run", dir),
 ];
 
+/** What the model calls of `run`, going on or just ended, spent so far. */
+export async function readCallsOfRun(run: string): Promise<Calls> {
+  const events = (await logDays()).slice(0, 2).flatMap((n) => runEvents(n));
+  return modelCallsOf(events).get(run) ?? NO_CALLS;
+}
+
 /** Newest first; a run without a start (an old error) sorts by its end. */
 const keyOf = (r: Run) => r.startedAt ?? r.endedAt ?? "";
 const newestFirst = (a: Run, b: Run) =>
@@ -493,7 +512,7 @@ const NEWLINE = 10;
  * A file's lines from its end, newest first, read back a block at a time, each with the byte after its newline
  * (`end`, a page's cursor); only those ending by `stop` when given. A torn last line (no newline yet) is left out.
  */
-function* linesFromEnd(path: string, stop: number | null = null) {
+export function* linesFromEnd(path: string, stop: number | null = null) {
   let fd: number;
   try {
     fd = openSync(path, "r");

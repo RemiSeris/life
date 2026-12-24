@@ -16,13 +16,13 @@ import { proto, whatsappFixture } from "../../test-data/store-fixtures";
 import { openWhatsapp } from "../archive/archive-store";
 import {
   archiveCheckpointPath,
-  incomingArchived,
   readArchivedMessageAt,
 } from "../archive/archived";
 import { BRIDGES } from "../matrix/matrix-homeserver";
 import { toAppleS } from "../shared/normalize";
 import { phoneCallOf, readEndedWhatsappCalls, readWhatsapp } from "./whatsapp";
 import {
+  incomingWhatsapp,
   whatsappEventOf,
   whatsappGhostOf,
   whatsappHandleOf,
@@ -368,9 +368,9 @@ test("incoming: an edit or a delete is a later row of the same message, never a 
   add(2, "S2", 0, "on my way");
   copyWhatsapp(source, dir, now + 5000);
   const ids = readIn(dir, source, new Date(now - HOUR)).map((e) => e.id);
-  const fresh = incomingArchived("whatsapp", "id", 1, dir);
+  const fresh = incomingWhatsapp(1, dir);
   expect(fresh.rows.map((r) => r.id).sort()).toEqual(ids.sort());
-  expect(incomingArchived("whatsapp", "id", fresh.end, dir).rows).toEqual([]);
+  expect(incomingWhatsapp(fresh.end, dir).rows).toEqual([]);
 });
 
 test("an archived source range excludes its end instant", () => {
@@ -646,8 +646,14 @@ test("a message id of Life's is the bridge's one message of that chat ending in 
   expect(
     whatsappEventOf(kit, `whatsapp:${kit}/AAA1`, join(bridges, "nowhere"))
   ).toBeUndefined();
-  // What the bridge sent comes back as the id the Mac app will give it.
-  expect(whatsappIdOf(kit, "$two", bridges)).toBe(`whatsapp:${kit}/BBB2`);
+  // whatsapp-sent-id-names-the-lid-chat: a chat drafted by its phone whose room the bridge keeps by `@lid`: the sent
+  // message's id is the one the archive files it under, or his phone draws it twice.
+  expect(whatsappIdOf(kit, "$two", bridges)).toBe("whatsapp:900@lid/BBB2");
+  // And a reply, a reaction or an unsend on that id finds its message; another chat's `@lid` never does.
+  expect(whatsappEventOf(kit, "whatsapp:900@lid/BBB2", bridges)).toBe("$two");
+  expect(
+    whatsappEventOf(kit, "whatsapp:901@lid/AAA1", bridges)
+  ).toBeUndefined();
   expect(whatsappIdOf(kit, "$unknown", bridges)).toBe("$unknown");
 });
 

@@ -1,16 +1,21 @@
 import { execSyncResult } from "../shared/script-cli";
+import type { Zone } from "./folder-order";
+import {
+  HOST_ZONES,
+  hostZones,
+  MEMORY_ZONES,
+  memoryZones,
+} from "./folder-order";
 
 // Zone order matters: narrow exceptions precede their containing layer.
 const WHITESPACE = /\s+/u;
 const words = (text: string): string[] => (text ? text.split(WHITESPACE) : []);
-const MEMORY_BASE = words(
-  "core-pure core-clock core-io models sources todo-list payments records wire memory-store memory-corrections memory-time memory-identity memory-asks memory-refs memory-runs"
-);
-const AGENT_SERVICE_BASE = words(
-  `core-pure core-clock core-io models sources todo-list payments memory-store memory-corrections memory-time memory-identity memory-asks memory-refs memory-runs memory-units
-memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters
-memory-allow-matters memory-owner-requests memory-allow-owner-requests memory-reads memory-entry personal records events agent-service-reads runtime-contract agent-service-store-writes wake-rule`
-);
+const AGENT_SERVICE_BASE = [
+  ...MEMORY_ZONES,
+  ...words(
+    "core-pure core-clock core-io models voice-server phone-push sources todo-list payments personal records events agent-service-reads runtime-contract agent-service-store-writes wake-rule"
+  ),
+];
 const AGENT_SERVICE_WITH_RUNTIMES: string[] = [
   ...AGENT_SERVICE_BASE,
   "agent-service-runtimes",
@@ -23,20 +28,6 @@ const AGENT_SERVICE_WITH_ASSIGNMENTS: string[] = [
   ...AGENT_SERVICE_WITH_OWNER_REQUESTS,
   "agent-service-assignments",
 ];
-const HOST_BASE = words(
-  `core-pure core-clock core-io models sources todo-list payments memory-store memory-corrections memory-time memory-identity memory-asks memory-refs memory-runs memory-units memory-index
-memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters
-memory-allow-matters memory-owner-requests memory-allow-owner-requests memory-reads memory-entry personal records events agent-service-reads wire push-relay host-settings host-design host-watcher host-processes
-host-owner-requests host-platform host-setup host-agents host-status host-acts host-search host-integrations host-connector`
-);
-const HOST_FULL: string[] = [
-  ...HOST_BASE,
-  ...words(
-    "host-night host-messaging host-outputs host-backups host-matters host-entry host-http"
-  ),
-];
-type Zone = [name: string, patterns: string[], allow: string[]];
-
 // The only boundary definition. Regenerate with bun scripts/gen/fallowrc.ts.
 const zones: Zone[] = [
   [
@@ -53,7 +44,7 @@ apps/server/src/core/file-lines.ts apps/server/src/core/file-read-cache.ts apps/
 apps/server/src/core/git.ts apps/server/src/core/gog.ts apps/server/src/core/hash.ts apps/server/src/core/helper-environment.ts apps/server/src/core/imessage-automation.ts
 apps/server/src/core/jsonl.ts apps/server/src/core/lock.ts apps/server/src/core/log.ts apps/server/src/core/outputs.ts apps/server/src/core/paths.ts apps/server/src/core/pinned.ts
 apps/server/src/core/platform.ts apps/server/src/core/proc.ts apps/server/src/core/process-start.ts apps/server/src/core/push-id.ts apps/server/src/core/replay.ts apps/server/src/core/secret.ts apps/server/src/core/settings.ts
-apps/server/src/core/sqlite.ts apps/server/src/core/trace.ts`
+apps/server/src/core/sqlite.ts apps/server/src/core/trace.ts apps/server/src/core/windows-powershell.ts`
     ),
     words("core-clock core-pure"),
   ],
@@ -69,15 +60,44 @@ apps/server/src/core/sqlite.ts apps/server/src/core/trace.ts`
     words("core-pure core-clock core-io"),
   ],
   ["push-relay", words("apps/push-relay/**"), words("")],
+  // The voice server's one door into models/ (the owner's decision of 22 Dec 2026).
+  [
+    "voice-model-call",
+    words("apps/server/src/models/voice-model-call*.ts"),
+    words("core-pure core-clock core-io models"),
+  ],
   [
     "models",
     words("apps/server/src/models/**"),
     words("core-pure core-clock core-io records wire"),
   ],
   [
+    "voice-server-tests",
+    words("apps/server/src/voice-server/**/*.test.ts"),
+    words(
+      "core-pure core-clock core-io records wire push-relay voice-server voice-server-db sources"
+    ),
+  ],
+  // The voice store's database: a file outside `voice-server/` holds a `Store`, which runs no SQL.
+  [
+    "voice-server-db",
+    words("apps/server/src/voice-server/voice-store-db.ts"),
+    words(""),
+  ],
+  [
+    "voice-server",
+    words("apps/server/src/voice-server/**"),
+    words("core-pure core-clock core-io records wire voice-server-db"),
+  ],
+  [
+    "phone-push",
+    words("apps/server/src/phone-push/**"),
+    words("core-pure core-clock core-io records wire push-relay voice-server"),
+  ],
+  [
     "sources",
     words("apps/server/src/sources/**"),
-    words("core-pure core-clock core-io records wire push-relay"),
+    words("core-pure core-clock core-io records wire voice-server"),
   ],
   [
     "todo-list",
@@ -89,347 +109,38 @@ apps/server/src/core/sqlite.ts apps/server/src/core/trace.ts`
     words("apps/server/src/payments/**"),
     words("core-pure core-clock core-io records wire"),
   ],
-  [
-    "memory-tests",
-    words("apps/server/src/memory/**/*.test.ts"),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        `memory-units memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies
-memory-matters memory-allow-matters memory-owner-requests memory-allow-owner-requests memory-reads memory-entry`
-      ),
-    ],
-  ],
-  [
-    "memory-allow-ledger",
-    words("apps/server/src/memory/ledger/instructions.ts"),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        "memory-units memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters memory-allow-matters memory-owner-requests memory-allow-owner-requests"
-      ),
-    ],
-  ],
-  [
-    "memory-allow-matters",
-    words(
-      "apps/server/src/memory/matters/matter-list.ts apps/server/src/memory/matters/matter-reread.ts"
-    ),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        "memory-units memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters memory-allow-matters memory-owner-requests memory-allow-owner-requests memory-reads"
-      ),
-    ],
-  ],
-  [
-    "memory-allow-owner-requests",
-    words(
-      `apps/server/src/memory/owner-requests/submit-owner-request.ts apps/server/src/memory/owner-requests/owner-request-context.ts apps/server/src/memory/owner-requests/owner-request-poll-slices.ts
-apps/server/src/memory/owner-requests/owner-request-quotes.ts apps/server/src/memory/owner-requests/owner-request-model.ts apps/server/src/memory/owner-requests/requests-for-owner.ts`
-    ),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        "memory-units memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters memory-allow-matters memory-owner-requests memory-allow-owner-requests memory-reads"
-      ),
-    ],
-  ],
-  [
-    "memory-entry",
-    words(
-      "apps/server/src/memory/historical-collection.ts apps/server/src/memory/corrections/delete-from-memory.ts apps/server/src/memory/corrections/deletion-targets.ts apps/server/src/memory/store/derived-stores.ts"
-    ),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        "memory-units memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters memory-allow-matters memory-owner-requests memory-allow-owner-requests memory-reads"
-      ),
-    ],
-  ],
-  [
-    "memory-store",
-    words("apps/server/src/memory/store/**"),
-    words(
-      "core-pure core-clock core-io models sources todo-list payments records wire"
-    ),
-  ],
-  [
-    "memory-corrections",
-    words("apps/server/src/memory/corrections/**"),
-    words(
-      "core-pure core-clock core-io models sources todo-list payments records wire memory-store"
-    ),
-  ],
-  [
-    "memory-time",
-    words("apps/server/src/memory/time/**"),
-    words(
-      "core-pure core-clock core-io models sources todo-list payments records wire memory-store memory-corrections"
-    ),
-  ],
-  [
-    "memory-identity",
-    words("apps/server/src/memory/identity/**"),
-    words(
-      "core-pure core-clock core-io models sources todo-list payments records wire memory-store memory-corrections memory-time"
-    ),
-  ],
-  [
-    "memory-asks",
-    words("apps/server/src/memory/asks/**"),
-    words(
-      "core-pure core-clock core-io models sources todo-list payments records wire memory-store memory-corrections memory-time memory-identity"
-    ),
-  ],
-  [
-    "memory-refs",
-    words("apps/server/src/memory/refs/**"),
-    words(
-      "core-pure core-clock core-io models sources todo-list payments records wire memory-store memory-corrections memory-time memory-identity memory-asks"
-    ),
-  ],
-  [
-    "memory-runs",
-    words("apps/server/src/memory/runs/**"),
-    words(
-      "core-pure core-clock core-io models sources todo-list payments records wire memory-store memory-corrections memory-time memory-identity memory-asks memory-refs"
-    ),
-  ],
-  ["memory-units", words("apps/server/src/memory/units/**"), MEMORY_BASE],
-  [
-    "memory-index",
-    words("apps/server/src/memory/index/**"),
-    [...MEMORY_BASE, "memory-units"],
-  ],
-  [
-    "memory-people",
-    words("apps/server/src/memory/people/**"),
-    [...MEMORY_BASE, ...words("memory-units memory-index")],
-  ],
-  [
-    "memory-episodes",
-    words("apps/server/src/memory/episodes/**"),
-    [...MEMORY_BASE, ...words("memory-units memory-index memory-people")],
-  ],
-  [
-    "memory-observations",
-    words("apps/server/src/memory/observations/**"),
-    [
-      ...MEMORY_BASE,
-      ...words("memory-units memory-index memory-people memory-episodes"),
-    ],
-  ],
-  [
-    "memory-ledger",
-    words("apps/server/src/memory/ledger/**"),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        "memory-units memory-index memory-people memory-episodes memory-observations memory-allow-ledger"
-      ),
-    ],
-  ],
-  [
-    "memory-pages",
-    words("apps/server/src/memory/pages/**"),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        "memory-units memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger"
-      ),
-    ],
-  ],
-  [
-    "memory-intake",
-    words("apps/server/src/memory/intake/**"),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        "memory-units memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages"
-      ),
-    ],
-  ],
-  [
-    "memory-communication-styles",
-    words("apps/server/src/memory/communication-styles/**"),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        "memory-units memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake"
-      ),
-    ],
-  ],
-  [
-    "memory-appointments",
-    words("apps/server/src/memory/appointments/**"),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        "memory-units memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles"
-      ),
-    ],
-  ],
-  [
-    "memory-search",
-    words("apps/server/src/memory/search/**"),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        "memory-units memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments"
-      ),
-    ],
-  ],
-  [
-    "memory-replies",
-    words("apps/server/src/memory/replies/**"),
-    words("core-pure records"),
-  ],
-  [
-    "memory-matters",
-    words("apps/server/src/memory/matters/**"),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        "memory-units memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-allow-matters"
-      ),
-    ],
-  ],
-  [
-    "memory-owner-requests",
-    words("apps/server/src/memory/owner-requests/**"),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        "memory-units memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters memory-allow-matters memory-allow-owner-requests"
-      ),
-    ],
-  ],
-  [
-    "memory-reads",
-    words("apps/server/src/memory/reads/**"),
-    [
-      ...MEMORY_BASE,
-      ...words(
-        "memory-units memory-index memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters memory-allow-matters memory-owner-requests memory-allow-owner-requests"
-      ),
-    ],
-  ],
+  ...memoryZones(),
   [
     "personal",
     words("apps/server/src/personal/**"),
-    words(
-      `core-pure core-clock core-io models sources todo-list payments memory-store memory-corrections memory-time memory-identity memory-asks memory-refs memory-runs memory-units memory-index
-memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters
-memory-allow-matters memory-owner-requests memory-allow-owner-requests memory-reads memory-entry records wire`
-    ),
+    [
+      ...MEMORY_ZONES,
+      ...words(
+        "core-pure core-clock core-io models voice-server sources todo-list payments records wire"
+      ),
+    ],
   ],
   [
     "events",
     words("apps/server/src/events/**"),
-    words(
-      `core-pure core-clock core-io models sources payments memory-store memory-corrections memory-time memory-identity memory-asks memory-refs memory-runs memory-units memory-index memory-people
-memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters memory-allow-matters
-memory-owner-requests memory-allow-owner-requests memory-reads memory-entry records wire`
-    ),
+    [
+      ...MEMORY_ZONES,
+      ...words(
+        "core-pure core-clock core-io models voice-server sources payments records wire"
+      ),
+    ],
   ],
   [
     "agent-service-reads",
     words("apps/server/src/agent-service-reads/**"),
-    words(
-      `core-pure core-clock core-io models sources todo-list payments memory-store memory-corrections memory-time memory-identity memory-asks memory-refs memory-runs memory-units memory-index
-memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters
-memory-allow-matters memory-owner-requests memory-allow-owner-requests memory-reads memory-entry personal records events wire`
-    ),
-  ],
-  [
-    "host-tests",
-    words("apps/server/src/host/**/*.test.ts"),
-    words(
-      `core-pure core-clock core-io models sources todo-list payments memory-store memory-corrections memory-time memory-identity memory-asks memory-refs memory-runs memory-units memory-index
-memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters
-memory-allow-matters memory-owner-requests memory-allow-owner-requests memory-reads memory-entry personal records events agent-service-reads host-http host-entry wire push-relay host-settings host-design host-watcher
-host-processes host-owner-requests host-platform host-setup host-agents host-status host-acts host-search host-integrations host-connector host-commands host-windows host-night host-messaging host-outputs
-host-backups host-matters`
-    ),
-  ],
-  [
-    "host-http",
-    words("apps/server/src/host/http/**"),
-    words(
-      `core-pure core-clock core-io models sources todo-list payments memory-store memory-corrections memory-time memory-identity memory-asks memory-refs memory-runs memory-units memory-index
-memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters
-memory-allow-matters memory-owner-requests memory-allow-owner-requests memory-reads memory-entry personal records events agent-service-reads host-http wire push-relay host-settings host-design host-watcher
-host-processes host-owner-requests host-platform host-setup host-agents host-status host-acts host-search host-integrations host-connector host-commands host-windows host-night host-messaging host-outputs
-host-backups host-matters`
-    ),
-  ],
-  [
-    "host-entry",
-    words("apps/server/src/host/cli.ts apps/server/src/host/gateway.ts"),
-    words(
-      `core-pure core-clock core-io models sources todo-list payments memory-store memory-corrections memory-time memory-identity memory-asks memory-refs memory-runs memory-units memory-index
-memory-people memory-episodes memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters
-memory-allow-matters memory-owner-requests memory-allow-owner-requests memory-reads memory-entry personal records events agent-service-reads host-http wire push-relay host-settings host-design host-watcher
-host-processes host-owner-requests host-platform host-setup host-agents host-status host-acts host-search host-integrations host-connector host-commands host-windows host-night host-messaging host-outputs
-host-backups host-matters`
-    ),
-  ],
-  ["host-settings", words("apps/server/src/host/settings/**"), HOST_FULL],
-  ["host-design", words("apps/server/src/host/design/**"), HOST_FULL],
-  ["host-watcher", words("apps/server/src/host/watcher/**"), HOST_FULL],
-  ["host-processes", words("apps/server/src/host/processes/**"), HOST_FULL],
-  [
-    "host-owner-requests",
-    words("apps/server/src/host/owner-requests/**"),
-    HOST_FULL,
-  ],
-  [
-    "host-platform",
-    words("apps/server/src/host/platform/**"),
     [
-      ...HOST_BASE,
+      ...MEMORY_ZONES,
       ...words(
-        "host-windows host-night host-messaging host-outputs host-backups host-matters host-entry host-http"
+        "core-pure core-clock core-io models voice-server sources todo-list payments personal records events wire"
       ),
     ],
   ],
-  ["host-setup", words("apps/server/src/host/setup/**"), HOST_FULL],
-  ["host-agents", words("apps/server/src/host/agents/**"), HOST_FULL],
-  ["host-status", words("apps/server/src/host/status/**"), HOST_FULL],
-  ["host-acts", words("apps/server/src/host/acts/**"), HOST_FULL],
-  ["host-search", words("apps/server/src/host/search/**"), HOST_FULL],
-  [
-    "host-integrations",
-    words("apps/server/src/host/integrations/**"),
-    HOST_FULL,
-  ],
-  ["host-connector", words("apps/server/src/host/connector/**"), HOST_FULL],
-  [
-    "host-commands",
-    words("apps/server/src/host/commands/**"),
-    [
-      ...HOST_BASE,
-      ...words(
-        "host-commands host-night host-messaging host-outputs host-backups host-matters host-entry host-http"
-      ),
-    ],
-  ],
-  [
-    "host-windows",
-    words("apps/server/src/host/windows/**"),
-    [
-      ...HOST_BASE,
-      ...words(
-        "host-windows host-night host-messaging host-outputs host-backups host-matters host-entry host-http"
-      ),
-    ],
-  ],
-  ["host-night", words("apps/server/src/host/night/**"), HOST_FULL],
-  ["host-messaging", words("apps/server/src/host/messaging/**"), HOST_FULL],
-  ["host-outputs", words("apps/server/src/host/outputs/**"), HOST_FULL],
-  ["host-backups", words("apps/server/src/host/backups/**"), HOST_FULL],
-  ["host-matters", words("apps/server/src/host/matters/**"), HOST_FULL],
+  ...hostZones(),
   [
     "agent-service-tests",
     words(
@@ -437,9 +148,9 @@ host-backups host-matters`
     ),
     [
       ...AGENT_SERVICE_WITH_ASSIGNMENTS,
+      ...HOST_ZONES,
       ...words(
-        `agent-service-agent-turns agent-service-moves agent-service-wakes agent-service-main-session agent-service-registered-agent-tools agent-service host-entry host-http wire push-relay host-settings host-design host-watcher host-processes host-owner-requests
-host-platform host-setup host-agents host-status host-acts host-search host-integrations host-connector host-commands host-windows host-night host-messaging host-outputs host-backups host-matters`
+        "agent-service-agent-turns agent-service-moves agent-service-wakes agent-service-main-session agent-service-registered-agent-tools agent-service host-entry host-http wire push-relay"
       ),
     ],
   ],
@@ -451,69 +162,50 @@ host-platform host-setup host-agents host-status host-acts host-search host-inte
   [
     "agent-service-store-writes",
     words("apps/server/src/agent-service/store/**"),
-    words(
-      `core-pure core-clock core-io records memory-store memory-corrections memory-time memory-identity memory-asks memory-refs memory-runs memory-units memory-index memory-people memory-episodes
-memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters memory-allow-matters memory-owner-requests
-memory-allow-owner-requests memory-reads memory-entry events agent-service-reads runtime-contract wire`
-    ),
+    [
+      ...MEMORY_ZONES,
+      ...words(
+        "core-pure core-clock core-io records events agent-service-reads runtime-contract wire"
+      ),
+    ],
   ],
   [
     "wake-rule",
     words("apps/server/src/agent-service/wakes/wake-rule.ts"),
-    words(
-      `core-pure core-clock core-io records memory-store memory-corrections memory-time memory-identity memory-asks memory-refs memory-runs memory-units memory-index memory-people memory-episodes
-memory-observations memory-ledger memory-allow-ledger memory-pages memory-intake memory-communication-styles memory-appointments memory-search memory-replies memory-matters memory-allow-matters memory-owner-requests
-memory-allow-owner-requests memory-reads memory-entry events agent-service-reads agent-service-store-writes wire`
-    ),
+    [
+      ...MEMORY_ZONES,
+      ...words(
+        "core-pure core-clock core-io records events agent-service-reads agent-service-store-writes wire"
+      ),
+    ],
   ],
   [
     "agent-service-runtimes",
     words("apps/server/src/agent-service/runtimes/**"),
-    [
-      ...AGENT_SERVICE_BASE,
-      ...words(
-        "host-http wire host-settings host-design host-watcher host-processes host-owner-requests host-platform host-setup host-agents host-status host-acts host-search host-integrations host-connector host-commands host-windows host-night host-messaging host-outputs host-backups host-matters"
-      ),
-    ],
+    [...AGENT_SERVICE_BASE, ...HOST_ZONES, ...words("host-http wire")],
   ],
   [
     "agent-service-owner-requests",
     words("apps/server/src/agent-service/owner-requests/**"),
-    [
-      ...AGENT_SERVICE_WITH_RUNTIMES,
-      ...words(
-        "wire host-settings host-design host-watcher host-processes host-owner-requests host-platform host-setup host-agents host-status host-acts host-search host-integrations host-connector host-commands host-windows host-night host-messaging host-outputs host-backups host-matters"
-      ),
-    ],
+    [...AGENT_SERVICE_WITH_RUNTIMES, ...HOST_ZONES, ...words("wire")],
   ],
   [
     "agent-service-assignments",
     words("apps/server/src/agent-service/assignments/**"),
-    [
-      ...AGENT_SERVICE_WITH_OWNER_REQUESTS,
-      ...words(
-        "wire host-settings host-design host-watcher host-processes host-owner-requests host-platform host-setup host-agents host-status host-acts host-search host-integrations host-connector host-commands host-windows host-night host-messaging host-outputs host-backups host-matters"
-      ),
-    ],
+    [...AGENT_SERVICE_WITH_OWNER_REQUESTS, ...HOST_ZONES, ...words("wire")],
   ],
   [
     "agent-service-agent-turns",
     words("apps/server/src/agent-service/agent-turns/**"),
-    [
-      ...AGENT_SERVICE_WITH_ASSIGNMENTS,
-      ...words(
-        "wire host-settings host-design host-watcher host-processes host-owner-requests host-platform host-setup host-agents host-status host-acts host-search host-integrations host-connector host-commands host-windows host-night host-messaging host-outputs host-backups host-matters"
-      ),
-    ],
+    [...AGENT_SERVICE_WITH_ASSIGNMENTS, ...HOST_ZONES, ...words("wire")],
   ],
   [
     "agent-service-moves",
     words("apps/server/src/agent-service/moves/**"),
     [
       ...AGENT_SERVICE_WITH_ASSIGNMENTS,
-      ...words(
-        "agent-service-agent-turns wire host-settings host-design host-watcher host-processes host-owner-requests host-platform host-setup host-agents host-status host-acts host-search host-integrations host-connector host-commands host-windows host-night host-messaging host-outputs host-backups host-matters"
-      ),
+      ...HOST_ZONES,
+      ...words("agent-service-agent-turns wire"),
     ],
   ],
   [
@@ -521,9 +213,8 @@ memory-allow-owner-requests memory-reads memory-entry events agent-service-reads
     words("apps/server/src/agent-service/wakes/**"),
     [
       ...AGENT_SERVICE_WITH_ASSIGNMENTS,
-      ...words(
-        "agent-service-agent-turns agent-service-moves wire host-settings host-design host-watcher host-processes host-owner-requests host-platform host-setup host-agents host-status host-acts host-search host-integrations host-connector host-commands host-windows host-night host-messaging host-outputs host-backups host-matters"
-      ),
+      ...HOST_ZONES,
+      ...words("agent-service-agent-turns agent-service-moves wire"),
     ],
   ],
   [
@@ -531,9 +222,9 @@ memory-allow-owner-requests memory-reads memory-entry events agent-service-reads
     words("apps/server/src/agent-service/main-session/**"),
     [
       ...AGENT_SERVICE_WITH_ASSIGNMENTS,
+      ...HOST_ZONES,
       ...words(
-        `agent-service-agent-turns agent-service-moves agent-service-wakes wire host-settings host-design host-watcher host-processes host-owner-requests host-platform host-setup host-agents host-status host-acts host-search
-host-integrations host-connector host-commands host-windows host-night host-messaging host-outputs host-backups host-matters`
+        "agent-service-agent-turns agent-service-moves agent-service-wakes wire"
       ),
     ],
   ],
@@ -542,9 +233,9 @@ host-integrations host-connector host-commands host-windows host-night host-mess
     words("apps/server/src/agent-service/registered-agent-tools/**"),
     [
       ...AGENT_SERVICE_WITH_ASSIGNMENTS,
+      ...HOST_ZONES,
       ...words(
-        `agent-service-agent-turns agent-service-moves agent-service-wakes agent-service-main-session host-http wire host-settings host-design host-watcher host-processes host-owner-requests host-platform host-setup host-agents host-status
-host-acts host-search host-integrations host-connector host-commands host-windows host-night host-messaging host-outputs host-backups host-matters`
+        "agent-service-agent-turns agent-service-moves agent-service-wakes agent-service-main-session host-http wire"
       ),
     ],
   ],
@@ -553,9 +244,9 @@ host-acts host-search host-integrations host-connector host-commands host-window
     words("apps/server/src/agent-service/**"),
     [
       ...AGENT_SERVICE_WITH_ASSIGNMENTS,
+      ...HOST_ZONES,
       ...words(
-        `agent-service-agent-turns agent-service-moves agent-service-wakes agent-service-main-session agent-service-registered-agent-tools host-entry host-http wire host-settings host-design host-watcher host-processes host-owner-requests host-platform host-setup
-host-agents host-status host-acts host-search host-integrations host-connector host-commands host-windows host-night host-messaging host-outputs host-backups host-matters`
+        "agent-service-agent-turns agent-service-moves agent-service-wakes agent-service-main-session agent-service-registered-agent-tools host-entry host-http wire"
       ),
     ],
   ],
@@ -565,7 +256,7 @@ host-agents host-status host-acts host-search host-integrations host-connector h
       "apps/voice-server/**/*.test.ts packages/voice-db/**/*.test.ts apps/voice-server/**/fixtures/** apps/voice-server/src/test-support/**"
     ),
     words(
-      "core-pure core-clock core-io push-relay sources voice-backup voice-cut voice-db voice-entry voice-intelligence voice-mac voice-naming voice-phone voice-push voice-reads voice-search voice-shared voice-speakers voice-store voice-thin-phone voice-transcribe voice-wiring voice-workers"
+      "core-pure core-clock core-io push-relay voice-server voice-backup voice-cut voice-db voice-entry voice-intelligence voice-mac voice-naming voice-phone voice-push voice-reads voice-search voice-shared voice-speakers voice-store voice-thin-phone voice-transcribe voice-wiring voice-workers"
     ),
   ],
   [
@@ -599,7 +290,7 @@ host-agents host-status host-acts host-search host-integrations host-connector h
     "voice-entry",
     words("apps/voice-server/src/app.ts apps/voice-server/src/index.ts"),
     words(
-      "core-pure core-clock core-io voice-backup voice-cut voice-db voice-naming voice-reads voice-routes voice-search voice-shared voice-store voice-wiring voice-workers"
+      "core-pure core-clock core-io voice-model-call voice-backup voice-cut voice-db voice-naming voice-reads voice-routes voice-search voice-shared voice-store voice-wiring voice-workers"
     ),
   ],
   [
@@ -692,11 +383,6 @@ const config = {
     "https://raw.githubusercontent.com/fallow-rs/fallow/main/schema.json",
   entry: [
     "scripts/**/*.ts",
-    "scripts/gen/product-map.mjs",
-    "scripts/gen/product-view/build.mjs",
-    "scripts/gen/product-view/view-walk.js",
-    "scripts/gen/product-view/view.js",
-    "assets/**/*.js",
     "assets/**/*.css",
     "apps/web-relay/relay.ts",
     "apps/web-relay/cli.ts",
@@ -704,17 +390,18 @@ const config = {
     "apps/voice-server/fixtures/fake-restic.ts",
     "scripts/voice/*.ts",
     "apps/server/src/agent-service/runtimes/send-guard-hook.ts",
-    "apps/server/src/agent-service/runtimes/t3/t3-tool-shim.ts",
     "apps/server/src/host/search/search-worker.ts",
     // Bun Worker entrypoints, loaded by URL from worker-urls.ts.
     "apps/voice-server/src/thin-phone/vad-worker.ts",
     "apps/voice-server/src/naming/voice-map-worker.ts",
     "apps/voice-server/src/backup/archive-copy-worker.ts",
+    "apps/voice-server/src/backup/archive-health-worker.ts",
     // Tool configs: bun fmt and bun lint load these (and lint's plugin) by path.
     "oxfmt.config.ts",
     "oxlint.config.ts",
     "rules/lint/life.ts",
     // Spawned by its race tests as a second process, by path.
+    "apps/server/src/test-data/import-stopped-process.ts",
     "apps/server/src/test-data/owner-requests-second-process.ts",
   ],
   ignoreUnresolvedImports: ["./tokens.css", "./cloud.js", "./plotly.js"],
@@ -726,7 +413,12 @@ const config = {
     "playwright-core",
     "svgpath",
   ],
-  ignorePatterns: [".claude/**", "docs/design/**", "docs/handoff/*.html"],
+  ignorePatterns: [
+    ".claude/**",
+    "docs/design/**",
+    "docs/handoff/*.html",
+    "floorplan/**",
+  ],
   health: { maxCyclomatic: 20, maxCognitive: 25, maxCrap: 350 },
   ignoreExportsUsedInFile: true,
   boundaries: {

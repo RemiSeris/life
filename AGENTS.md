@@ -29,12 +29,12 @@ A self-running memory of one person's life (the owner), built on the owner's Mac
 Notes, git and imported assistant chats: sources → units → episodes → observations → people and area pages, plus an
 always-on archive of deleted messages and old note versions. The host runs as Life.app on macOS and life.exe on Windows. A checkout is for development.
 
-Voice, Life's voice layer (the pendant pipeline: the phone app, the voice server, the Mac helper), lives in
-`apps/ios`, `apps/voice-server`, `apps/voice-identity`, `apps/voice-quiet`, `apps/android` and `packages/voice-db`.
-Its pipeline rules are in `apps/voice-server/AGENTS.md`; read them before changing any of these or `scripts/voice/`. Life.app runs the voice server and the Mac helper as launchd jobs
+Voice, Life's voice layer (the pendant pipeline: the phone app, the voice server), lives in
+`apps/ios`, `apps/voice-server`, `apps/voice-identity`, `apps/android` and `packages/voice-db`.
+Its pipeline rules are in `apps/voice-server/AGENTS.md`; read them before changing any of these or `scripts/voice/`. Life.app runs the voice server as a launchd job
 (`apps/server/src/host/processes/voice.ts`). The voice server runs as its own process; Life reads it only through its
 REST contract (`apps/voice-server/openapi.json`), never its code or its database; the voice server may use
-Life's `core/`. Only instants cross that contract: a local day is Life's to bound (`zoneAt`). The phone app is a client
+Life's `core/` and one entry of `models/` (`voice-model-call.ts`). Only instants cross that contract: a local day is Life's to bound (`zoneAt`). The phone app is a client
 of Life's connector, paired like any app; it holds no second API. One gate, `bun run check` at the root, covers both.
 
 ## Where Life's value is
@@ -43,7 +43,7 @@ Life's value is what it captures, the memory it builds and the tools it gives ag
 
 ## Model judgment
 
-Apply the `unhobble` skill when designing or changing model behavior, agent capabilities, routing or workflows.
+Load and apply the `unhobble` skill whenever working on agent work, providers, prompts, tools, in-app intelligence, model behavior, capabilities, routing or workflows.
 
 - Give models the context, available actions and product capabilities they need to decide.
 - Put current priorities, standing instructions and decisive context in the agent's input before it chooses what to read. Leave reference details discoverable.
@@ -72,6 +72,7 @@ Follow [the runtime boundary](docs/architecture.md#who-runs-an-agent). Target on
 ## Development
 
 See [Contributing](CONTRIBUTING.md) for synthetic setup, checks, access and publication.
+**Heavy work goes to hosted CI or another Mac you have**, never the owner's MacBook unless he asks ([what you can run](CONTRIBUTING.md#what-you-can-run)).
 Keep the running checkout on main: his own Mac and iPhone follow it (`docs/releasing.md`). Branch from main in a separate worktree; land on main.
 Use `bun life validate` for truth only from the live checkout.
 
@@ -103,7 +104,7 @@ step with its regression case, never a `correct` line, even when he confirms it.
 
 ## Anything a person sees
 
-Follow the [local design brief](.claude/skills/life-design/SKILL.md) and [surface rules](.claude/rules/surfaces.md).
+Anything that touches pixels or words on a screen goes through the [`life-ui-ux-design` skill](.claude/skills/life-ui-ux-design/SKILL.md): read it before designing, building, fixing or reviewing, however small the change. Then the [surface rules](.claude/rules/surfaces.md).
 The newest explicit choice wins in its scope. See [sources of truth](docs/design/sources-of-truth.md).
 
 - Default to the best UX: the user always knows what is happening, as fast and as reliably as the platform allows. Combine options to get there rather than offering him a weaker trade-off (the owner, 21 Dec 2026).
@@ -143,7 +144,8 @@ doc named.
   only a card's send into its one room or, after the one-room join proof passed, `chat-sync`'s joins of invited
   portals and double puppeting per network, off again by code on a failed proof (`--fail`); a failed join skipped by code
   for that room alone, not retried while still invited; his read receipts and typing on networks
-  he switched on; unlocking his Mac on his Face ID from his phone's app (his yes of 21 Dec 2026). `acts-and-sends.md`.
+  he switched on; unlocking his Mac on his Face ID from his phone's app (his yes of 21 Dec 2026); his own hands on his
+  computer from his phone's app, over the Mac link only (his "full control" of 22 Dec 2026). `acts-and-sends.md`.
 - **Sends: Life sends only a card's draft exactly as shown, on his answer to its outgoing option, into the one chat
   named**, once, never retried, through its own bridges, Messages.app, or Gmail via gog; a typed card is his own card,
   answered by his Send; the main session's own card asked on his explicit ask in that turn (`sendNow`) is answered at
@@ -154,12 +156,13 @@ doc named.
 - **The audit test: a fresh agent asked "will any of my data leak?" must answer "safe"** (packaging spec, `docs/plans/2026-11-28-packaging/spec.md` §5). Every third party Life talks
   to is named in `SECURITY.md` "What leaves the Mac" and at its code (a privacy line: what leaves, to whom, how to turn
   it off), updated in the same PR that adds it (`scripts/gates/what-leaves.test.ts` fails on a host it doesn't name). Nothing leaves that the user can't own or turn off; anything hosted for
-  users (the relay, push) can't read their data: end-to-end encrypted, ids only. One narrow exception: the Hey Life
-  Live Activity's state (his ask's words, Life's step, the answer's first line, the reason it ended) goes in plain
-  text through the relay and Apple to his own phone, on each change of state only (the owner's ruling of 21 Dec 2026:
-  "privacy not an issue, it's literally their phone and they decided to talk to it"; `SECURITY.md`).
+  users (the relay, push) can't read their data: end-to-end encrypted, ids only. One narrow exception: Life's
+  Live Activity (what he asked by voice or typed in the app, Life's step, the answer's first line or why it ended, and
+  his agents' task titles, steps and providers) goes in plain text through the relay and Apple to his own phone, while
+  that ask is answered or worked on only (the owner's rulings of 21 Dec 2026: "privacy not an issue, it's literally
+  their phone and they decided to talk to it", and 22 Dec 2026; `SECURITY.md`).
 - **The connector writes only what `acts-and-sends.md` lists; never add a tool that sends or edits anything else.**
-  Life signs its own tokens and serves no page but an artifact he asked to publish (`GET /p/<token>`, sandboxed; the owner's ruling
+  Life signs its own tokens and serves no page but a web page he asked to publish (`GET /p/<token>`, sandboxed; the owner's ruling
   of 22 Dec 2026) and Windows' setup page, on 127.0.0.1 behind the local key.
 - **He is the center, not one more person:** his page and situation are projections like anyone's; his goals live only
   in `truth/me.md`; no separate record about him.
@@ -228,6 +231,6 @@ normal publication rules would refuse it. Verify the remote result. The exceptio
 - Cover fixes with regression cases. Measure prompt changes on relevant cases. Prove reprocessing on the smallest useful copy first.
 - Prefer a single implementation and preserve [layer boundaries](.claude/rules/one-way.md). Tests use fixtures independent of live remotes.
 - Keep automatic runner tests synthetic, read-only and secret-free on published main. Only the release workflow signs releases.
-- Land on main on review and a shown outcome, then move on; the promoter runs full suites before production (`docs/releasing.md`, "Promotion"). Hosted CI is there when the Mac is busy: Swift builds, gates and suites run on GitHub's runners on demand ([What you can run](CONTRIBUTING.md#what-you-can-run)).
+- Land on main on review and a shown outcome, then move on; the promoter runs full suites before production (`docs/releasing.md`, "Promotion"). **Suites run on hosted CI, never on the Mac:** finish the change, then dispatch its groups once when you submit the PR, never while building; run only single test files locally ([What you can run](CONTRIBUTING.md#what-you-can-run)).
 - Style findings print as `listed:` for daily cleanup and never block merges or releases; builds, tests, privacy, security, invariants, risk-type lint, new past-due waivers and baseline/ceiling rises still block (`scripts/gates/finding-classes.ts`, [What blocks](CONTRIBUTING.md#what-blocks)).
 - When pairing from a worktree set `LIFE_STATE_DIR="$HOME/Library/Application Support/Life/state"` so keys stay out of the worktree.

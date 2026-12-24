@@ -7,31 +7,32 @@ import { clock, DAY, daysBefore, HOUR } from "../../core/clock";
 import { readJson, writeJson } from "../../core/files";
 import { log } from "../../core/log";
 import { errorOf } from "../../core/log-line";
-import { PREFERENCE_DEFAULTS } from "../../core/preferences";
 import { pushIdOf } from "../../core/push-id";
-import { readPreferences } from "../../core/settings";
 import { SourceName } from "../../core/source-name";
 import type { StoredDraft } from "../../memory/asks/draft";
-import { effectOf } from "../../memory/ledger/instructions";
+import { readDraftShown } from "../../memory/lookups/draft-shown";
+import { effectOf } from "../../memory/matters/instructions";
+import type { OpenRequestForOwner } from "../../memory/needs-owner/owner-request-model";
 import { deliveryOf } from "../../memory/owner-requests/owner-request-delivery";
-import type { InboxRequestForOwner } from "../../memory/owner-requests/owner-request-model";
-import { requestInstructionsOf } from "../../memory/owner-requests/owner-request-problems";
+import {
+  requestInstructionsOf,
+  withDraftPerson,
+} from "../../memory/owner-requests/owner-request-problems";
 import { OWNER_REQUESTS } from "../../memory/owner-requests/submitted-request-events";
 import { readAll } from "../../memory/owner-requests/submitted-request-state";
 import { agentQuestionsNow } from "../../memory/owner-requests/submitted-requests";
 import { readPeople } from "../../memory/people/read-people";
 import { requestSubjectOf } from "../../memory/people/voice-guesses";
-import { readDraftShown } from "../../memory/reads/draft-shown";
 import { chatRefOf } from "../../memory/refs/refs";
 import { isLocked } from "../../memory/store/memory-lock";
 import { CORRECTIONS, MEMORY } from "../../memory/store/memory-paths";
 import { dayNow } from "../../memory/time/zone-store";
-import type { ChatNotify } from "../../records/chat-mark";
 import {
   notifyPhone,
   notifyRemovals,
-} from "../../sources/voice-server/voice-server-push";
-import { WATCH } from "../../sources/voice-server/voice-store";
+} from "../../phone-push/voice-server-push";
+import type { ChatNotify } from "../../records/chat-mark";
+import { WATCH } from "../../voice-server/voice-store";
 import { personOfChat } from "../messaging/chat-list";
 import {
   chatNotifyOf,
@@ -39,16 +40,16 @@ import {
   readChatMarks,
   readOnceEach,
 } from "../messaging/chat-marks";
-import { readInboxRequestsForOwner } from "./inbox";
+import { readListedRequests } from "../open-requests/open-requests";
 
 // A push for each agent's card the gate delivers, once, the only push of cards (the v4 plan, bundle E; Life's own checks
-// wait in the list and push nothing, his yes of 25 Nov 2026, question 18): its kind (`requestForOwner.new`), its level
+// wait in the list and push nothing, his yes of 25 Nov 2026, question 18, except a broken setup, pushed by `look-for-broken-setup.ts` and removed here once fixed): its kind (`requestForOwner.new`), its level
 // (`pushLevelOf`) and its `pushId` (an HMAC of its ref under a key that never leaves the Mac). Never a word, a title, a
 // question, a name, a count or a ref: it goes through Apple (SECURITY.md). The
-// phone reads the card from `read_pending_owner_requests` and writes the notification's text. A card that left his inbox (answered
+// phone reads the card from `read_pending_owner_requests` and writes the notification's text. A card that left the open requests (answered
 // anywhere, withdrawn, lapsed) goes as its `pushId` in a background push, and the phone removes its notification. What
 // was seen is a small state file of the watcher's, outside `memory/`. A card notifies once per subject (`requestSubjectOf`):
-// one whose ref changes with its question (a voice card's suggested person) is new to the inbox, never to his phone.
+// one whose ref changes with its question (a voice card's suggested person) is new to the open requests, never to his phone.
 
 export const SEEN = join(WATCH, "seen-requests-for-owner.json");
 /** A card not open for this many days is forgotten, so one that returns is new again. */
@@ -68,7 +69,7 @@ interface Seen {
 }
 
 type Open = Pick<
-  InboxRequestForOwner,
+  OpenRequestForOwner,
   "deadline" | "group" | "pushId" | "ref"
 > & {
   draft?: StoredDraft | null;
@@ -87,7 +88,7 @@ const isSeen = (c: Open, seen: Seen["seen"]) =>
   c.pushId in seen || subjectIdOf(c) in seen;
 
 /**
- * The open cards not yet delivered (`pending` or `held`, including visible-while-held cards waiting out a bad moment),
+ * The open cards whose push is still to come (`pending` or `held`, on his screens or not),
  * those delivered never to push (`silent`, a sensitive subject), and each one's asking agent's project (`projects`),
  * which his instructions on it hold on as at its gate.
  */
@@ -97,6 +98,10 @@ function gateStatesOf(now: Date) {
   const states = open.map((d) => [d.id, deliveryOf(d, now)] as const);
   const isShown = readDraftShown("push", now);
   return {
+    /** The open cards the gate delivered: a card not here (answered meanwhile, still held) has nothing to say. */
+    delivered: new Set(
+      states.flatMap(([id, x]) => (x.state === "delivered" ? [id] : []))
+    ),
     /** Open cards pushes leave out by the one visibility rule (`DRAFT_READERS.push`): put off, deleted, waiting. */
     hidden: new Set(open.flatMap((d) => (isShown(d) ? [] : [d.id]))),
     notDelivered: new Set(
@@ -117,36 +122,38 @@ function gateStatesOf(now: Date) {
   };
 }
 
+/** How near its deadline a card's push breaks through a Focus. */
+const URGENT_WITHIN = 3 * HOUR;
+
 /**
- * A delivered card's push, the one rule: time-sensitive (iOS lets one through a Focus) within his `urgentWithinHours`
- * of its deadline (0: never by its deadline alone); else passive when its chat notifies `quiet` (`chatNotifyOf`: the
- * mark is the narrowest, latest line, so it holds over any instruction, as `effectOf` would rank it); else raised by an
- * `interrupt` instruction on it, lowered by a `quiet` one (the one precedence, `effectOf`), active otherwise. A chat that
- * notifies `off` never reaches here: `pushNew` drops its card.
+ * A delivered card's push, the one rule: passive under his `quiet` on it, its deadline included (the gate holds an
+ * agent's card then; this is a card it never reads, or his words since); else time-sensitive (iOS lets one through a
+ * Focus) within `URGENT_WITHIN` of its deadline; else passive when its chat
+ * notifies `quiet` (`chatNotifyOf`: the mark is the narrowest, latest line, so it holds over an `interrupt`, as
+ * `effectOf` would rank it); else raised by an `interrupt` on it (the one precedence, `effectOf`), active otherwise. A
+ * chat that notifies `off` never reaches here: `pushNew` drops its card.
  */
 export function pushLevelOf(
   c: { deadline: string | null; notify?: ChatNotify },
   instructions: Parameters<typeof effectOf>[0],
-  now: Date,
-  urgentWithinHours = PREFERENCE_DEFAULTS.urgentWithinHours
+  now: Date
 ): PushLevel {
+  const interrupt = effectOf(instructions, "interrupt", "quiet");
+  if (interrupt === false) {
+    return "passive";
+  }
   if (
-    urgentWithinHours > 0 &&
     c.deadline !== null &&
     // A passed deadline is urgent no more: the card stays his, and its asker already took its silence.
     Date.parse(c.deadline) > now.getTime() &&
-    Date.parse(c.deadline) - now.getTime() <= urgentWithinHours * HOUR
+    Date.parse(c.deadline) - now.getTime() <= URGENT_WITHIN
   ) {
     return "time-sensitive";
   }
   if (c.notify === "quiet") {
     return "passive";
   }
-  const interrupt = effectOf(instructions, "interrupt", "quiet");
-  if (interrupt === undefined) {
-    return "active";
-  }
-  return interrupt ? "time-sensitive" : "passive";
+  return interrupt ? "time-sensitive" : "active";
 }
 
 const seenStateOf = (
@@ -252,37 +259,71 @@ const settlePendingRemovals = async (
   }
 };
 
-const cardPushesOf = (
-  fresh: readonly Open[],
-  notify: (draft: Open["draft"]) => "off" | "on" | "quiet",
-  projects: ReadonlyMap<string, string>,
-  now: Date,
-  urgentWithinHours: number
-): CardPush[] =>
-  fresh.flatMap((c): CardPush[] => {
-    const chat: "off" | "on" | "quiet" = notify(c.draft);
-    return chat === "off"
-      ? []
-      : [
-          {
-            kind: "requestForOwner.new" as const,
-            level: pushLevelOf(
-              { deadline: c.deadline, notify: chat },
-              requestInstructionsOf({
-                draft: c.draft,
-                matter: c.matter?.id,
-                project: projects.get(c.ref),
-              }),
-              now,
-              urgentWithinHours
-            ),
-            pushId: c.pushId,
-          },
-        ];
-  });
+/** `none`: decided, and it stays quiet for good, like a card already seen, whatever changes after. */
+export type CardPushLevel = PushLevel | "none";
 
 /**
- * Pushes what is new among `open` (in his inbox's order) since the last look, then remembers it; the first run (no
+ * How loud each of `open`'s cards may notify his phone now, by its ref, for a phone that notifies from its own read
+ * (`read_life_conversation`): the push's own rule (`decideLevels`). A card left out is not decided in this read, so it is
+ * neither notified nor seen: Life's own check, one the gate has not delivered, one he put off or deleted, or one
+ * answered since `open` was read.
+ */
+export async function cardPushLevelsNow(
+  open: readonly Omit<Open, "pushId">[],
+  now: Date
+): Promise<Map<string, CardPushLevel>> {
+  const gates = gateStatesOf(now);
+  return await decideLevels(
+    open.filter((c) => gates.delivered.has(c.ref) && !gates.hidden.has(c.ref)),
+    now,
+    gates,
+    cardNotifyNow
+  );
+}
+
+/** The one rule, on cards the gate let through: `none` for one delivered silent or edited by hand, or whose chat notifies `off`. */
+async function decideLevels(
+  cards: readonly Omit<Open, "pushId">[],
+  now: Date,
+  gates: ReturnType<typeof gateStatesOf>,
+  notifyOf: typeof cardNotifyNow
+): Promise<Map<string, CardPushLevel>> {
+  const agents = cards.filter((c) => c.group === "agent question");
+  const silent = agents.flatMap((c) =>
+    gates.silent.has(c.ref) ? [[c.ref, "none"] as const] : []
+  );
+  const mayPush = agents.filter((c) => !gates.silent.has(c.ref));
+  if (mayPush.length === 0) {
+    return new Map(silent);
+  }
+  const notify = await notifyOf(now);
+  const people = await readPeople();
+  return new Map([
+    ...silent,
+    ...mayPush.map((c) => {
+      const chat = notify(c.draft);
+      return [
+        c.ref,
+        chat === "off"
+          ? "none"
+          : pushLevelOf(
+              { deadline: c.deadline, notify: chat },
+              requestInstructionsOf(
+                withDraftPerson(people, {
+                  draft: c.draft,
+                  matter: c.matter?.id,
+                  project: gates.projects.get(c.ref),
+                })
+              ),
+              now
+            ),
+      ] as const;
+    }),
+  ]);
+}
+
+/**
+ * Pushes what is new among `open` (in their order) since the last look, then remembers it; the first run (no
  * state) pushes nothing. A `whole` look holds every open card, and what was open at the last one and is not now is
  * removed from his phone; without it `open` holds only some kinds, and nothing is removed.
  */
@@ -293,8 +334,6 @@ async function pushNew(
   gates = gateStatesOf(now),
   notifyOf = cardNotifyNow
 ) {
-  const { projects, silent } = gates;
-  const { urgentWithinHours } = readPreferences();
   const today = dayNow(now);
   const before = readJson<Seen>(SEEN);
   if (!(before || whole)) {
@@ -340,15 +379,15 @@ async function pushNew(
     );
   }
   await removeEditedNotifications(edited, before);
-  const fresh = open.filter(
-    (c) =>
-      c.group === "agent question" &&
-      !isSeen(c, before.seen) &&
-      !silent.has(c.ref)
-  );
-  const notify = fresh.length > 0 ? await notifyOf(now) : () => "on" as const;
+  const fresh = open.filter((c) => !isSeen(c, before.seen));
+  const levels = await decideLevels(fresh, now, gates, notifyOf);
   await pushInOrder(
-    cardPushesOf(fresh, notify, projects, now, urgentWithinHours),
+    fresh.flatMap((c): CardPush[] => {
+      const level = levels.get(c.ref);
+      return level === undefined || level === "none"
+        ? []
+        : [{ kind: "requestForOwner.new", level, pushId: c.pushId }];
+    }),
     new Map(fresh.map((c) => [c.pushId, c.ref]))
   );
 }
@@ -356,13 +395,15 @@ async function pushNew(
 /**
  * How a card's chat notifies now (`chatNotifyOf`, spec §8.2), the chat marks and people read once: its chat's own mark,
  * its 1:1 person's (`personOfChat`), its network's, else `on`; `on` for a card with no chat draft. An `off` chat's card
- * is never pushed (it stays in his inbox, delivered silent); a `quiet` one's is passive.
+ * is never pushed (it stays in the open requests, delivered silent); a `quiet` one's is passive.
  */
 export async function cardNotifyNow(now: Date) {
   const marks = readChatMarks(now);
   const people = await readPeople();
   const messagingOf = readOnceEach(messagingNow);
-  return (draft: StoredDraft | null | undefined): ChatNotify => {
+  return (
+    draft: Partial<Pick<StoredDraft, "channel" | "chat">> | null | undefined
+  ): ChatNotify => {
     const source = draft?.channel;
     const m = source ? messagingOf(source) : undefined;
     if (!(source && m && draft?.chat)) {
@@ -370,7 +411,7 @@ export async function cardNotifyNow(now: Date) {
     }
     const key = m.readChatKeyOf()(draft.chat);
     const summary = m
-      .chatList(now, undefined, { chats: [key] })
+      .chatList(now, undefined, { chats: [key], only: true })
       .find((c) => c.chat === key);
     return chatNotifyOf(
       marks,
@@ -384,7 +425,7 @@ export async function cardNotifyNow(now: Date) {
 }
 
 /**
- * One at a time, in his inbox's order: the phone shows them as they come. Each one the voice server took is a
+ * One at a time, in their order: the phone shows them as they come. Each one the voice server took is a
  * `requestForOwner.push_accepted` line (the voice server may still skip Apple), by its push id, with its card's id (`ref`,
  * as its `requestForOwner.asked` line names it) and how long the voice server took (`ms`): a slow push reads from
  * `asked` to `push_accepted` to Apple's answer, its `apns.sent` event there (its host, attempts and `ms`).
@@ -406,12 +447,12 @@ async function pushInOrder(
   }
 }
 
-/** Pushes what is new in his inbox. */
+/** Pushes what is new in the open requests. */
 export async function pushNewRequestsForOwner(now = clock()) {
   // A card the gate has not delivered yet (`pending` or `held`) is neither seen nor pushed: it pushes once delivered.
   // Nor a card he put off: its notification goes at this whole look (`pendingRemovalsOf`), as from his screens.
   const gates = gateStatesOf(now);
-  const open = (await readInboxRequestsForOwner()).filter(
+  const open = (await readListedRequests()).filter(
     (c) => !(gates.notDelivered.has(c.ref) || gates.hidden.has(c.ref))
   );
   await pushNew(open, true, now, gates);
@@ -450,17 +491,15 @@ export const OWNER_REQUESTS_TRIGGER = {
 };
 
 /**
- * On a new request line or his correction (`OWNER_REQUESTS_TRIGGER`) and every minute: `pushNewRequestsForOwner`, whose inbox is read again only when what it is read from changed (`readRequestsForOwner`),
+ * On a new request line or his correction (`OWNER_REQUESTS_TRIGGER`) and every minute: `pushNewRequestsForOwner`, whose open requests are read again only when what it is read from changed (`readRequestsForOwner`),
  * a run's end, an agent service start and a new day included. A run holding the memory lock (a night's writes are half done) is not
  * read: only a new open request still pushes, from the requests' lines; the run's end shows as the next full look.
  */
 export async function pushNewRequestsIfChanged() {
-  const failed = (e: Error) =>
-    log("run.error", { ...errorOf(e), step: "watch.requests_for_owner" });
   // Every minute, not only on a new line: a waiting card that opens after `CONTEST_WAIT` writes none.
   if (isLocked()) {
-    await pushNewSubmittedRequests().catch(failed);
+    await pushNewSubmittedRequests();
     return;
   }
-  await pushNewRequestsForOwner().catch(failed);
+  await pushNewRequestsForOwner();
 }

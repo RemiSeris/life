@@ -15,7 +15,7 @@ private let since = #"{"by":"Nora","channel":"whatsapp","text":"Signed it this m
 
 /// notification-card-body-is-the-apps: the notification draws the app's body, so the rules are one: an ending reads one
 /// sentence (never its two messages), an agent's card with `said` draws none, a guessed person the message its guess
-/// rests on, a new matter its goal.
+/// rests on.
 @Test func aCardsWordsAreTheAppsOnEverySurface() throws {
     let ending = try card("ending", #","said":\#(said),"since":\#(since)"#)
     #expect(ending.cardWords == [.sentence("Nora wrote “Signed it this morning”. Is **Renew the lease** done?")])
@@ -29,7 +29,6 @@ private let since = #"{"by":"Nora","channel":"whatsapp","text":"Signed it this m
             default: ""
             }
         } == ["Renew the lease"])
-    #expect(try card("new matter", #","goal":" Renew the lease ""#).cardWords == [.goal("Renew the lease")])
 }
 
 @Test func theLeadQuestionNeverRepeatsTheTitleNorThePickersPrompt() throws {
@@ -56,6 +55,28 @@ private let since = #"{"by":"Nora","channel":"whatsapp","text":"Signed it this m
     let plain = try card("agent question", context)
     #expect(plain.leadQuestion(beside: plain.title, drawsPeople: false) == "Is the lease renewed?")
     #expect(plain.leadContext(beside: plain.title) == "Nora asked twice.")
+}
+
+@Test func aCallIsItsOwnPartAndOneItCantDialARow() throws {
+    let kit = #"{"kind":"call","line":"Call Kit, +33 1 99 00 12 34","name":"Kit","source":"Mail","number":"#
+    let parts = try card("agent question", #","needs":[\#(kit)"+33199001234"},\#(kit)"112"}]"#).needParts
+    guard parts.count == 2, case .call(let call) = parts[0] else { Issue.record("\(parts)"); return }
+    #expect(call.number == "+33 1 99 00 12 34")
+    #expect(parts[1] == .rows([NeedRow(glyph: .note, text: "Call Kit, +33 1 99 00 12 34")]))
+}
+
+/// call-card-one-primary: beside a call's button "I called" is a quiet pill; with no button drawn (a number the phone
+/// refuses, or a payment's QR drawn instead) Life's recommendation keeps its fill.
+@Test func aCallWithAButtonIsTheCardsOnePrimaryAction() throws {
+    let call = #"{"kind":"call","line":"Call Kit","name":"Kit","source":"Mail","number":"#
+    let qr = #"{"kind":"qr","line":"QR code","source":"Mail","payload":"p"}"#
+    func pick(_ needs: String) throws -> String? {
+        try card("agent question", #","recommended":"called","needs":[\#(needs)]"#).filledPick
+    }
+    #expect(try pick(#"\#(call)"+33199001234"}"#) == nil)
+    #expect(try pick(#"\#(call)"112"}"#) == "called")
+    #expect(try pick(#"\#(call)"+33199001234"},\#(qr)"#) == "called")
+    #expect(try pick("") == "called")
 }
 
 @Test func theNeedsAreDrawnInOneOrder() throws {

@@ -16,18 +16,18 @@ import { needsShownOf } from "../../memory/asks/needs";
 import {
   answerSubmittedRequest,
   recordDoneSeen,
-} from "../../memory/owner-requests/answer-submitted-request";
-import type { InboxRequestForOwner } from "../../memory/owner-requests/owner-request-model";
+} from "../../memory/needs-owner/answer-submitted-request";
+import type { OpenRequestForOwner } from "../../memory/needs-owner/owner-request-model";
+import { submitOwnerRequest } from "../../memory/needs-owner/submit-owner-request";
+import { submittedRequestOf } from "../../memory/needs-owner/submitted-request-summary";
 import {
   OWNER_REQUEST_SELF_CHECK,
   readRequestRules,
 } from "../../memory/owner-requests/owner-request-pages";
-import { submitOwnerRequest } from "../../memory/owner-requests/submit-owner-request";
 import {
   doneSeenByOf,
   OWNER_REQUESTS,
 } from "../../memory/owner-requests/submitted-request-events";
-import { submittedRequestOf } from "../../memory/owner-requests/submitted-request-summary";
 import { agentQuestionsNow } from "../../memory/owner-requests/submitted-requests";
 import { openById } from "../../memory/reads/open-by-id";
 import { localDate } from "../../memory/time/zone-store";
@@ -134,7 +134,7 @@ beforeEach(async () => {
     Promise.resolve(booked)
   );
   listed = spyOn(
-    await import("../../memory/owner-requests/owner-request-model"),
+    await import("../../memory/needs-owner/owner-request-model"),
     "readRequestsForOwner"
   ).mockImplementation(async () =>
     agentQuestionsNow()
@@ -149,7 +149,7 @@ beforeEach(async () => {
             matter: null,
             pushId: "",
             ref: d.id,
-          }) as unknown as InboxRequestForOwner
+          }) as unknown as OpenRequestForOwner
       )
   );
 });
@@ -617,7 +617,7 @@ test("a card's parts are checked when asked, each refusal pointing at its page; 
     transfer({ needs: [{ currency: "baht", kind: "amount", value: 4500 }] })
   ).rejects.toThrow('Read fetch("ask/amount")');
   await expect(transfer({ needs: [{ kind: "iban" }] })).rejects.toThrow(
-    "Expected 'access' | 'account' | 'amount' | 'app' | 'event' | 'link' | 'place' | 'signin' | 'text' | 'qr'"
+    "Expected 'access' | 'account' | 'amount' | 'app' | 'call' | 'event' | 'link' | 'place' | 'signin' | 'text' | 'qr'"
   );
   await expect(
     transfer({ needs: [{ kind: "link", url: "shopapp://pay/1" }] })

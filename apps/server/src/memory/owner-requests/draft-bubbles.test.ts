@@ -4,18 +4,19 @@ import { rmSync } from "node:fs";
 import { clock, HOUR } from "../../core/clock";
 import { OWNER_ASKER } from "../../core/life-names";
 import type { SourceEvent } from "../../records/source";
+import type { Outgoing } from "../../sources/shared/chat-contract";
 import { NO_MESSAGE_ACTS } from "../../sources/shared/chat-takes";
-import type { Descriptor, Outgoing } from "../../sources/shared/contract";
+import type { Descriptor } from "../../sources/shared/contract";
 import type { MessageDraft, StoredDraft } from "../asks/draft";
 import { cursorAt } from "../asks/draft";
+import { answerSubmittedRequest } from "../needs-owner/answer-submitted-request";
+import { editDraftByHand } from "../needs-owner/hand-edit";
+import { submitOwnerRequest } from "../needs-owner/submit-owner-request";
 import { MATTER_LOG } from "../store/memory-paths";
 import * as sourcesModule from "../units/sources";
-import { answerSubmittedRequest } from "./answer-submitted-request";
 import { sendDraft } from "./draft-send";
 import { FRESHEN_MS, sendLimitMs } from "./draft-send-parts";
-import { editDraftByHand } from "./hand-edit";
 import { typedRequestOf } from "./request-submission";
-import { submitOwnerRequest } from "./submit-owner-request";
 import { OWNER_REQUESTS } from "./submitted-request-events";
 import { readAll } from "./submitted-request-state";
 import { agentQuestionsNow } from "./submitted-requests";
@@ -83,6 +84,7 @@ function maiChat(): Descriptor {
         reply: true,
       }),
     },
+    onMap: false,
     silentAfter: 0,
     view: [],
   } as unknown as Descriptor;
@@ -253,7 +255,7 @@ test("multi-bubble-stops-on-new-message: Mai writing on the network between bubb
   expect(remainder?.delivered).toMatchObject({ silent: true });
 });
 
-test("multi-bubble-remainder-never-resends: answering the remainder sends only the unsent bubble, unblocked by the message that stopped the loop and its same-second sibling; it is typed, out of his inbox, its deadline the stop + 1 h; a next bubble that may have gone makes none", async () => {
+test("multi-bubble-remainder-never-resends: answering the remainder sends only the unsent bubble, unblocked by the message that stopped the loop and its same-second sibling; it is typed, out of the open requests, its deadline the stop + 1 h; a next bubble that may have gone makes none", async () => {
   const card = await typedBubbles();
   afterSend = (n) => {
     if (n === 2) {

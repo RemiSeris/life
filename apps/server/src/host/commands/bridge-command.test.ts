@@ -5,14 +5,14 @@ describe("bridge sign-in interrupt", (): void => {
     // Isolated process: the real command owns SIGINT and exit; only external network/browser operations are replaced.
     const code = `
     import { mock, spyOn } from "bun:test";
-    const bridges = await import("./apps/server/src/host/messaging/bridges");
-    mock.module("./apps/server/src/host/messaging/bridges", () => ({ ...bridges, isAdded: () => true }));
-    const keys = await import("./apps/server/src/host/messaging/app-keys");
+    const bridges = await import("./apps/server/src/host/bridges/bridges");
+    mock.module("./apps/server/src/host/bridges/bridges", () => ({ ...bridges, isAdded: () => true }));
+    const keys = await import("./apps/server/src/host/bridges/app-keys");
     spyOn(keys, "pendingAppKeys").mockResolvedValue([]);
     const { matrixService } = await import("./apps/server/src/sources/matrix/matrix-service");
     spyOn(matrixService, "startLogin").mockResolvedValue({ type: "cookies", step_id: "test", cookies: {} });
-    mock.module("./apps/server/src/host/messaging/sign-in-browser", () => ({
-      hasChrome: () => true,
+    mock.module("./apps/server/src/host/bridges/sign-in-browser", () => ({
+      hasSignInBrowser: () => true,
       signInWithChrome: async (_step, signal) => {
         try {
           await new Promise(resolve => {
@@ -47,9 +47,9 @@ describe("bridge sign-in interrupt", (): void => {
   it("bridge restart restarts only the bridge job via restartBridges", async (): Promise<void> => {
     const code = `
     import { mock } from "bun:test";
-    const bridges = await import("./apps/server/src/host/messaging/bridges");
+    const bridges = await import("./apps/server/src/host/bridges/bridges");
     let restarted = 0;
-    mock.module("./apps/server/src/host/messaging/bridges", () => ({
+    mock.module("./apps/server/src/host/bridges/bridges", () => ({
       ...bridges,
       inBridgeTurn: async (fn) => await fn(),
       restartBridges: async () => { restarted += 1; },
@@ -72,4 +72,35 @@ describe("bridge sign-in interrupt", (): void => {
     expect(exit).toBe(0);
     expect(JSON.parse(output.trim())).toEqual({ code: 0, restarted: 1 });
   });
+
+  it.each([[["restart"]], [["add", "line"]]])(
+    "bridge %p says why in words alone, exit 2, when it is refused",
+    async (args): Promise<void> => {
+      const code = `
+    import { mock } from "bun:test";
+    const bridges = await import("./apps/server/src/host/bridges/bridges");
+    const { notDone } = await import("./apps/server/src/core/refused");
+    mock.module("./apps/server/src/host/bridges/bridges", () => ({
+      ...bridges,
+      inBridgeTurn: async (fn) => await fn(),
+      ensureBridgeAdded: async () => { throw notDone("Life is updating."); },
+      restartBridges: async () => { throw notDone("Life is updating."); },
+    }));
+    const { buildBridgeCommand } = await import("./apps/server/src/host/commands/bridge-command");
+    const slot = { code: -1 };
+    await buildBridgeCommand(slot).parseAsync(${JSON.stringify(args)}, { from: "user" });
+    process.exit(slot.code);
+  `;
+      const child = Bun.spawn([process.execPath, "--eval", code], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [errors, exit] = await Promise.all([
+        new Response(child.stderr).text(),
+        child.exited,
+      ]);
+      expect(errors).toBe("Not done: Life is updating.\n");
+      expect(exit).toBe(2);
+    }
+  );
 });

@@ -9,9 +9,11 @@ import {
   readOwnerAccount,
   readSync,
   readYaml,
+  SEND_STATUS,
   SERVER,
 } from "./matrix-homeserver";
 import {
+  areSignedIn,
   bridgeBlockOf,
   cookieValues,
   hasStates,
@@ -53,6 +55,7 @@ export const readMatrixSync: typeof readSync = (...args) => readSync(...args);
 
 /** Narrow public service object for Matrix homeserver & bridge lifecycle operations outside `sources/`. */
 export const matrixService = {
+  areSignedIn,
   BRIDGES,
   bridgeBlockOf,
   cookieValues,
@@ -73,6 +76,7 @@ export const matrixService = {
   readPin,
   readYaml,
   rememberForm,
+  SEND_STATUS,
   SERVER,
   signBackIn,
   signInOf,

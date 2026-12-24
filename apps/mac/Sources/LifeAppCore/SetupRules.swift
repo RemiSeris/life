@@ -6,6 +6,7 @@ import LifeAppWire
 public enum SetupStep: String, Sendable {
     case computer
     case fullDiskAccess = "full_disk_access"
+    case computerScreen = "computer_screen"
     case you
     case ai
     case langs
@@ -18,6 +19,7 @@ public enum SetupStep: String, Sendable {
     case address
     case agents
     case unlock
+    case voice
 
     /// The first-run steps in the order he meets them.
     public static func firstRun(_ catalog: SetupCatalog) -> [SetupStep] {

@@ -1,4 +1,6 @@
 import LifeNavigation
+import LifeThreadState
+import LifeTransport
 import LifeWire
 import AppIntents
 import BackgroundTasks
@@ -61,10 +63,12 @@ struct LifeApp: App {
         @ViewBuilder private var catalogOrRoot: some View {
             if OmiUpdateStates.isSelected {
                 OmiUpdateStates()
-            } else if HeyLifeStates.isSelected {
-                HeyLifeStates().stores(of: appDelegate)
+            } else if LifeActivityStates.isSelected {
+                LifeActivityStates().stores(of: appDelegate)
+            } else if let heyLife = HeyLifeDemo.selected {
+                HeyLifeDemo(pose: heyLife).stores(of: appDelegate).environment(OutsideThreadDoor())
             } else if let ownerVoice = OwnerVoiceDemo.selected {
-                OwnerVoiceDemo(state: ownerVoice).stores(of: appDelegate)
+                OwnerVoiceDemo(state: ownerVoice).stores(of: appDelegate).environment(OutsideThreadDoor())
             } else if let recoveryDemo = OwnerVoiceRecoveryDemo.selected {
                 OwnerVoiceRecoveryDemo(state: recoveryDemo).stores(of: appDelegate)
             } else if let demo = PendantDemo.selected {
@@ -76,9 +80,11 @@ struct LifeApp: App {
                         page: page,
                         scrolled: rest.dropFirst().first.flatMap(Double.init).map { CGFloat($0) } ?? 0
                     )
+                    // A door of its own: a sample that opens pages has one, and opens nothing.
+                    .environment(OutsideThreadDoor())
                     .stores(of: appDelegate)
                 } else {
-                    CatalogView().stores(of: appDelegate)
+                    CatalogView().environment(OutsideThreadDoor()).stores(of: appDelegate)
                 }
             } else {
                 root
@@ -116,6 +122,12 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     let path = NetworkPath()
     private let location = LocationRecorder()
     let appleHealth = AppleHealthReader()
+    /// Rings his reminders on this phone with the computer off: told of each contact with Life.
+    lazy var ringer = ReminderRinger(api: life.api, alarms: SystemAlarmCenter())
+    private var ringerWatches: [any NSObjectProtocol] = []
+    private func syncRings() async {
+        await ringer.sync(paired: life.pairedLife, pushToken: PushToken.kept())
+    }
     /// Life's reads (the thread's asks) and its pairing: the phone is one more app of Life's connector.
     lazy var life: LifeStore = {
         #if DEBUG
@@ -124,18 +136,33 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             let life = LifeStore(path: path)
         #endif
         // Replayed answers carry no acts: every completed reply reads settings and applies the phone's picks.
-        life.thread.completedReply = { [weak life] in
-            Task { await life?.refreshSettings() }
+        life.thread.completedReply = { [weak self, weak life] in
+            Task {
+                await life?.refreshSettings()
+                await self?.syncRings()
+            }
+        }
+        // His tap moved a reminder: what this phone is to ring moved with it.
+        life.thread.remindersMoved = { [weak self, weak life] in
+            Task { await self?.syncRings() }
         }
         life.appliesSettings = { [weak self, weak life] view in
             guard let self, let life else { return }
             PhoneSettings.apply(view, life: life, sync: sync, capture: capture, onboarding: onboarding)
         }
         life.thread.onHeyLifeChange = { [weak self] ask in self?.heyLifeChanged(ask) }
+        life.thread.onAskedChange = { [weak self] ask in self?.askedOutside.follow(ask) }
+        life.sendBegan = { [sendOutside] in sendOutside.began() }
         return life
     }()
-    /// The newest "Hey Life" ask on the Lock Screen and the Dynamic Island, or as a notification.
-    let heyLifeOutside = HeyLifeLiveActivity()
+    /// Life's Live Activity on the Lock Screen and the Dynamic Island, and what leads it: the newest "Hey Life" ask (or a
+    /// notification of it), the newest ask typed in the app, a slow send.
+    private let activity = LifeActivityHost()
+    private(set) lazy var heyLifeOutside = HeyLifeLiveActivity(host: activity) { [weak self] entry in
+        self?.life.thread.isWorkRunning(on: entry)
+    }
+    private lazy var askedOutside = AskedLiveActivity(host: activity)
+    private lazy var sendOutside = SendLiveActivity(host: activity)
     /// Plays recorded audio and marks it quiet for the Pendant.
     lazy var playback = PlaybackStore(library: library, sync: sync)
     /// The first pairing's questions, in the thread.
@@ -177,12 +204,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             }
             return ended.notificationOutcome(for: ownerRequest, request: request)
         }
+        // His Done and Later, tapped anywhere, are kept until Life has them.
+        life.thread.reminderRinger = ringer
         capture.notifier.actOnThread = { [weak self] action, route in
             guard let self else { return false }
             return await self.life.thread.actOnNotification(action, route: route, paired: self.life.pairedLife)
         }
         capture.notifier.threadArrived = { [weak self] pushId in
             await self?.life.showPushedExchange(pushId: pushId)
+        }
+        capture.notifier.ringShown = { [weak self] id, rungAt in
+            await self?.life.showOwnRing(of: id, rungAt: rungAt) == true
         }
         capture.notifier.removeAppointment = { [weak self] id, life, client in
             guard case .succeeded? = await self?.life.removeNotifiedAppointment(id, life: life, client: client) else {
@@ -232,16 +264,17 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         life.thread.onCancelHeyLife = { [weak self] in
             self?.heyLifeRun.cancelCheck()
         }
-        sync.onHeyLifeSwitch = { [capture, weak sync] enabled, threshold, modelSha, client in
-            capture.heyLifeShadow.setEnabled(enabled, threshold: threshold, modelSha: modelSha, client: client)
+        sync.onHeyLifeSwitch = { [capture, life, weak sync] enabled, threshold, modelSha, client in
+            if !enabled { life.thread.stopSayingStillListening() }
+            capture.heyLifeDetector.setEnabled(enabled, threshold: threshold, modelSha: modelSha, client: client)
             capture.heyLifeLiveWords.setEnabled(enabled && (sync?.feed.switches?.transcription ?? false))
         }
         sync.onHeyLifePairingReset = { [capture] in
-            capture.heyLifeShadow.resetForPairingChange()
+            capture.heyLifeDetector.resetForPairingChange()
             capture.heyLifeLiveWords.setEnabled(false)
         }
         if let library {
-            capture.heyLifeShadow.setIsQuiet(
+            capture.heyLifeDetector.setIsQuiet(
                 now: { range, now in library.isQuietOrDictatingNow(overlapping: range, at: now) },
                 full: { range, now in
                     do {
@@ -256,7 +289,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                     isActiveDictation: { library.hasActiveDictation(at: $0) },
                     quietRanges: { library.recentQuietRanges(overlapping: $0) }))
         }
-        capture.heyLifeShadow.setOnWakeCandidate { [weak self, capture, sync] start, end in
+        capture.heyLifeDetector.setOnWakeCandidate { [weak self, capture, sync] start, end in
             Task { @MainActor in
                 guard let self else { return }
                 if await self.isWakeSuppressed(start: start, end: end) {
@@ -274,14 +307,16 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 let life = sync.feed.switches?.heyLife == true ? self.life : nil
                 if let life, life.isPaired {
                     life.noteSpokenWake(start: start, end: end)
-                    // Uploads already failing a while: this ask's words won't go either, until they do.
-                    if let since = sync.uploadsFailingSince {
-                        life.thread.uploadsFailing(sentThrough: sync.uploads?.sentThrough, since: since)
-                    }
+                } else {
+                    // Posted with no ask to follow it: this is its one end here.
+                    let ending = HeyLifeWakeEnding(
+                        wake: .init(start: start, end: end), why: life == nil ? "not_known_on" : "unpaired")
+                    appEvent("hey_life.ended", ending.fields(at: .now))
                 }
                 let ask = self.heyLifeOutside.ask(holding: start)
                 sync.wakeTriggered(
-                    source: source, start: start, end: end, ask: ask?.id, hasActivity: ask?.isShowing ?? false
+                    source: source, start: start, end: end, ask: ask?.id, hasActivity: ask?.isShowing ?? false,
+                    notPosted: { [weak self] in self?.life.wakeNotPosted($0, start: start) }
                 ) {
                     [weak self] reason in
                     self?.life.thread.endSpokenWake(reason, wakeStart: start)
@@ -292,9 +327,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 if let life, life.isPaired { await life.thread.keepWarm() }
             }
         }
+        // From launch: it clears a notification an earlier run left, and hears of the activity his computer pushed.
+        _ = heyLifeOutside
+        // iOS closed Life mid-ask and its Live Activity still waits: the thread and the composer take the ask up too.
+        if let wake = life.pendingSpokenWake(), heyLifeOutside.isWaiting(for: wake) {
+            life.takeUpSpokenWake(wake)
+        }
         capture.onLiveWordsLost = { [weak self] reason in self?.life.thread.interruptSpokenWake(reason) }
         sync.onUploadsFailing = { [weak self] sentThrough, since in
             self?.life.thread.uploadsFailing(sentThrough: sentThrough, since: since)
+        }
+        sync.onSentThrough = { [weak self] in self?.life.thread.uploadsReached(through: $0) }
+        heyLifeOutside.onComputerTranscribing = { [weak self] in self?.life.thread.computerTranscribingHeyLife(ask: $0)
         }
         followThreadCached()
         capture.start(client: { [sync] in sync.client })
@@ -307,6 +351,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         titles.titleTextAttributes = [.foregroundColor: UIColor(Palette.fg)]
         // No page is open at launch: no page's file stays.
         PageTempFiles.shared.sweepAtLaunch()
+        Uploads.sweepAtLaunch()
         #if DEBUG
             E2E.start(life: life)
         #endif
@@ -321,15 +366,26 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             appleHealth.start { [sync] in sync.client }
         }
         application.registerForRemoteNotifications()
-        // The Mac drives the Hey Life Live Activity by push: register tokens over OAuth so revocation invalidates them.
-        heyLifeOutside.sendToken = { [life] hex, askId in await life.setLiveActivityToken(hex, askId: askId) }
+        // The Mac drives the Live Activity by push: register tokens over OAuth so revocation invalidates them.
+        activity.sendToken = { [life] hex, askId in await life.setLiveActivityToken(hex, askId: askId) }
         // Back online, the pendant's run goes at once; Life's reads are made again when the app comes forward.
         Task { [path, sync] in await path.follow { sync.run() } }
         // Handlers must be registered before launch ends. `.main` delivers the task on the main actor.
         if !SyncStore.backgroundTaskID.isEmpty {
+            // Each contact sets the reminders' own notifications again, a new zone's too.
+            ringerWatches = [UIApplication.didBecomeActiveNotification, .NSSystemTimeZoneDidChange].map { name in
+                NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        _ = Task { await self?.syncRings() }
+                    }
+                }
+            }
             BGTaskScheduler.shared.register(forTaskWithIdentifier: SyncStore.backgroundTaskID, using: .main) {
-                [sync] task in
-                MainActor.assumeIsolated { sync.handle(task) }
+                [sync, weak self] task in
+                MainActor.assumeIsolated {
+                    sync.handle(task)
+                    Task { await self?.syncRings() }
+                }
             }
         }
         return true
@@ -346,8 +402,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     private lazy var heyLifeRun = makeHeyLifeRun()
 
     private func makeHeyLifeRun() -> HeyLifeRun {
-        let (capture, sync, library, thread) = (capture, sync, library, life.thread)
-        let (words, smartTurn) = (capture.heyLifeLiveWords, capture.smartTurn)
+        let (capture, sync, library, thread, api) = (capture, sync, library, life.thread, life.api)
+        let (words, voice) = (capture.heyLifeLiveWords, capture.heyLifeDetector.voice)
         return HeyLifeRun(
             HeyLifeRun.Needs(
                 now: { .now },
@@ -361,14 +417,15 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                         == true
                 },
                 listen: { [weak self] isOn in
-                    guard isOn else { return capture.heyLifeShadow.setOnLevel(nil) }
-                    capture.heyLifeShadow.setOnLevel { [weak self] level, at, start, frames, pcm in
+                    guard isOn else { return capture.heyLifeDetector.setOnLevel(nil) }
+                    capture.heyLifeDetector.setOnLevel { [weak self] level, at, start, frames, pcm in
                         Task { @MainActor in
                             self?.heyLifeRun.heardPage(level: level, at: at, start: start, frames: frames, pcm: pcm)
                         }
                     }
                 },
                 retained: { HeyLifeLiveWords.decode(words.retainedChunks(since: $0)) },
+                frames: { voice.hear($0, start: $1).frames },
                 followWords: { [weak self] ask, since, isContinuation, rehearOnce in
                     words.follow(
                         listening: ask, since: since, isContinuation: isContinuation, rehearOnce: rehearOnce,
@@ -378,20 +435,22 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                         words: { [weak self] preview in await self?.heyLifeRun.heardLiveWords(preview) },
                         onEmptyRehear: { ask, since in await thread.rehearFoundNoSpeech(ask: ask, since: since) })
                 },
-                keepSmartTurn: { await smartTurn.keep($0) },
-                forgetSmartTurn: { await smartTurn.forget() },
-                smartTurn: { await smartTurn.probability(from: $0, to: $1) },
-                verifiedWords: { await words.verifiedWords(ask: $0, within: $1, onSkip: $2, verify: $3) },
+                requestEnd: { lines in try? await api.readHeyLifeRequestEnd(lines: lines) },
+                verifiedWords: {
+                    await words.verifiedWords(ask: $0, through: $1, within: $2, onSkip: $3, verify: $4)
+                },
                 verdict: { await Self.voiceCheck(sync, $0, from: $1, to: $2, isContinuation: $3) },
                 heardLevel: { thread.heardLevel($0, at: $1) },
                 heardWords: {
                     thread.heardWords($0.words, start: $0.audioStart, end: $0.audioEnd, ask: $0.ask)
                 },
-                speechEnded: { wakeStart, end in
-                    thread.speechEnded(wakeStart: wakeStart, at: end)
-                    sync.speechEnded(source: CaptureStore.deviceID, wakeStart: wakeStart, at: end)
+                speechEnded: { wakeStart, end, request in
+                    thread.speechEnded(wakeStart: wakeStart, at: end, request: request)
+                    sync.speechEnded(
+                        source: CaptureStore.deviceID, wakeStart: wakeStart, at: end, isClosed: request != nil)
                 },
                 dismissHeld: { thread.dismissHeldHeyLife(ask: $0) },
+                checking: { thread.checkingHeyLife(ask: $0, $1) },
                 send: { words, ask, speechEnd in
                     thread.sendHeyLifeWords(
                         words.text, ask: ask, speechEnd: speechEnd, audioStart: words.audioStart,
@@ -436,7 +495,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     ) async -> HeyLifeLiveWords.Heard {
         guard let client = sync.client else { return .held }
         do {
-            return .words(try await client.heyLifeWords(ogg, from: from, to: to, isContinuation: isContinuation))
+            let heard = try await client.heyLifeWords(ogg, from: from, to: to, isContinuation: isContinuation)
+            let timed = heard.words ?? []
+            return .words(heard.text, timed: timed.map { .init(text: $0.text, start: $0.start, end: $0.end) })
         } catch ServerClient.ClientError.server(status: 503, "held"?, _) {
             return .held
         } catch ServerClient.ClientError.server(status: 503, _?, _) {
@@ -508,20 +569,35 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 
     /// The server's silent push (`"voice": "processing"`): words or a summary landed, or blocks are wanted; or Life's
-    /// cards that left its inbox, whose notifications go. A push carries its kind and ids, never words: an alert's fixed
+    /// cards that closed, whose notifications go; or a new card's alert, which wakes the app too. A push carries its kind and ids, never words: an alert's fixed
     /// words per kind go through the notification center instead.
     func application(
         _ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any]
     ) async -> UIBackgroundFetchResult {
         if case .removed(let gone)? = NotificationRoute(userInfo: userInfo) {
             await LifeStore.removeNotifications(sparingResults: true) { gone.contains($0) }
-            // The badge follows the same read: what left the inbox no longer counts.
+            // The badge follows the same read: what closed no longer counts.
             await life.refreshItems(sparingResults: true)
+            await syncRings()
             if !sync.feed.pushTokenRegistered { application.registerForRemoteNotifications() }
             return .newData
         }
+        // An answer of Life's may have set or moved a reminder.
+        if userInfo["kind"] as? String == "thread.answered" {
+            await syncRings()
+            return .newData
+        }
+        // A new card's alert, which also wakes the app: the Home Screen widget shows it without him opening Life.
+        if userInfo["kind"] as? String == "requestForOwner.new" {
+            await life.refreshHomeGlance()
+            return .newData
+        }
         guard userInfo["voice"] as? String == "processing" else { return .noData }
+        // Beside the sync, never after it: iOS gives both about 30 s.
+        async let glance: Void = life.refreshHomeGlance(atMostEvery: 10 * 60)
         await sync.pushed()
+        await glance
+        await syncRings()
         return .newData
     }
 }
@@ -550,5 +626,17 @@ extension View {
         environment(app.capture).environment(\.library, app.library).environment(app.sync).environment(app.life)
             .environment(app.playback).environment(app.appleHealth).environment(app.onboarding)
             .environment(\.facePictures, (app.life.parties.pictures).images)
+            .stores(in: app.life)
+    }
+
+    /// What Life says, each kind in its own store, read from here and never through `LifeStore`
+    /// (`scripts/gates/ios-life-store.test.ts`): each is one instance, for as long as `life` is.
+    func stores(in life: LifeStore) -> some View {
+        environment(life.cards).environment(life.messaging).environment(life.thread).environment(life.composers)
+            .environment(life.hostUpdates).environment(life.parties).environment(life.toasts)
+            .environment(life.designReadStore).environment(life.settingsStore).environment(life.instructionsStore)
+            .environment(life.integrationsStore).environment(life.agentsStore).environment(life.agentWorkStore)
+            .environment(life.peopleStore).environment(life.personStore).environment(life.mattersStore)
+            .environment(life.linksStore)
     }
 }

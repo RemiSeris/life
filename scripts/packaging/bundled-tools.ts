@@ -1,30 +1,93 @@
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, readdir, rename, rm } from "node:fs/promises";
-import { join } from "node:path";
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
-import { digest } from "@life/server/src/core/hash";
+import { digest, sha256Hasher } from "@life/server/src/core/hash";
 import {
   cachedDownload,
   GIT_SOURCE,
   GIT_VERSION,
+  GOG_SOURCE,
   GOG_VERSION,
-  gogRelease,
+  MATURIN,
+  RUST_PARTS,
+  SYNAPSE_SOURCE,
+  SYNAPSE_VERSION,
 } from "@life/server/src/core/pinned";
-import { exec, execOk } from "@life/server/src/core/proc";
+import { allowlistEnv, exec, execOk } from "@life/server/src/core/proc";
 import { NETWORKS } from "@life/server/src/sources/shared/networks";
 
 import { parseScriptArgs } from "../shared/script-cli";
 
-// The programs Life runs that a new Mac does not have, built or fetched at a pinned version for Life.app (scripts/packaging/app.ts):
+// The programs Life runs that a new Mac does not have, built at a pinned version for Life.app (scripts/packaging/app.ts):
 // git (macOS has none until the developer tools are installed, #1515) and gog in `Helpers/tools/bin`, one folder on the
 // PATH of the helper and its agents (`apps/mac/Sources/LifeApp/Helper.swift`), and each messaging bridge in
-// `Helpers/bridges/<network>` (`bundledBridge`, `host/messaging/bridges.ts`), so nothing is built with `go` on the user's Mac.
+// `Helpers/bridges/<network>` (`bundledBridge`, `host/bridges/bridges.ts`), so nothing is built with `go` on the user's Mac.
+// The bridges' homeserver, Synapse, is a wheel in `Resources/life/synapse` (`bundleSynapse`), which uv installs from there.
 // Each is for the build machine's chip. A bridge's pinned git ref is in `NETWORKS` (`ref`, a release tag or full commit SHA): bump one there to ship a newer
-// bridge. Built git and bridge binaries are cached unsigned under `<cache>` (`git-*`, `bridges-bin/*`) so repeat builds only copy and sign.
-// A checkout builds the bridges alone: `bun scripts/packaging/bundled-tools.ts <folder>`, then `LIFE_BRIDGES_DIR=<folder>`.
+// bridge. Built binaries are cached unsigned under `<cache>` (`git-*`, `gog-*`, `bridges-bin/*`, `synapse-*`) so repeat builds only copy and sign.
+// A checkout builds the bridges and Synapse alone: `bun scripts/packaging/bundled-tools.ts <folder>`, then
+// `LIFE_BRIDGES_DIR=<folder>` and `UV_FIND_LINKS=<folder>`.
 
 /** Programs git runs as separate files that we keep: the rest of its install is scripts, extra tools and the manual. */
 const GIT_KEPT = ["git", "git-remote-http", "git-http-fetch"];
+
+/** The oldest macOS Life.app opens on (`LSMinimumSystemVersion`). */
+export const MACOS_MINIMUM = "14.0";
+/** Without a target, a C or Go program needs the build machine's own macOS. Go's flags replace its defaults, so they keep `-O2 -g`. */
+const CGO_FLAGS = `-O2 -g -mmacosx-version-min=${MACOS_MINIMUM}`;
+const MACOS_TARGET = {
+  CGO_CFLAGS: CGO_FLAGS,
+  CGO_LDFLAGS: CGO_FLAGS,
+  MACOSX_DEPLOYMENT_TARGET: MACOS_MINIMUM,
+};
+
+/** Throws when the program `file` needs a newer macOS than `MACOS_MINIMUM`, or does not say which it needs. */
+async function checkMacOSMinimum(file: string) {
+  // One per chip in a universal file; `LC_VERSION_MIN_MACOSX` is how programs built for macOS 10.13 and older say it.
+  const needs = [
+    ...(await execOk(["otool", "-l", file])).matchAll(
+      /\bminos (\S+)|LC_VERSION_MIN_MACOSX\n.*\n\s*version (\S+)/gu
+    ),
+  ].map((m) => m[1] ?? m[2] ?? "");
+  const newer = needs.find((v) => Number.parseFloat(v) > Number(MACOS_MINIMUM));
+  if (needs.length === 0 || newer !== undefined) {
+    throw new Error(
+      `${file} needs macOS ${newer ?? "(unknown)"}, Life.app opens on ${MACOS_MINIMUM}`
+    );
+  }
+}
+
+/** The first four bytes of a macOS program or library: one chip, or universal. */
+const MACH_O = new Set(["cffaedfe", "cafebabe", "cafebabf"]);
+
+/** Throws when any program or library in the folder `app` needs a newer macOS than Life.app opens on, whoever built it. */
+export async function checkAppMacOSMinimum(app: string) {
+  const entries = await readdir(app, { recursive: true, withFileTypes: true });
+  for (const entry of entries) {
+    const file = join(entry.parentPath, entry.name);
+    if (
+      entry.isFile() &&
+      MACH_O.has(
+        Buffer.from(await Bun.file(file).slice(0, 4).arrayBuffer()).toString(
+          "hex"
+        )
+      )
+    ) {
+      await checkMacOSMinimum(file);
+    }
+  }
+}
 
 /** `file` is the program of this name in `dir`, signed by `sign`. */
 type Sign = (file: string) => Promise<unknown>;
@@ -40,14 +103,20 @@ const GIT_MAKE = [
 ];
 
 /**
- * git's install, built from its pinned source once per source, make line, chip and compiler, and kept in `cache`
+ * git's install, built from its pinned source once per source, make line, macOS target, chip and compiler, and kept in `cache`
  * (unsigned: a build signs its own copy). It lands whole or not at all.
  */
 async function builtGit(cache: string) {
   const compiler = await execOk(["cc", "--version"]);
   const key = digest(
     "sha256",
-    JSON.stringify([GIT_SOURCE.sha256, GIT_MAKE, process.arch, compiler]),
+    JSON.stringify([
+      GIT_SOURCE.sha256,
+      GIT_MAKE,
+      MACOS_TARGET,
+      process.arch,
+      compiler,
+    ]),
     16
   );
   const built = join(cache, `git-${GIT_VERSION}-${key}`);
@@ -65,8 +134,10 @@ async function builtGit(cache: string) {
   ]);
   await execOk([...GIT_MAKE, `DESTDIR=${stage}`, "install"], {
     cwd: src,
+    env: { ...process.env, ...MACOS_TARGET },
     timeout: 1_800_000,
   });
+  await checkMacOSMinimum(join(stage, "usr/bin/git"));
   await rename(stage, built);
   await rm(partial, { force: true, recursive: true });
   return built;
@@ -102,18 +173,9 @@ export async function bundleGit(tools: string, cache: string, sign: Sign) {
   );
 }
 
-/** gog, from its pinned release, into `tools/bin`. */
-export async function bundleGog(tools: string, cache: string, sign: Sign) {
-  const pin = gogRelease(process.arch === "arm64" ? "arm64" : "amd64");
-  await mkdir(join(tools, "bin"), { recursive: true });
-  await execOk([
-    ...["tar", "-xzf", await cachedDownload(pin, cache)],
-    ...["-C", join(tools, "bin"), "gog"],
-  ]);
-  await sign(join(tools, "bin", "gog"));
-}
-
 const COMMIT_SHA = /^[0-9a-f]{40}$/i;
+/** The source's own bytes: Git for Windows otherwise rewrites line ends, which a bridge embeds in its program. */
+const AS_WRITTEN = ["-c", "core.autocrlf=false"];
 
 /** `url` at `ref` (a release tag or full commit SHA) in `src`: a clone already there is reused (a slow network fails `git clone`); a new one lands whole or not at all. */
 export async function cloneAtRef(url: string, ref: string, src: string) {
@@ -135,11 +197,23 @@ export async function cloneAtRef(url: string, ref: string, src: string) {
         timeout: 300_000,
       }
     );
-    await execOk(["git", "-C", partial, "checkout", "-q", "FETCH_HEAD"]);
+    await execOk([
+      ...["git", ...AS_WRITTEN, "-C", partial],
+      ...["checkout", "-q", "FETCH_HEAD"],
+    ]);
   } else {
     await execOk(
       [
-        ...["git", "clone", "-q", "--depth", "1", "--branch", ref],
+        ...[
+          "git",
+          ...AS_WRITTEN,
+          "clone",
+          "-q",
+          "--depth",
+          "1",
+          "--branch",
+          ref,
+        ],
         ...[url, partial],
       ],
       { timeout: 300_000 }
@@ -150,7 +224,6 @@ export async function cloneAtRef(url: string, ref: string, src: string) {
 }
 
 const BRIDGE_GO_BUILD = [
-  "go",
   "build",
   "-p",
   "2",
@@ -170,9 +243,44 @@ interface BridgePlan {
   src: string;
 }
 
+/** The computer a set of bridges is built for: what differs between Life.app and the Windows package. */
+export interface BridgeTarget {
+  /** Throws when the built program `file` would not run on a user's computer. */
+  check: (
+    file: string,
+    built: { cmd: string; src: string }
+  ) => Promise<unknown>;
+  /** The program's file ending. */
+  exe: "" | ".exe";
+  /** Go's flags that this one bridge needs more than the others. */
+  flags?: (built: { cmd: string; src: string }) => Promise<string[]>;
+  /** What the build depends on beside the source and `BRIDGE_GO_BUILD`: a change of any builds again. */
+  key: () => Promise<unknown[]>;
+  /** Go and the environment it builds in, asked for only when something is built. */
+  tools: () => Promise<{ env: Record<string, string | undefined>; go: string }>;
+}
+
+const MAC_BRIDGES: BridgeTarget = {
+  check: checkMacOSMinimum,
+  exe: "",
+  key: async () => [
+    MACOS_TARGET,
+    process.arch,
+    ...(
+      await Promise.all([
+        execOk(["go", "version"]),
+        execOk(["cc", "--version"]),
+      ])
+    ).map((version) => version.trim()),
+  ],
+  tools: () =>
+    Promise.resolve({ env: { ...process.env, ...MACOS_TARGET }, go: "go" }),
+};
+
 const buildUncachedBridges = async (
   uncached: BridgePlan[],
-  binCache: string
+  binCache: string,
+  target: BridgeTarget
 ): Promise<void> => {
   const repos = new Map<string, { ref: string; repo: string }>();
   for (const { ref, repo, src } of uncached) {
@@ -180,7 +288,8 @@ const buildUncachedBridges = async (
       repos.set(src, { ref, repo });
     }
   }
-  await Promise.all([
+  const [{ env, go }] = await Promise.all([
+    target.tools(),
     mkdir(binCache, { recursive: true }),
     ...[...repos.entries()].map(([src, { ref, repo }]) =>
       cloneAtRef(`https://github.com/${repo}`, ref, src)
@@ -189,45 +298,41 @@ const buildUncachedBridges = async (
   for (const { cachedBin, cmd, src } of uncached) {
     const partial = `${cachedBin}.partial`;
     await rm(partial, { force: true });
-    await execOk([...BRIDGE_GO_BUILD, "-o", partial, `./${cmd}`], {
-      cwd: src,
-      timeout: 1_800_000,
-    });
+    const flags = (await target.flags?.({ cmd, src })) ?? [];
+    await execOk(
+      [go, ...BRIDGE_GO_BUILD, ...flags, "-o", partial, `./${cmd}`],
+      { cwd: src, env, timeout: 1_800_000 }
+    );
+    await target.check(partial, { cmd, src });
     await rename(partial, cachedBin);
   }
 };
 
 /**
- * Every network's bridge, built from its pinned ref's source (Go, on this machine) into `dest/<network>`.
- * Source clones live in `<cache>/bridges-src` and compiled unsigned binaries in `<cache>/bridges-bin`
- * keyed by repo, ref, command, flags, chip, Go version and C compiler (matching `builtGit`).
+ * Every network's bridge, built from its pinned ref's source (Go, on this machine) into `dest/<network>` (`.exe` on
+ * Windows). Source clones live in `<cache>/bridges-src` and compiled unsigned binaries in `<cache>/bridges-bin`, keyed by
+ * repo, ref, command, flags and the target's own key. Each network's cached program is returned.
  */
-export async function bundleBridges(dest: string, cache: string, sign?: Sign) {
+export async function bundleBridges(
+  dest: string,
+  cache: string,
+  { sign, target = MAC_BRIDGES }: { sign?: Sign; target?: BridgeTarget } = {}
+) {
   await mkdir(dest, { recursive: true });
   const srcCache = join(cache, "bridges-src");
   const binCache = join(cache, "bridges-bin");
-  const [goVersion, compiler] = await Promise.all([
-    execOk(["go", "version"]),
-    execOk(["cc", "--version"]),
-  ]);
-  const plans: BridgePlan[] = NETWORKS.map((n) => {
+  const targetKey = await target.key();
+  const plans = NETWORKS.map((n) => {
     const key = digest(
       "sha256",
-      JSON.stringify([
-        n.repo,
-        n.ref,
-        n.cmd,
-        BRIDGE_GO_BUILD,
-        process.arch,
-        goVersion.trim(),
-        compiler.trim(),
-      ]),
+      JSON.stringify([n.repo, n.ref, n.cmd, BRIDGE_GO_BUILD, ...targetKey]),
       BRIDGE_KEY_HEX_LEN
     );
     return {
-      bin: join(dest, n.name),
+      bin: join(dest, `${n.name}${target.exe}`),
       cachedBin: join(binCache, `${n.name}-${key}`),
       cmd: n.cmd,
+      name: n.name,
       ref: n.ref,
       repo: n.repo,
       src: join(srcCache, `${n.repo.replace("/", "-")}-${n.ref}`),
@@ -238,7 +343,7 @@ export async function bundleBridges(dest: string, cache: string, sign?: Sign) {
   );
   const uncached = plans.filter((_, i) => !present[i]);
   if (uncached.length > 0) {
-    await buildUncachedBridges(uncached, binCache);
+    await buildUncachedBridges(uncached, binCache, target);
   }
   await Promise.all(
     plans.map(async ({ bin, cachedBin }) => {
@@ -246,17 +351,202 @@ export async function bundleBridges(dest: string, cache: string, sign?: Sign) {
       await sign?.(bin);
     })
   );
+  return plans.map(({ cachedBin, name }) => ({ cachedBin, name }));
 }
 
-/** The licences and sources a copy of these programs carries (GPL v2 for git, AGPL for the mautrix bridges). */
+const GOG_GO_BUILD = [
+  ...["go", "build", "-p", "2", "-trimpath"],
+  `-ldflags=-s -w -X github.com/openclaw/gogcli/internal/cmd.version=v${GOG_VERSION}`,
+];
+
+/** gog, from its pinned source, into `tools/bin`: its own release needs macOS 15. Built once per source, flags, macOS target, chip, Go and C compiler, as the bridges are. */
+export async function bundleGog(tools: string, cache: string, sign: Sign) {
+  const compilers = await Promise.all([
+    execOk(["go", "version"]),
+    execOk(["cc", "--version"]),
+  ]);
+  const key = digest(
+    "sha256",
+    JSON.stringify([
+      GOG_SOURCE,
+      GOG_GO_BUILD,
+      MACOS_TARGET,
+      process.arch,
+      compilers,
+    ]),
+    16
+  );
+  const built = join(cache, `gog-${GOG_VERSION}-${key}`);
+  if (!existsSync(built)) {
+    const src = join(cache, `gog-src-${GOG_SOURCE.commit}`);
+    const partial = `${built}.partial`;
+    await mkdir(cache, { recursive: true });
+    await cloneAtRef(GOG_SOURCE.url, GOG_SOURCE.commit, src);
+    await rm(partial, { force: true });
+    await execOk([...GOG_GO_BUILD, "-o", partial, "./cmd/gog"], {
+      cwd: src,
+      // cgo on, as in gog's own Mac release.
+      env: { ...process.env, ...MACOS_TARGET, CGO_ENABLED: "1" },
+      timeout: 1_800_000,
+    });
+    await checkMacOSMinimum(partial);
+    await rename(partial, built);
+  }
+  await mkdir(join(tools, "bin"), { recursive: true });
+  await copyFile(built, join(tools, "bin", "gog"));
+  await sign(join(tools, "bin", "gog"));
+}
+
+/** maturin's arguments. */
+const SYNAPSE_BUILD = [
+  "build",
+  "--release",
+  "--locked",
+  "--strip",
+  "--jobs",
+  "6",
+];
+/**
+ * All the build is given, so nothing else on the machine (a key in its environment, a compiler flag, another Rust) reaches
+ * it or changes the wheel unseen by its cache key: macOS's own programs, Life's target and the developer tools in use.
+ */
+const synapseBuildEnv = () =>
+  allowlistEnv(["DEVELOPER_DIR"], {
+    ...MACOS_TARGET,
+    PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+  });
+/** Synapse's one compiled file, inside its wheel. */
+const SYNAPSE_LIBRARY = "synapse/synapse_rust.abi3.so";
+
+/**
+ * Synapse's wheel, unpacked in a folder of its own name, built from its pinned source with pinned tools (its crates are
+ * checked against the source's own `Cargo.lock`) once per pin, build line, macOS target and C compiler, and kept in
+ * `cache` (unsigned). The tools go with the build: only the wheel is kept. It builds in the system's temporary folder: cargo
+ * reads a `.cargo/config.toml` in every folder above the source, so under a home folder it would read that person's.
+ */
+async function builtSynapse(cache: string) {
+  if (process.arch !== "arm64") {
+    throw new Error("Synapse's wheel is built on Apple silicon only");
+  }
+  const env = synapseBuildEnv();
+  const key = digest(
+    "sha256",
+    JSON.stringify([
+      [SYNAPSE_SOURCE, MATURIN, ...RUST_PARTS],
+      SYNAPSE_BUILD,
+      env,
+      await execOk(["cc", "--version"], { env }),
+    ]),
+    16
+  );
+  const built = join(cache, `synapse-${SYNAPSE_VERSION}-${key}`);
+  if (existsSync(built)) {
+    return built;
+  }
+  const partial = `${built}.partial`;
+  const work = await mkdtemp(join(tmpdir(), "life-synapse-"));
+  try {
+    const src = join(work, "src");
+    const rust = join(work, "rust");
+    const wheels = join(work, "wheels");
+    await rm(partial, { force: true, recursive: true });
+    await Promise.all(
+      [src, join(rust, "bin"), partial].map((d) =>
+        mkdir(d, { recursive: true })
+      )
+    );
+    // Unpacked in turn: Rust's parts share one folder.
+    for (const [pin, dir, strip] of [
+      [SYNAPSE_SOURCE, src, "1"],
+      [MATURIN, join(rust, "bin"), "0"],
+      ...RUST_PARTS.map((part) => [part, rust, "2"] as const),
+    ] as const) {
+      const file = await cachedDownload(pin, work);
+      await execOk(
+        ["tar", "-xf", file, "-C", dir, "--strip-components", strip],
+        { timeout: 300_000 }
+      );
+    }
+    const maturin = join(rust, "bin", "maturin");
+    await execOk([maturin, ...SYNAPSE_BUILD, "--out", wheels], {
+      cwd: src,
+      env: {
+        ...env,
+        CARGO_HOME: join(work, "cargo"),
+        HOME: work,
+        PATH: `${join(rust, "bin")}:${env.PATH}`,
+        TMPDIR: work,
+      },
+      timeout: 1_800_000,
+    });
+    const [wheel] = await readdir(wheels);
+    if (wheel === undefined) {
+      throw new Error("maturin built no Synapse wheel");
+    }
+    const files = join(partial, wheel);
+    await execOk(["ditto", "-x", "-k", join(wheels, wheel), files]);
+    await checkMacOSMinimum(join(files, SYNAPSE_LIBRARY));
+    await rename(partial, built);
+  } finally {
+    await rm(work, { force: true, recursive: true });
+  }
+  return built;
+}
+
+/**
+ * Synapse's wheel in the folder `dest`, its compiled file signed by `sign`: Apple's notarization looks inside archives,
+ * and the app's own scan and signature do not. The wheel's list of its files (`RECORD`) says the signed file's digest.
+ */
+export async function bundleSynapse(dest: string, cache: string, sign?: Sign) {
+  await packSynapse(await builtSynapse(cache), dest, sign);
+}
+
+/** The wheel unpacked in `built`, its compiled file signed and listed again, packed into `dest`. */
+export async function packSynapse(built: string, dest: string, sign?: Sign) {
+  const [wheel] = await readdir(built);
+  if (wheel === undefined) {
+    throw new Error(`no Synapse wheel in ${built}`);
+  }
+  const files = join(dest, ".unpacked");
+  await mkdir(dest, { recursive: true });
+  await execOk(["ditto", "--norsrc", join(built, wheel), files]);
+  await sign?.(join(files, SYNAPSE_LIBRARY));
+  const library = await readFile(join(files, SYNAPSE_LIBRARY));
+  const sha256 = sha256Hasher().update(library).digest("base64url");
+  const record = join(
+    files,
+    `matrix_synapse-${SYNAPSE_VERSION}.dist-info`,
+    "RECORD"
+  );
+  const lines = (await readFile(record, "utf-8")).split("\n");
+  const at = lines.findIndex((l) => l.startsWith(`${SYNAPSE_LIBRARY},`));
+  if (at === -1) {
+    throw new Error(`${wheel} does not list ${SYNAPSE_LIBRARY}`);
+  }
+  lines[at] = `${SYNAPSE_LIBRARY},sha256=${sha256},${library.length}`;
+  await writeFile(record, lines.join("\n"));
+  const out = resolve(dest, wheel);
+  await rm(out, { force: true });
+  await execOk(["zip", "-qrXD", out, "."], { cwd: files });
+  await rm(files, { force: true, recursive: true });
+}
+
+/** Each bridge's licence and where its source is; `changed` says what a target changed in one. */
+export const bridgeNotices = (
+  changed: Partial<Record<(typeof NETWORKS)[number]["name"], string>> = {}
+) =>
+  NETWORKS.map(
+    (n) =>
+      `${n.label} bridge ${n.ref}, AGPL v3 (mautrix) or its own licence: built ${changed[n.name] ?? "unchanged"} from https://github.com/${n.repo}/tree/${n.ref}`
+  );
+
+/** The licences and sources a copy of these programs carries (GPL v2 for git, AGPL for the mautrix bridges and Synapse). */
 export const bundledNotice = () =>
   [
     `git ${GIT_VERSION}, GPL v2: built unchanged from ${GIT_SOURCE.url}`,
-    `gog ${GOG_VERSION}, MIT: https://github.com/steipete/gogcli/tree/v${GOG_VERSION}`,
-    ...NETWORKS.map(
-      (n) =>
-        `${n.label} bridge ${n.ref}, AGPL v3 (mautrix) or its own licence: built unchanged from https://github.com/${n.repo}/tree/${n.ref}`
-    ),
+    `gog ${GOG_VERSION}, MIT: built unchanged from ${GOG_SOURCE.url}/tree/${GOG_SOURCE.commit}`,
+    `Synapse ${SYNAPSE_VERSION}, AGPL v3: built unchanged from ${SYNAPSE_SOURCE.url}`,
+    ...bridgeNotices(),
     "",
   ].join("\n");
 
@@ -266,8 +556,9 @@ if (import.meta.main) {
   } = parseScriptArgs({ allowPositionals: true });
   if (!dest) {
     throw new Error(
-      "usage: bun scripts/packaging/bundled-tools.ts <folder for the bridges>"
+      "usage: bun scripts/packaging/bundled-tools.ts <folder for the bridges and Synapse>"
     );
   }
   await bundleBridges(dest, join(dest, ".build"));
+  await bundleSynapse(dest, join(dest, ".build"));
 }

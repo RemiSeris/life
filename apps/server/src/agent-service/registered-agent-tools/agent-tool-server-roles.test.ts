@@ -11,6 +11,8 @@ import { clock } from "../../core/clock";
 import * as outputs from "../../core/outputs";
 import * as platform from "../../core/platform";
 import { setSettings, settings } from "../../core/settings";
+import { voiceChannelOf } from "../../events/event-channels";
+import { saysOf } from "../../host/http/mcp-tool";
 import { canSignInNow } from "../../memory/asks/sign-in-ready";
 import { rpc, token } from "../../test-data/connector/mcp-test-harness";
 import { register } from "../assignments/assignment-writes";
@@ -26,6 +28,7 @@ import {
   on,
   seeding,
 } from "../test-support/test-agent-service";
+import { mainSessionToolsOf } from "./main-session-tools";
 
 const dir = mkdtempSync(join(tmpdir(), "agent-tools-roles-"));
 const service: AgentService = {
@@ -259,30 +262,32 @@ const ROLE_TOOL_SERVERS: Record<
       "change_directory_entry",
       "change_local_chat_state",
       "change_registered_agent",
+      "change_reminder",
       "change_setting",
       "change_todo_item",
       "correct_memory",
-      "create_artifact_draft",
       "create_matter",
+      "create_web_page_draft",
       "delete_from_memory",
       "forward_owner_ask_to_agent",
+      "keep_picture",
       "open_mac_setup_step",
-      "publish_artifact",
-      "read_artifact_context",
+      "publish_web_page",
       "read_assignment",
+      "read_web_pages",
       "remove_or_restore_life_appointment",
       "request_host_update",
       "request_owner_face_id",
       "revoke_paired_app",
       "save_owner_words_to_memory",
       "submit_request_for_owner",
-      "take_down_artifact",
-      "update_artifact_preferences",
+      "take_down_web_page",
+      "update_web_page_preferences",
     ],
     // Each tool as its short line, its tool page beside the agent tool server (`readsServerOf`); +150 for
     // `request_owner_face_id` (#4269, Face ID checks on his ask); +150 for
-    // `publish_artifact` and `take_down_artifact`.
-    total: 8600,
+    // `publish_web_page` and `take_down_web_page`; +170 for `change_reminder` (23 Dec 2026).
+    total: 8770,
   },
   worker: {
     longest: 850,
@@ -290,24 +295,25 @@ const ROLE_TOOL_SERVERS: Record<
       "answer_assignment_question",
       "ask_owner_to_unlock_host",
       "change_setting",
-      "create_artifact_draft",
       "create_matter",
+      "create_web_page_draft",
       "end_matter_steps",
       "finish_assignment",
-      "publish_artifact",
+      "keep_picture",
+      "publish_web_page",
       "read_agent_turn_context",
-      "read_artifact_context",
       "read_assignment_origin_conversation",
       "read_assignment_question",
       "read_contested_request",
       "read_forwarded_owner_ask",
+      "read_web_pages",
       "read_work_result",
       "replace_matter_work_notes",
       "report_work_result",
       "request_owner_face_id",
       "set_assignment_wake_conditions",
       "submit_request_for_owner",
-      "take_down_artifact",
+      "take_down_web_page",
     ],
     total: 7600,
   },
@@ -333,6 +339,25 @@ test("each role's agent tool server lists its own tools alone, within its descri
     expect(Math.max(...sizes)).toBeLessThanOrEqual(longest);
     expect(sizes.reduce((n, size) => n + size, 0)).toBeLessThanOrEqual(total);
   }
+});
+
+test("main-told-every-wait: the main session's hand-over page names what an agent can wait for, speech only while Voice is on", () => {
+  const voice = voiceChannelOf(dir);
+  const pageWith = (block: () => string | null) => {
+    const forward = mainSessionToolsOf({
+      ...service,
+      channels: [{ ...voice, block }],
+    }).find((t) => t.name === "forward_owner_ask_to_agent");
+    return saysOf(forward?.says ?? "")[1] ?? "";
+  };
+  expect(pageWith(() => null)).toContain(
+    "said out loud in a recorded conversation"
+  );
+  expect(pageWith(() => null)).toContain("the end of a call (`call.ended`");
+  const off = pageWith(() => "Voice is off");
+  expect(off).toContain("wait for a message or mail, an arrival");
+  expect(off).not.toContain("said out loud");
+  expect(off).not.toContain("call.ended");
 });
 
 test("thread-visual-his-alone: a drawn Ask Life answer opens for his app and his main session, never for a paired agent or a worker", async () => {

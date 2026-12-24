@@ -21,6 +21,7 @@ const TOOL_DOMAINS: Record<string, readonly string[]> = {
   "appointment-tools.ts": [
     "remove_or_restore_life_appointment",
     "read_life_calendar_appointment",
+    "read_next_calendar_event",
   ],
   "owner-request-tools.ts": [
     "answer_request_for_owner",
@@ -41,6 +42,7 @@ const TOOL_DOMAINS: Record<string, readonly string[]> = {
   "life-status-tools.ts": [
     "read_action_log",
     "read_hey_life_readiness",
+    "read_hey_life_request_end",
     "read_integrations",
     "read_life_status",
     "read_memory_changes",
@@ -73,6 +75,7 @@ const TOOL_DOMAINS: Record<string, readonly string[]> = {
   ],
   "money-tools.ts": ["read_payments", "read_model_spending"],
   "host-tools.ts": ["sleep_host"],
+  "ai-account-tools.ts": ["change_ai_account"],
   "pairing-tools.ts": ["mint_pairing_code", "revoke_paired_app"],
   "setting-tools.ts": [
     "change_setting",

@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdtempSync, realpathSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { isMainThread } from "node:worker_threads";
@@ -12,6 +12,9 @@ import { IS_COMPILED_HELPER } from "./helper-environment";
  */
 export const LIFE_CODE_DIR =
   process.env.LIFE_CODE_DIR ?? join(import.meta.dir, "..", "..", "..", "..");
+/** The file of a skill Life ships for its agents. */
+export const lifeSkillFileOf = (name: "frontend-design" | "web-automation") =>
+  join(LIFE_CODE_DIR, "assets", "default-skills", name, "SKILL.md");
 /** Life's entry in a checkout (`bun life`): the compiled exe carries its own. */
 const LIFE_ENTRY = join(
   LIFE_CODE_DIR,
@@ -102,7 +105,9 @@ export const EMBEDDED_T3_BASE = agentServicePath("t3");
 export const AGENT_CHOICES = agentServicePath("agent-choices.json");
 /** Latest memory-provider subscription quota reading written by `quota()` (`models/llm.ts`). Rebuildable. */
 export const MEMORY_QUOTA_STATE = stateFile("memory-quota.json");
-/** Rebuildable host-local folder for generated visuals (`visuals/asks/`, `visuals/matters/`; `KEPT_OUT`, `.claude/rules/derived.md`). */
+/** What Life would say first when he opens the app, or that it would say nothing (`host/life-thread/first-message.ts`). Rebuildable, never exported. */
+export const FIRST_MESSAGE_STATE = stateFile("first-message.json");
+/** Rebuildable host-local folder for generated visuals (`visuals/asks/`, `visuals/matters/`, `visuals/people/`; `KEPT_OUT`, `.claude/rules/derived.md`). */
 export const VISUALS_STATE_DIR = stateFile("visuals");
 /** Why the agent service's helper last parked: the store step's error and when (`agent-service.ts`); the Agents card reads it against the helper's start. */
 export const AGENT_SERVICE_PARKED = agentServicePath("parked.json");
@@ -116,6 +121,12 @@ export const CHAT_CHANGES = stateFile("chat-changes.sqlite");
 export const CHAT_CHANGES_WRITTEN = stateFile("chat-changes.stamp");
 /** What a model made of each chat against his chat filters (`host/messaging/chat-filters.ts`); rebuildable, never exported. */
 export const CHAT_FILTER_READINGS = stateFile("chat-filter-readings.json");
+/** Received messages in his language (`host/messaging/message-translations.ts`): kept translations and those still to make; rebuildable, never exported. */
+export const MESSAGE_TRANSLATIONS = stateFile("message-translations.sqlite");
+/** Rewritten after a commit to `MESSAGE_TRANSLATIONS` that its worker or `chat-sync` must hear. No content. */
+export const MESSAGE_TRANSLATIONS_WRITTEN = stateFile(
+  "message-translations.stamp"
+);
 /** The chats his phone has open now: `{<chat ref>: <until ms>}`, a 60 s lease each `read_messaging_chat_page {watch: true}` takes (`host/messaging/chat-leases.ts`, the gateway its one writer), read by `chat-sync` for iMessage typing. Rebuildable. */
 export const CHAT_LEASES = stateFile("chat-leases.json");
 /** Agents' acts beyond reading, one line each (`core/agent-acts.ts`). */
@@ -132,12 +143,15 @@ export const PROJECT_WORK_FOLDERS = join(LIFE_STATE_DIR, "projects");
 export const IMESSAGE_CLI_DIR = join(LIFE_STATE_DIR, "imessage-cli");
 /** A worker's files saved from a signed-in site, one folder per card, deleted with its browser (`sign-in-by-his-word.ts`); never exported. */
 export const SIGN_IN_FILES = join(LIFE_STATE_DIR, "sign-in-files");
-/** Private artifact drafts, preferences and local publication state (`host/outputs/artifact-store.ts`), outside memory and imports. */
+/** An assistant's export he gave Life's window on Windows, while it waits for Import (`host/windows/overview/export-upload.ts`). Never exported: his own file is where he chose it. */
+export const EXPORT_UPLOADS_DIR = join(LIFE_STATE_DIR, "export-uploads");
+/** Private artifact drafts, preferences and local publication state (`host/artifacts/artifact-store.ts`), outside memory and imports. */
 export const ARTIFACTS_DIR = join(LIFE_STATE_DIR, "artifacts");
-// ponytail: each run leaves its ~24 KB copy for the OS to clear (an exit hook doesn't fire under bun test); delete
-// old ones here if the temp folder ever matters.
+// A test run's goes with its temp folder (`scripts/shared/test-temp.ts`). A process it spawned gets the outer temp folder
+// and removes its own at exit (that hook never fires under `bun test`).
 function copied(from: string) {
   const to = mkdtempSync(join(tmpdir(), "life-test-"));
   cpSync(from, to, { recursive: true });
+  process.on("exit", () => rmSync(to, { force: true, recursive: true }));
   return to;
 }

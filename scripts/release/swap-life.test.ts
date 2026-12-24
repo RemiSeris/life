@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test as it } from "bun:test";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
@@ -60,7 +62,9 @@ function swap({
   const calls = join(root, "calls");
   const functions: string[] = [];
   const stub = (name: string, body: string) => {
-    functions.push(`${name}() { ${body.replaceAll("exit ", "return ")}\n}`);
+    functions.push(
+      `${name}() { echo "${name} $*" >>'${calls}'\n${body.replaceAll("exit ", "return ")}\n}`
+    );
     writeFileSync(
       join(stubs, name),
       `#!/bin/sh\necho "${name} $*" >>'${calls}'\n${body}\n`
@@ -117,7 +121,12 @@ esac`
     { env }
   );
   return {
+    apps: readdirSync(apps).filter((name) => name.endsWith(".app")),
     code: run.exitCode,
+    opens: (existsSync(calls) ? readFileSync(calls, "utf-8") : "")
+      .split("\n")
+      .filter((line) => line.startsWith("open "))
+      .map((line) => line.replace(apps, "APPS")),
     out: run.stdout.toString(),
     version: readFileSync(join(apps, "Life.app/version"), "utf-8"),
   };
@@ -132,6 +141,16 @@ describe("application switch", (): void => {
     expect(result.version).toBe("previous");
   });
 
+  it("launch-by-machine: a swap and its rollback both start Life in the background, marked as no person's launch", () => {
+    // regression case: launch-by-machine (a window over the owner's work on every update)
+    const quiet = "open -g APPS/Life.app --args --by-machine";
+    expect(swap({ appCrash: false, helpersUp: true }).opens).toEqual([quiet]);
+    expect(swap({ appCrash: true, helpersUp: false }).opens).toEqual([
+      quiet,
+      quiet,
+    ]);
+  });
+
   it("accepts a disabled agent service without waiting for it", (): void => {
     expect(
       swap({ helpersUp: true, appCrash: false, disabled: true }).code
@@ -142,6 +161,13 @@ describe("application switch", (): void => {
     expect(result.out).toContain("SWAP_OK");
     expect(result.code).toBe(0);
     expect(result.version).toBe("new");
+  });
+
+  it("swap-life-one-app: the kept copy is no app macOS could start for a setup link", () => {
+    // regression case: swap-life-one-app (23 Dec 2026: a link started the kept copy on the live data)
+    expect(swap({ appCrash: false, helpersUp: true }).apps).toEqual([
+      "Life.app",
+    ]);
   });
 
   it("swap-life-rolls-back: a mismatched bundle version restores the previous app", () => {

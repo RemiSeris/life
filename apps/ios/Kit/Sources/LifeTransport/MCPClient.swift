@@ -84,9 +84,11 @@ public struct MCPClient: Sendable {
     /// A call with progress (an answer, an agent change, an edit) gives up after this many seconds with no byte: an idle
     /// timeout, so the stream's steady progress keeps it alive.
     static let actionIdleTimeoutSeconds: TimeInterval = 15
+    /// Asking a card with files gives up after this many seconds: the Mac reads every file whole before it answers.
+    static let askWithFilesTimeoutSeconds: TimeInterval = 300
 
-    private let session: LifeSession
-    private let http: LifeHTTP
+    let session: LifeSession
+    let http: LifeHTTP
     internal var readBody: @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
     private let fileHTTP: LifeHTTP
     let fileCache: URLCache
@@ -185,10 +187,29 @@ public struct MCPClient: Sendable {
         throw MCPError.notPaired
     }
 
-    /// Keeps a photo's or file's bytes on Life's Mac (`POST /files`, the raw bytes), bound to `target`: Life's id for them.
-    func uploadFile(_ data: Data, type: String, for target: PairingTarget) async throws -> String {
-        // A photo takes longer than a read to go over a slow link.
-        let data = try await files(method: "POST", path: "files", body: data, type: type, timeout: 60, for: target)
+    /// How long a file's upload or download may move nothing: it may last as long as its bytes keep going.
+    static let fileIdleSeconds: TimeInterval = 60
+
+    /// A refusal's own words, from its answer.
+    private static func refusal(_ data: Data) -> String { String(decoding: data.prefix(400), as: UTF8.self) }
+
+    /// Keeps the photo or file at `file` on Life's Mac (`POST /files`, its raw bytes), bound to `target`: Life's id for
+    /// it. `sent` hears the bytes gone so far, from the beginning again after a 401. For `chat`, Life says first what that
+    /// chat can't take: named in a header, never in the URL.
+    func uploadFile(
+        _ file: URL, type: String, chat: ChatRef?, for target: PairingTarget,
+        sent: @escaping @Sendable (Int64) -> Void
+    ) async throws -> String {
+        let data = try await files(
+            method: "POST", path: "files", type: type, timeout: Self.fileIdleSeconds,
+            of: try await session.pairing(for: target),
+            words: Self.refusal,
+            exchange: { [http] in
+                var request = $0
+                let ref = chat?.description.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed)
+                request.setValue(ref, forHTTPHeaderField: "x-life-chat")
+                return try await http.upload(file, as: request, sent: sent)
+            })
         struct Kept: Decodable { let id: String }
         guard let kept = try? JSONDecoder.json().decode(Kept.self, from: data) else {
             throw MCPError.failed("Life’s answer holds no file.")
@@ -196,17 +217,31 @@ public struct MCPClient: Sendable {
         return kept.id
     }
 
-    /// A thread attachment’s bytes (`GET /files/<id>`), bound to `target`.
-    func readFile(_ id: String, for target: PairingTarget) async throws -> Data {
-        try await files(method: "GET", path: "files/\(id)", body: nil, type: nil, for: target)
+    /// A thread attachment’s bytes (`GET /files/<id>`), bound to `target`, as a file of its caller's to move or delete.
+    func readFile(_ id: String, for target: PairingTarget) async throws -> URL {
+        try await download("files/\(id)", for: target)
     }
 
-    /// The bytes of the `index`th file of card `card`'s draft (`GET /files/<card>/<index>`), while the card is his; with
-    /// `thumb`, a picture of it for a tile (`?form=thumb`).
-    func readCardFile(_ card: String, index: Int, thumb: Bool, for target: PairingTarget) async throws -> Data {
+    /// The `index`th file of card `card`'s draft (`GET /files/<card>/<index>`), while the card is his; with `thumb`, a
+    /// picture of it for a tile (`?form=thumb`): a file of its caller's to move or delete.
+    func readCardFile(_ card: String, index: Int, thumb: Bool, for target: PairingTarget) async throws -> URL {
+        try await download(
+            "files/\(card)/\(index)", query: thumb ? [URLQueryItem(name: "form", value: "thumb")] : [], for: target)
+    }
+
+    private func download(
+        _ path: String, query: [URLQueryItem] = [], for target: PairingTarget
+    ) async throws -> URL {
         try await files(
-            method: "GET", path: "files/\(card)/\(index)",
-            query: thumb ? [URLQueryItem(name: "form", value: "thumb")] : [], body: nil, type: nil, for: target)
+            method: "GET", path: path, query: query, type: nil, timeout: Self.fileIdleSeconds,
+            of: try await session.pairing(for: target),
+            words: { _ in "" },
+            exchange: { [http] in
+                let (file, answer) = try await http.download(for: $0)
+                // A refusal's body is no file of his.
+                if !(200..<300).contains(answer.statusCode) { try? FileManager.default.removeItem(at: file) }
+                return (file, answer)
+            })
     }
 
     /// A chat file's bytes in one form (`GET /chat-files/<token>?form=`), at 60 s: a first `playable` may transcode
@@ -270,7 +305,7 @@ public struct MCPClient: Sendable {
         return try JSONDecoder.json().decode(SiteSignIn.MatchesAnswer.self, from: data)
     }
 
-    /// Settings → Vault 1Password status (`GET /vault/1password`). Never in `read_settings`.
+    /// Settings → Privacy → Saved logins 1Password status (`GET /vault/1password`). Never in `read_settings`.
     func readOnePasswordStatus() async throws -> VaultOnePassword.Status {
         let data = try await files(method: "GET", path: "vault/1password", body: nil, type: nil, timeout: 15)
         return try JSONDecoder.json().decode(VaultOnePassword.Status.self, from: data)
@@ -299,6 +334,59 @@ public struct MCPClient: Sendable {
         return try JSONDecoder.json().decode(Answer.self, from: data)
     }
 
+    /// Backup from the phone (`GET /backup`, `backup-routes.ts`): his phone's app only.
+    func readHostBackup() async throws -> HostBackup {
+        try JSONDecoder.json().decode(
+            HostBackup.self, from: try await files(method: "GET", path: "backup", body: nil, type: nil))
+    }
+
+    func startHostBackup(_ folder: String) async throws -> String {
+        struct Started: Decodable { let key: String }
+        return try await post("backup/start", ["folder": folder], as: Started.self).key
+    }
+
+    func saidBackupKeyKept() async throws {
+        struct Kept: Decodable { let isKeyUnsaved: Bool }
+        _ = try await post("backup/key-saved", [:], as: Kept.self)
+    }
+
+    /// The computer's sign-ins finished on this phone (`computer-sign-in-routes.ts`): his phone's app only.
+    func readComputerSignIn() async throws -> ComputerSignInOffer {
+        try JSONDecoder.json().decode(
+            ComputerSignInOffer.self,
+            from: try await files(method: "GET", path: "computer-sign-in", body: nil, type: nil, timeout: 30))
+    }
+
+    func startComputerSignIn(_ body: [String: String]) async throws -> ComputerSignInStart {
+        try await post("computer-sign-in/start", body, as: ComputerSignInStart.self, timeout: 90)
+    }
+
+    /// The computer finishes the sign-in before it answers, which can take a while.
+    func finishComputerSignIn(flow: String, callback: String) async throws {
+        _ = try await post(
+            "computer-sign-in/finish", ["callback": callback, "flow": flow], as: Done.self, timeout: 180)
+    }
+
+    func cancelComputerSignIn(flow: String) async throws {
+        _ = try await post("computer-sign-in/cancel", ["flow": flow], as: Done.self)
+    }
+
+    private struct Done: Decodable { let done: Bool }
+
+    func sendTestNotification() async throws -> Bool {
+        struct Sent: Decodable { let sent: Bool }
+        return try await post("notifications-test", [:], as: Sent.self).sent
+    }
+
+    private func post<Answer: Decodable>(
+        _ path: String, _ body: [String: String], as _: Answer.Type, timeout: TimeInterval = 30
+    ) async throws -> Answer {
+        let data = try await files(
+            method: "POST", path: path, body: try JSONEncoder().encode(body), type: "application/json",
+            timeout: timeout)
+        return try JSONDecoder.json().decode(Answer.self, from: data)
+    }
+
     /// One onboarding or pendant pairing step for Life's developer (`POST /reporting/phone`).
     func reportToDeveloper(_ report: PhoneReport) async throws {
         _ = try await files(
@@ -306,7 +394,7 @@ public struct MCPClient: Sendable {
             timeout: 10)
     }
 
-    /// A Hey Life Live Activity push token (`PUT /live-activity-token`), bound to this phone's OAuth client.
+    /// A Live Activity push token (`PUT /live-activity-token`), bound to this phone's OAuth client.
     internal func setLiveActivityToken(_ hex: String, askId: UUID?) async throws {
         struct Body: Encodable {
             internal var askId: UUID?
@@ -317,12 +405,44 @@ public struct MCPClient: Sendable {
             body: try JSONEncoder().encode(Body(askId: askId, token: hex)), type: "application/json")
     }
 
-    /// One exchange with Life's file door, with the pairing's bearer, again once with a fresh one after a 401.
+    /// One exchange with Life's file door, its body and answer in memory.
     private func files(
         method: String, path: String, query: [URLQueryItem] = [], body: Data?, type: String?,
         timeout: TimeInterval = readTimeoutSeconds, for target: PairingTarget? = nil
     ) async throws -> Data {
-        let pairing = try await session.pairing(for: target)
+        // A chat file already read comes from memory, kept here: URLSession never answers the Mac link's
+        // requests from its cache (a custom URLProtocol), whichever way the pairing goes.
+        let isChatFile = method == "GET" && path.hasPrefix("chat-files/")
+        let transport = path.hasPrefix("chat-files/") ? fileHTTP : http
+        return try await files(
+            method: method, path: path, query: query, type: type, timeout: timeout,
+            of: try await session.pairing(for: target),
+            words: Self.refusal,
+            exchange: { [fileCache] in
+                var request = $0
+                request.httpBody = body
+                if isChatFile, let kept = fileCache.cachedResponse(for: request),
+                    let answer = kept.response as? HTTPURLResponse
+                {
+                    return (kept.data, answer)
+                }
+                let (data, answer) = try await transport.data(for: request)
+                if isChatFile, (200..<300).contains(answer.statusCode), !Task.isCancelled {
+                    fileCache.storeCachedResponse(
+                        CachedURLResponse(response: answer, data: data, storagePolicy: .allowedInMemoryOnly),
+                        for: request)
+                }
+                return (data, answer)
+            })
+    }
+
+    /// One exchange with Life's file door, with `pairing`'s bearer, again once with a fresh one after a 401. `words`
+    /// reads a refusal's from its answer.
+    func files<Answer>(
+        method: String, path: String, query: [URLQueryItem] = [], type: String?, timeout: TimeInterval,
+        of pairing: LifeEndpoint, words: (Answer) -> String,
+        exchange: (URLRequest) async throws -> (Answer, HTTPURLResponse)
+    ) async throws -> Answer {
         var bearer = try await session.bearer(of: pairing)
         for attempt in 0...1 {
             // Query items, never a `?` in the path (`appending(path:)` percent-encodes it); none, no bare `?` either.
@@ -330,31 +450,29 @@ public struct MCPClient: Sendable {
             var request = URLRequest(url: query.isEmpty ? url : url.appending(queryItems: query))
             request.macLink = pairing.macLink
             request.httpMethod = method
-            request.httpBody = body
             request.timeoutInterval = timeout
             request.setValue("Bearer \(bearer)", forHTTPHeaderField: "authorization")
             if let type { request.setValue(type, forHTTPHeaderField: "content-type") }
-            // A chat file already read comes from memory, kept here: URLSession never answers the Mac link's
-            // requests from its cache (a custom URLProtocol), whichever way the pairing goes.
-            let isChatFile = method == "GET" && path.hasPrefix("chat-files/")
-            if isChatFile, let kept = fileCache.cachedResponse(for: request) { return kept.data }
-            let transport = path.hasPrefix("chat-files/") ? fileHTTP : http
-            let (data, answer) = try await transport.data(for: request)
-            if isChatFile, (200..<300).contains(answer.statusCode), !Task.isCancelled {
-                fileCache.storeCachedResponse(
-                    CachedURLResponse(response: answer, data: data, storagePolicy: .allowedInMemoryOnly), for: request)
-            }
+            let (data, answer) = try await exchange(request)
             switch answer.statusCode {
             case 401:
                 guard attempt == 0 else { throw MCPError.notPaired }
                 bearer = try await session.refreshed(rejecting: bearer, of: pairing)
             // His sign-in, vault and unlock refusals are Life's own words (`sign-in-routes.ts`, `vault-routes.ts`,
-            // `unlock-routes.ts`): never secrets.
+            // `unlock-routes.ts`, `backup-routes.ts`, `computer-sign-in-routes.ts`): never secrets.
             case let status
-            where (path.hasPrefix("sign-in") || path.hasPrefix("vault/") || path.hasPrefix("unlock/"))
+            where
+                (path.hasPrefix("sign-in") || path.hasPrefix("vault/") || path.hasPrefix("unlock/")
+                || path.hasPrefix("backup") || path.hasPrefix("computer-sign-in"))
                 && [400, 403, 409, 413].contains(status):
-                throw MCPError.failed(String(decoding: data.prefix(400), as: UTF8.self))
-            case 413: throw MCPError.failed("Too large: Life takes files up to 25 MB.")
+                throw MCPError.failed(words(data))
+            // The Mac's disk is full, or his chat can't take the file, in Life's own words.
+            case 422 where path == "files", 507 where path == "files": throw MCPError.failed(words(data))
+            // Only Life 0.17 and older cap a file (25 MiB).
+            case 413 where path == "files":
+                throw MCPError.failed("Update Life on your computer to send files over 25 MB.")
+            // Nothing came for a minute (the phone slept): as a dropped connection.
+            case 408 where path == "files": throw MCPError.streamDropped
             case 404 where path.hasPrefix("files") || path.hasPrefix("chat-files/"):
                 throw MCPError.failed("Life no longer has this file.")
             case 410: throw MCPError.gone
@@ -375,7 +493,7 @@ public struct MCPClient: Sendable {
     private func send(
         _ request: URLRequest, progressToken: String?, isToolCall: Bool, onProgress: (@Sendable (Data) -> Void)?
     ) async throws -> String {
-        // A call with no progress to give is one JSON body: read whole (`AsyncBytes` is slow byte by byte, and the inbox is large).
+        // A call with no progress to give is one JSON body: read whole (`AsyncBytes` is slow byte by byte, and some reads are large).
         guard let onProgress else {
             let (data, answer) = try await readBody(request)
             try Self.check(answer)
@@ -445,7 +563,11 @@ public struct MCPClient: Sendable {
         }
         guard let text = result.content?.first?.text else { return nil }
         if result.isError == true {
-            throw result.meta?.refusal == "invalid_arguments" ? MCPError.invalidArguments(text) : MCPError.refused(text)
+            switch result.meta?.refusal {
+            case "invalid_arguments": throw MCPError.invalidArguments(text)
+            case "already_removed": throw MCPError.alreadyRemoved
+            default: throw MCPError.refused(text)
+            }
         }
         return text
     }

@@ -1,4 +1,5 @@
 import LifeNavigation
+import LifeReadState
 import LifeWire
 import LifeUI
 import SwiftUI
@@ -13,8 +14,10 @@ struct SettingsAnswerBlock: View {
     /// Says the offer's words to Life; whether they went.
     var say: ((String) -> Bool)?
     @Environment(LifeStore.self) private var life
+    @Environment(ReadStore<SettingsView>.self) private var settings
     @Environment(OutsideThreadDoor.self) private var door: OutsideThreadDoor?
     @State private var isOffered = false
+    @State private var scope: UUID = .init()
 
     var body: some View {
         let places = (keys ?? []).map(SettingsPlace.init)
@@ -22,12 +25,16 @@ struct SettingsAnswerBlock: View {
             ForEach(places, id: \.self) { place in
                 switch place {
                 case .setting(let key):
-                    if let setting = life.settings.value?.setting(key) {
-                        LiveSettingRow(setting: setting) { door?.open(.settings(place)) }
+                    if let setting = settings.value?.setting(key) {
+                        let id: String = zoomID(scope, key)
+                        LiveSettingRow(setting: setting) {
+                            door?.openPage(place, in: settings.value, zoomFrom: id)
+                        }
+                        .pageZoomSource(id)
                     }
                 case .phone(let page):
                     opens(page.title, icon: page.symbol, place)
-                case .newInstruction, .reconnectNetwork, .ownerVoice:
+                case .reconnectNetwork:
                     EmptyView()
                 }
             }
@@ -36,15 +43,21 @@ struct SettingsAnswerBlock: View {
                 SettingSwitchRow(title: offer.label, isOn: isOffered) { _ in isOffered = say(offer.label) }
             }
         }
-        .task { if life.settings.value == nil { await life.refreshSettings() } }
+        .task { if settings.value == nil { await life.refreshSettings() } }
     }
 
     private func opens(_ title: String, icon: String, _ place: SettingsPlace?) -> some View {
-        Button {
-            door?.open(.settings(place))
+        let id: String = zoomID(scope, title)
+        return Button {
+            if let place {
+                door?.openPage(place, in: settings.value, zoomFrom: id)
+            } else {
+                door?.open(.settings(nil), zoomFrom: id)
+            }
         } label: {
             Row(title: title, icon: icon) { RowValue() }.contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .pageZoomSource(id)
     }
 }

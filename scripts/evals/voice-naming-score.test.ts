@@ -10,7 +10,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import type { Guessed } from "./voice-naming-score";
-import { prepareTrial, reportOf, scoreOf } from "./voice-naming-score";
+import {
+  hideBySound,
+  isOnDays,
+  prepareTrial,
+  reportOf,
+  scoreOf,
+  spread,
+} from "./voice-naming-score";
 
 // Made-up voices: each line is one guess on one voice with what the voice server says of it now.
 const g = (voice: string, o: Partial<Guessed> = {}): Guessed => ({
@@ -190,4 +197,84 @@ test("media and stranger classifications are excluded from person false positive
   expect(report).toContain(
     'stranger classification: 2/2 precision (sure: 1/1), 2/2 recall vs "A stranger"'
   );
+});
+
+test("sure is also given without the person most often right, and his own voices apart: named someone else at sure is a miss of its own", () => {
+  const s = scoreOf([
+    g("a"),
+    g("b"),
+    g("c", { answer: "person:bob", part: 2, person: "person:bob" }),
+    g("d", { answer: "person:cleo", part: 3, person: "person:bob" }),
+    g("e", { answer: "me", person: "me" }),
+    g("f", { answer: "me", person: "person:bob" }),
+  ]);
+  expect(s.beyondMost).toEqual({
+    n: 3,
+    parts: 3,
+    people: 2,
+    per100: 66.7,
+    wrong: 2,
+  });
+  // Someone else's voice taken for that person at sure is a miss it keeps.
+  expect(
+    scoreOf([g("a"), g("b"), g("c", { answer: "person:bob" })]).beyondMost
+  ).toMatchObject({ n: 1, wrong: 1 });
+  expect(s.own).toEqual({ asOther: 1, asOtherSure: 1, right: 1, voices: 2 });
+  expect(s.meGuesses).toBe(0);
+});
+
+test("a trial is read by halves: a line is on an odd or an even day by its first turn", () => {
+  const key = "job:0@2026-10-09T10:00:00.000Z person:me";
+  expect(isOnDays(key, "odd")).toBe(true);
+  expect(isOnDays(key, "even")).toBe(false);
+  expect(isOnDays(key)).toBe(true);
+});
+
+test("a trial checked by the sound hides everyone the sound named but him, and what the sound says of them; his own answers stay", () => {
+  const row = (speakerLabel: string, personId: string | null, more = {}) => ({
+    basis: null,
+    jobId: "j",
+    likeness: [{ personId: "p1", score: 0.9 }],
+    mixed: false,
+    personId,
+    speakerLabel,
+    status: personId === null ? null : "person",
+    ...more,
+  });
+  const { hidden, rows } = hideBySound(new Set(["p-me"]))([
+    row("a", "p1", { basis: "recognized" }),
+    row("b", "p2"),
+    row("c", "p-me"),
+    row("d", "p1", { basis: "owner" }),
+    row("e", "p1", { mixed: true }),
+    row("f", null),
+  ]);
+  expect([...hidden]).toEqual(["j a", "j b"]);
+  expect(rows.map((r) => [r.personId, r.likeness.length])).toEqual([
+    [null, 0],
+    [null, 0],
+    ["p-me", 1],
+    ["p1", 1],
+    ["p1", 1],
+    [null, 1],
+  ]);
+});
+
+test("a trial takes the newest few parts of each person, so one frequent person never fills it", () => {
+  const item = (day: number, ...labels: string[]) => ({
+    at: `2026-10-0${day}T10:00:00.000Z`,
+    labels,
+  });
+  const items = [
+    item(1, "bob"),
+    item(2, "ana"),
+    item(3, "ana"),
+    item(4, "ana"),
+    item(5),
+  ];
+  expect(spread(items, 2)).toEqual([
+    item(4, "ana"),
+    item(3, "ana"),
+    item(1, "bob"),
+  ]);
 });

@@ -21,7 +21,7 @@ import { WINDOWS } from "./platform";
 
 export const LOG_DIR = join(LIFE_STATE_DIR, "log");
 
-type LogKind =
+export type LogKind =
   | "matter.carry"
   | "matter.catch"
   | "matter.stale_write"
@@ -48,6 +48,8 @@ type LogKind =
   | "agent-service.move"
   | "agent-service.net"
   | "agent-service.queued"
+  | "agent-service.reminder"
+  | "agent-service.tell_now"
   | "agent-service.runtime"
   | "agent-service.session_open"
   | "agent-service.session_taken_back"
@@ -58,10 +60,13 @@ type LogKind =
   | "draft.send"
   | "email.sent"
   | "file.read"
+  | "mac-link.relay_changed"
   | "matter.icons"
   | "matter.wait_matched"
+  | "matter.written"
   | "mcp.call"
   | "memory.deleted"
+  | "memory.units"
   | "model.local"
   | "model.retry"
   | "model.run"

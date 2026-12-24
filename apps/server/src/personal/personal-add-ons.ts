@@ -1,8 +1,10 @@
 import type { AddOn } from "../core/add-ons";
 import { ADD_ON_SECTIONS, hasAddOn } from "../core/add-ons";
+import { daysBefore } from "../core/clock";
 import { log } from "../core/log";
 import { errorOf } from "../core/log-line";
-import { collectShownDerived } from "../memory/corrections/delete-from-memory";
+import { collectShownDerived } from "../memory/delete-from-memory";
+import type { PortraitMaterial } from "../memory/pages/person-portrait-pass";
 import type { SituationReadings } from "../memory/pages/situations";
 import type { People } from "../memory/people/read-people";
 import { dayNow, localDate } from "../memory/time/zone-store";
@@ -13,6 +15,7 @@ import {
   hasStoryNow,
   histories,
   historyShownKeyOf,
+  readHistory,
   readHistoryWork,
   readStoryText,
 } from "./histories";
@@ -20,6 +23,8 @@ import {
   PERSONAS,
   personaShownKeyOf,
   personas,
+  readingsOf,
+  readPersona,
   readPersonaReadings,
 } from "./personas";
 
@@ -103,15 +108,21 @@ export const PERSONAL_ADD_ONS = {
     parts: ["story", "year", "month"],
     shownDerived: {
       dir: HISTORIES,
-      keyOf: (ref: string, u: Unit) =>
-        historyShownKeyOf(ref, u.date.slice(0, 7)),
+      // An exchange is its first message's month's: one past midnight on the 1st may be the month before's.
+      keysOf: (ref: string, u: Unit) =>
+        [
+          ...new Set([u.date, daysBefore(u.date, 1)].map((d) => d.slice(0, 7))),
+        ].map((month) => historyShownKeyOf(ref, month)),
     },
     step: "histories",
   },
   personas: {
     kind: "step",
     parts: ["persona"],
-    shownDerived: { dir: PERSONAS, keyOf: personaShownKeyOf },
+    shownDerived: {
+      dir: PERSONAS,
+      keysOf: (ref: string) => [personaShownKeyOf(ref)],
+    },
     step: "personas",
   },
   relationships: {
@@ -127,7 +138,7 @@ export const PERSONAL_ADD_ONS = {
       parts: readonly string[];
       shownDerived: {
         dir: string;
-        keyOf: (ref: string, u: Unit) => string;
+        keysOf: (ref: string, u: Unit) => readonly string[];
       };
       /** Its step's name in `ADD_ON_STEPS` (a name, so a read of the inventory never reaches a writer). */
       step: (typeof ADD_ON_STEPS)[number]["name"];
@@ -140,6 +151,45 @@ export const situationReadingsNow = (): SituationReadings => ({
   personaOf: readPersonaReadings,
   storyOf: readStoryText,
 });
+
+/**
+ * What a portrait of `ref` is told from: their closed months, story and persona, of the add-ons on now, with what he
+ * deleted out; undefined with no month. A persona's quotes are left out: they don't say who wrote them.
+ */
+export function readPortraitMaterial(
+  ref: string
+): PortraitMaterial | undefined {
+  if (!hasAddOn("histories")) {
+    return undefined;
+  }
+  const { months, story } = readHistory(ref);
+  if (months.length === 0) {
+    return undefined;
+  }
+  const persona = hasAddOn("personas") ? readPersona(ref) : null;
+  return {
+    addOns: ["histories", ...(persona ? ["personas"] : [])],
+    months: months.map(({ month, parts }) => ({
+      month,
+      parts: parts.map(({ quotes, summary }) => ({
+        quotes: quotes.map(({ at, text, writer }) => ({ at, text, writer })),
+        summary,
+      })),
+    })),
+    ...(persona
+      ? {
+          persona: {
+            gist: persona.gist,
+            lines: readingsOf(persona.lines).map(({ facet, text }) => ({
+              facet,
+              text,
+            })),
+          },
+        }
+      : {}),
+    ...(story ? { story: story.text } : {}),
+  };
+}
 
 /** The add-ons on now and the read parts they supply, with the situation inputs: one supplier for every reader. */
 export const addOnInputsNow = () => {

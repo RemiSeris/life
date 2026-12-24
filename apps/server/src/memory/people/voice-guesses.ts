@@ -7,12 +7,12 @@ import type {
   VoiceGroupConsensus,
 } from "../../records/model-analysis-result";
 import { NamedVoice } from "../../records/model-analysis-result";
-import type { NamingQueueItem } from "../../sources/voice-server/voice-server-speakers";
+import type { NamingQueueItem } from "../../voice-server/voice-server-speakers";
 import {
   readJobMonths,
   readVoiceNames,
   voiceKey,
-} from "../../sources/voice-server/voice-server-speakers";
+} from "../../voice-server/voice-server-speakers";
 import { readCorrections } from "../corrections/corrections";
 import { episodesNow } from "../corrections/status-folds";
 import { OWNER } from "../identity/read-truth";
@@ -510,7 +510,7 @@ export async function withVoiceGuesses<I extends NamingQueueItem>(
         consensus.kind === "person" && consensus.person
           ? [consensus.person]
           : [],
-      // Each item's own ids only, so the inbox key (`checksKeyOf`) changes with them.
+      // Each item's own ids only, so the open requests key (`checksKeyOf`) changes with them.
       names: Object.fromEntries(
         idsOf(i).flatMap((id) => (names[id] ? [[id, names[id]]] : []))
       ),

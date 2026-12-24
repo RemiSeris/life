@@ -6,7 +6,8 @@ import { readCorrections } from "../../memory/corrections/corrections";
 import {
   answerRequestForOwner,
   LATER,
-} from "../../memory/owner-requests/answer-owner-request";
+} from "../../memory/needs-owner/answer-owner-request";
+import { submitOwnerRequest } from "../../memory/needs-owner/submit-owner-request";
 import {
   CARD_VERSION,
   cardVersionOf,
@@ -14,7 +15,6 @@ import {
   STALE_OWNER_REQUEST,
 } from "../../memory/owner-requests/owner-request-version";
 import type { RequestForOwner } from "../../memory/owner-requests/requests-for-owner";
-import { submitOwnerRequest } from "../../memory/owner-requests/submit-owner-request";
 import { OWNER_REQUESTS } from "../../memory/owner-requests/submitted-request-events";
 import { readAll } from "../../memory/owner-requests/submitted-request-state";
 import { CORRECTIONS } from "../../memory/store/memory-paths";
@@ -326,23 +326,23 @@ test("answer-stale-revision: stale or missing cardVersion refuses with STALE_OWN
   expect(notYet.done).toHaveLength(1);
   expect(notYet.done[0]).toMatchObject({ kind: "step-not-yet" });
 
-  // 4. new matter — stale version does not start an agent.
-  const newMatterBase = baseOwnerRequest({
+  // 4. a your move's Hand over: a stale version does not start an agent.
+  const handOverBase = baseOwnerRequest({
     goal: "Book the plumber",
-    group: "new matter",
-    kind: "new matter",
-    options: [{ id: "start", label: "Start an agent", takes: null }],
-    ref: "matter_99",
-    title: "Life found a new matter",
+    group: "your move",
+    kind: "your move",
+    options: [{ id: "start", label: "Hand over", takes: null }],
+    ref: "move:matter_99/obs_99",
+    title: "Book the plumber",
   });
-  const newMatterCard: RequestForOwner = {
-    ...newMatterBase,
-    cardVersion: cardVersionOf(newMatterBase),
+  const handOverCard: RequestForOwner = {
+    ...handOverBase,
+    cardVersion: cardVersionOf(handOverBase),
   };
   let started = false;
   await expect(
     answerRequestForOwner(
-      newMatterCard,
+      handOverCard,
       { cardVersion: "aaaaaaaaaaaaaaaa", options: ["start"] },
       "connector",
       {

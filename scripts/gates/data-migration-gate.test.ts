@@ -1,8 +1,10 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
+import { SCHEMA } from "@life/server/src/agent-service-reads/agent-service-schema";
 import { repoFiles } from "@life/server/src/core/git";
 import { PI_FLASH } from "@life/server/src/core/model-selection";
 import { LIFE_CODE_DIR } from "@life/server/src/core/paths";
@@ -10,24 +12,30 @@ import {
   migrateSettingsFile,
   readSettings,
   Settings,
+  writeSettings,
 } from "@life/server/src/core/settings";
 import {
   HOST_UPDATE_PHASES,
   readHostUpdateStatus,
-} from "@life/server/src/host/status/host-update-status";
+} from "@life/server/src/host/updates/host-update-status";
+import { runStartupAdmission } from "@life/server/src/host/updates/startup-admission";
 import {
   MEMORY_STORE_VERSION,
   openMemoryStore,
 } from "@life/server/src/memory/index/memory-store";
-import { convertedFileOf } from "@life/server/src/memory/ledger/convert-instructions-v2";
-import { OwnerInstruction } from "@life/server/src/memory/ledger/instructions";
+import { convertedFileOf } from "@life/server/src/memory/matters/convert-instructions-v2";
+import { OwnerInstruction } from "@life/server/src/memory/matters/instructions";
 import { SubmittedRequestEvent } from "@life/server/src/memory/owner-requests/submitted-request-events";
 import { readUserVersion } from "@life/server/src/memory/store/projection";
+import { ChatMarksFile } from "@life/server/src/records/chat-mark";
 import { Correction } from "@life/server/src/records/correction";
-import { openStore } from "@life/server/src/sources/voice-server/voice-store";
 import { ROWS } from "@life/server/src/test-data/stored-record-schemas";
+import { voiceDbOf } from "@life/server/src/test-data/voice-store-test-db";
+import { openStore } from "@life/server/src/voice-server/voice-store";
 import { z } from "zod";
 
+import { connect, migrateDb } from "../../packages/voice-db/src";
+import { transcripts } from "../../packages/voice-db/src/schema";
 import { rollbackInputs } from "../packaging/rollback-shape";
 import { testWorkspace } from "../shared/test-workspace";
 
@@ -36,6 +44,13 @@ import { testWorkspace } from "../shared/test-workspace";
 // - Category B (derived SQLite user_version bumps): stale stores auto-rebuild cleanly -> passes with zero ceremony.
 // - Category C/D (breaking durable-shape changes without a forward migration step): fails loudly with one unified directive.
 
+/** The choices shipped in v0.14 that convert: "Everything" (22 Dec 2026), and where dictation was heard (dropped, 23 Dec 2026). */
+const CONVERTED_CHOICES = [
+  { preferences: { minInterruptImpact: "low" } },
+  { phone: { dictation: "apple" } },
+  { phone: { dictation: "host" } },
+  { phone: { dictation: "remote" } },
+];
 const FIXTURE_DIR = join(LIFE_CODE_DIR, "fixtures/migrations/v0.14");
 
 const FrozenRecordsFixture = z.object({
@@ -94,14 +109,16 @@ describe("unified data-migration gate (strict + unhobbled)", () => {
       "apps/server/src/agent-service-reads/agent-service-schema.ts",
       "apps/server/src/agent-service-reads/agent-service-shape.ts",
       "apps/server/src/agent-service/store/store-step.ts",
-      "apps/server/src/memory/ledger/convert-instructions-v2.ts",
-      "apps/server/src/memory/ledger/instructions.ts",
+      "apps/server/src/host/updates/convert-chat-marks.ts",
+      "apps/server/src/memory/matters/convert-daily-todo-limit.ts",
+      "apps/server/src/memory/matters/convert-instructions-v2.ts",
+      "apps/server/src/memory/matters/instructions.ts",
       "apps/server/src/memory/owner-requests/submitted-request-events.ts",
       "apps/server/src/memory/units/told-life.ts",
       "apps/server/src/memory/index/memory-store.ts",
       "apps/server/src/memory/matters/matter-index-schema.ts",
       "apps/server/src/memory/store/projection.ts",
-      "apps/server/src/sources/voice-server/voice-store.ts",
+      "apps/server/src/voice-server/voice-store.ts",
       "apps/server/src/sources/archive/archive-store.ts",
     ];
     const missing = missingRollbackInputsOf(requiredDurable, covered);
@@ -118,12 +135,12 @@ describe("unified data-migration gate (strict + unhobbled)", () => {
     // Mutation self-test: removing an actual required converter or adding an uncovered durable schema is caught.
     const withoutConverter = new Set(covered);
     withoutConverter.delete(
-      "apps/server/src/memory/ledger/convert-instructions-v2.ts"
+      "apps/server/src/memory/matters/convert-instructions-v2.ts"
     );
     expect(
       missingRollbackInputsOf(requiredDurable, withoutConverter)
     ).toStrictEqual([
-      "apps/server/src/memory/ledger/convert-instructions-v2.ts",
+      "apps/server/src/memory/matters/convert-instructions-v2.ts",
     ]);
     expect(
       missingRollbackInputsOf(["apps/server/src/records/new-store.ts"], covered)
@@ -235,17 +252,27 @@ describe("unified data-migration gate (strict + unhobbled)", () => {
         fixture.settings.current
       )
     ).toBeUndefined();
+    // The pacing numbers retired after v0.14 leave through the settings converter; everything else is as frozen.
+    using numbers = testWorkspace();
+    const numbersPath = join(numbers.path, "settings.json");
+    /** `frozen` as the settings converter leaves it on disk. */
+    const convertedOf = (frozen: unknown) => {
+      writeFileSync(numbersPath, JSON.stringify(frozen));
+      expect(migrateSettingsFile(numbersPath, numbers.path).changed).toBe(true);
+      return z
+        .record(z.string(), z.unknown())
+        .parse(JSON.parse(readFileSync(numbersPath, "utf8")));
+    };
+    const withOptionalFields = convertedOf(fixture.settings.withOptionalFields);
     expect(
       checkFrozenRecord(
         "v0.14:settings.json(optional)",
         Settings,
-        fixture.settings.withOptionalFields
+        withOptionalFields
       )
     ).toBeUndefined();
     // Every top-level key shipped in v0.14 is represented in `withOptionalFields` (future additive optional keys remain zero-ceremony).
-    const coveredSettingsKeys = new Set(
-      Object.keys(fixture.settings.withOptionalFields)
-    );
+    const coveredSettingsKeys = new Set(Object.keys(withOptionalFields));
     expect(coveredSettingsKeys.size).toBeGreaterThanOrEqual(36);
     const omittedProblems = Object.keys(Settings.shape)
       .filter((key) => coveredSettingsKeys.has(key))
@@ -263,7 +290,7 @@ describe("unified data-migration gate (strict + unhobbled)", () => {
           problem: checkFrozenRecord(
             `v0.14:settings.json(omit:${shippedKey})`,
             omitted,
-            fixture.settings.withOptionalFields
+            withOptionalFields
           ),
           shippedKey,
         };
@@ -283,14 +310,16 @@ describe("unified data-migration gate (strict + unhobbled)", () => {
       const problem = checkFrozenRecord(
         `v0.14:settings.json(variant:${idx})`,
         Settings,
-        variant
+        CONVERTED_CHOICES.some((choice) => isDeepStrictEqual(variant, choice))
+          ? convertedOf(variant)
+          : variant
       );
       expect(problem).toBeUndefined();
     }
     // Every nested phone setting shipped in v0.14 is represented in `withOptionalFields.phone`, and removing a nested choice (like phone.pendantLight = 35) trips the gate!
     const phoneSample = z
       .record(z.string(), z.unknown())
-      .parse(fixture.settings.withOptionalFields.phone);
+      .parse(withOptionalFields.phone);
     expect(Object.keys(phoneSample).length).toBeGreaterThanOrEqual(11);
     const narrowedPendantLight = z.object({
       phone: z
@@ -325,7 +354,7 @@ describe("unified data-migration gate (strict + unhobbled)", () => {
       checkFrozenRecord(
         "v0.14:settings.json(additive)",
         additiveSettings,
-        fixture.settings.withOptionalFields
+        withOptionalFields
       )
     ).toBeUndefined();
     // Explicit regression checks for `budget` and `updateChecks` removal.
@@ -336,7 +365,7 @@ describe("unified data-migration gate (strict + unhobbled)", () => {
       const removedProblem = checkFrozenRecord(
         "v0.14:settings.json(optional)",
         removed,
-        fixture.settings.withOptionalFields
+        withOptionalFields
       );
       expect(removedProblem).toContain(
         "Breaking durable-shape change detected"
@@ -375,6 +404,77 @@ describe("unified data-migration gate (strict + unhobbled)", () => {
     expect(mutatedProblem).toContain(".claude/rules/memory.md");
   });
 
+  test("settings.json as v0.12's init wrote it upgrades to the current schema", () => {
+    using dir = testWorkspace();
+    const path = join(dir.path, "settings.json");
+    const frozen = {
+      agentReportSenders: [],
+      agentService: { runtimes: {} },
+      budget: { monthlyUsd: 20 },
+      engine: "codex",
+      memoryLanguage: "English",
+      messaging: { agentReplies: false, readReceipts: {}, typing: {} },
+      sources: ["told-life", "agent"],
+    };
+    writeFileSync(path, JSON.stringify(frozen));
+    expect(() => readSettings(path)).toThrow();
+    expect(migrateSettingsFile(path, dir.path).changed).toBe(true);
+    expect(readSettings(path)).toEqual(
+      Settings.parse({
+        ...frozen,
+        agentService: { defaultSelection: { instanceId: "codex" } },
+      })
+    );
+  });
+
+  // Regression case dictation-has-no-choice (it was dictation-names-no-maker): each value ever stored is dropped.
+  test.each(["apple", "phone", "host", "remote"])(
+    "where dictation was heard (%s) is dropped once, and a dated copy keeps it",
+    (stored) => {
+      using dir = testWorkspace();
+      const path = join(dir.path, "settings.json");
+      const frozen = z
+        .object({
+          settings: z.object({
+            withOptionalFields: z.looseObject({
+              phone: z.looseObject({ dictation: z.string() }),
+            }),
+          }),
+        })
+        .parse(
+          JSON.parse(readFileSync(join(FIXTURE_DIR, "records.json"), "utf8"))
+        ).settings.withOptionalFields;
+      expect(frozen.phone.dictation).toBe("apple");
+      frozen.phone.dictation = stored;
+      const before = JSON.stringify(frozen);
+      writeFileSync(path, before);
+      expect(() => readSettings(path)).toThrow();
+      expect(migrateSettingsFile(path, dir.path).changed).toBe(true);
+      const once = readFileSync(path, "utf8");
+      // Nothing else of `phone` moved.
+      const { dictation: _, ...kept } = frozen.phone;
+      expect(readSettings(path).phone).toEqual(
+        Settings.parse({ phone: kept }).phone
+      );
+      expect(migrateSettingsFile(path, dir.path).changed).toBe(false);
+      expect(readFileSync(path, "utf8")).toBe(once);
+      const copies = readdirSync(dir.path).filter((f) =>
+        /^settings\.json\.before-conversion-\d{4}-\d{2}-\d{2}-/u.test(f)
+      );
+      expect(copies).toHaveLength(1);
+      expect(readFileSync(join(dir.path, copies[0] ?? ""), "utf8")).toBe(
+        before
+      );
+      // With no other phone setting the file is a fresh install's, and one without the choice is left alone.
+      writeFileSync(path, JSON.stringify({ phone: { dictation: stored } }));
+      expect(migrateSettingsFile(path, dir.path).changed).toBe(true);
+      const fresh = join(dir.path, "fresh.json");
+      writeSettings(fresh, {});
+      expect(readFileSync(path, "utf8")).toBe(readFileSync(fresh, "utf8"));
+      expect(migrateSettingsFile(path, dir.path).changed).toBe(false);
+    }
+  );
+
   test("frozen v0.14 watch/voice.sqlite v1 refolds cleanly while preserving Life-owned seen_at and marks", () => {
     using dir = testWorkspace();
     const voicePath = join(dir.path, "voice.sqlite");
@@ -382,7 +482,7 @@ describe("unified data-migration gate (strict + unhobbled)", () => {
     seed.run(readFileSync(join(FIXTURE_DIR, "watch-voice-v1.sql"), "utf8"));
     seed.close();
 
-    const { db } = openStore(dir.path);
+    const db = voiceDbOf(openStore(dir.path));
     try {
       expect(
         db
@@ -401,6 +501,168 @@ describe("unified data-migration gate (strict + unhobbled)", () => {
     } finally {
       db.close();
     }
+  });
+
+  test("a transcript as v0.10's voice server stored it, plain JSON, reads after the archive's migration", () => {
+    const db = connect(":memory:");
+    migrateDb(db);
+    db.$client.run("pragma foreign_keys = off");
+    const parsed = { languageCode: "en", turns: [], words: [] };
+    const raw = { text: "Hello from v0.10." };
+    db.$client.run(
+      "insert into transcripts (job_id, language_code, parsed, parser_version, raw, created_at) values ('sample', 'en', ?, 1, ?, 1000)",
+      [JSON.stringify(parsed), JSON.stringify(raw)]
+    );
+    const read = (): unknown =>
+      db
+        .select({ parsed: transcripts.parsed, raw: transcripts.raw })
+        .from(transcripts)
+        .all();
+    expect(read).toThrow();
+    migrateDb(db);
+    expect(read()).toEqual([{ parsed, raw }]);
+    db.$client.close(true);
+  });
+
+  test("chat marks as v0.10 wrote them, with Archive automatically on, keep every mark and become a filter", async () => {
+    using dir = testWorkspace();
+    const path = join(dir.path, "chat-marks.json");
+    const start = () =>
+      runStartupAdmission({
+        dataDir: join(dir.path, "data"),
+        stateDir: dir.path,
+      });
+    const kept = {
+      changed: [{ scope: "list", seq: 1 }],
+      chats: { "chat:whatsapp|made-up": { archived: true, pinned: 1 } },
+      people: {},
+      seq: 1,
+      sources: { line: { notify: "quiet" as const } },
+    };
+    const frozen = { ...kept, archiveKinds: ["business"] };
+    writeFileSync(path, JSON.stringify(frozen));
+    expect(ChatMarksFile.safeParse(frozen).success).toBe(false);
+    await start();
+    const converted = readFileSync(path, "utf8");
+    const { filters, ...rest } = ChatMarksFile.parse(JSON.parse(converted));
+    expect(rest).toEqual(kept);
+    expect(filters?.map((f) => [f.id, f.on])).toEqual([
+      ["cf_ads", true],
+      ["cf_business", true],
+    ]);
+    await start();
+    expect(readFileSync(path, "utf8")).toBe(converted);
+    const copies = readdirSync(dir.path).filter((f) =>
+      f.includes("before-conversion")
+    );
+    expect(copies).toHaveLength(1);
+    expect(
+      JSON.parse(readFileSync(join(dir.path, copies[0] ?? ""), "utf8"))
+    ).toEqual(frozen);
+  });
+
+  test("instructions whose last line was cut short still convert, the cut line kept as it is", () => {
+    const line = {
+      at: "2026-12-10T09:00:00Z",
+      effect: "tell",
+      id: "ins_000000000001",
+      said: "just tell me about travel",
+      schemaVersion: 1,
+      scope: "all",
+      text: "About travel.",
+    };
+    const cut = '{"at":"2026-12-1';
+    const once = convertedFileOf(`${JSON.stringify(line)}\n${cut}`);
+    expect([once.changed, once.lines]).toEqual([1, 1]);
+    expect(once.text.endsWith(`\n${cut}`)).toBe(true);
+    // Already v2: a cut line alone never stops a start.
+    const again = convertedFileOf(once.text);
+    expect([again.changed, again.text]).toEqual([0, once.text]);
+    expect(() => convertedFileOf(`${cut}\n`)).toThrow();
+  });
+
+  test("agents on a model OpenRouter no longer runs go to Flash; others, and past turns, keep theirs", async () => {
+    using dir = testWorkspace();
+    const folder = join(dir.path, "agent-service");
+    mkdirSync(folder);
+    const path = join(folder, "agent-service.sqlite");
+    const seed = new Database(path);
+    seed.run(SCHEMA);
+    seed.run(
+      `insert into agent (id, brief, runtime, folder, model, status, created_at) values
+        ('agt_flash', 'b', 'pi', '/tmp/a', '${PI_FLASH}', 'active', '2026-12-18T09:00:00Z'),
+        ('agt_none', 'b', 'pi', '/tmp/b', null, 'active', '2026-12-18T09:00:00Z'),
+        ('agt_other', 'b', 'pi', '/tmp/c', 'openrouter/made-up/model', 'active', '2026-12-18T09:00:00Z'),
+        ('agt_v010', 'b', 'pi', '/tmp/d', 'flash', 'active', '2026-12-17T09:00:00Z'),
+        ('agt_claude', 'b', 'claudeAgent', '/tmp/e', 'made-up-claude', 'active', '2026-12-18T09:00:00Z')`
+    );
+    seed.run(
+      "insert into turn (id, agent_id, assignment_id, cause, started_at, ended_at, runtime, model) values (1, 'agt_other', 'asg_a', 'tick', '2026-12-18T14:00:00Z', '2026-12-18T14:01:00Z', 'pi', 'openrouter/made-up/model')"
+    );
+    seed.run("pragma user_version = 23");
+    seed.close();
+    for (const migrated of [true, false]) {
+      const { agentServiceMigrated } = await runStartupAdmission({
+        dataDir: join(dir.path, "data"),
+        stateDir: dir.path,
+      });
+      expect(agentServiceMigrated).toBe(migrated);
+    }
+    const db = new Database(path, { readonly: true });
+    expect(
+      Object.fromEntries(
+        db
+          .query<[string, string | null], []>("select id, model from agent")
+          .values()
+      )
+    ).toEqual({
+      agt_claude: "made-up-claude",
+      agt_flash: PI_FLASH,
+      agt_none: null,
+      agt_other: PI_FLASH,
+      agt_v010: PI_FLASH,
+    });
+    expect(db.query("select model from turn").values()).toEqual([
+      ["openrouter/made-up/model"],
+    ]);
+    db.close();
+    expect(
+      readdirSync(folder).filter((f) => f.startsWith("agent-service-before-"))
+    ).toHaveLength(1);
+  });
+
+  test("a stored answer holding a block retired after v24 reads as Markdown after the start, behind one copy", async () => {
+    using dir = testWorkspace();
+    const folder = join(dir.path, "agent-service");
+    mkdirSync(folder);
+    const path = join(folder, "agent-service.sqlite");
+    const seed = new Database(path);
+    seed.run(SCHEMA);
+    seed.run(
+      "insert into thread_entry (asked_at, answer) values ('2026-12-01T00:00:00Z', ?)",
+      [
+        '```life:table\n{"columns":["Bead","Bags"],"from":"life:obs_000000000001","rows":[["Tila",19]],"total":19}\n```',
+      ]
+    );
+    seed.run("pragma user_version = 24");
+    seed.close();
+    const start = () =>
+      runStartupAdmission({
+        dataDir: join(dir.path, "data"),
+        stateDir: dir.path,
+      });
+    expect((await start()).agentServiceMigrated).toBe(true);
+    expect((await start()).agentServiceMigrated).toBe(false);
+    const db = new Database(path, { readonly: true });
+    expect(db.query("select answer from thread_entry").values()).toEqual([
+      [
+        "| Bead | Bags |\n| --- | ---: |\n| Tila | 19 |\n| **Total** | **19** |\n\n[Source](life:obs_000000000001)",
+      ],
+    ]);
+    db.close();
+    expect(
+      readdirSync(folder).filter((f) => f.startsWith("agent-service-before-"))
+    ).toHaveLength(1);
   });
 
   test("stale derived index.sqlite (old PRAGMA user_version) auto-rebuilds cleanly to MEMORY_STORE_VERSION", () => {

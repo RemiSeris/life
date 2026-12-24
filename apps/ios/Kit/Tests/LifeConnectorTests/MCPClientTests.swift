@@ -100,6 +100,8 @@ private func progress(_ token: String, _ message: String) -> String {
         #"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"too small at words"}],"isError":true,"_meta":{"life/refusal":"invalid_arguments"}}}"#
     let mcp = client(host: newHost()) { _ in .json(reply) }
     await #expect(throws: MCPError.invalidArguments("too small at words")) { try await mcp.call("ask_life") }
+    let gone = client(host: newHost()) { _ in .json(reply.replacing("invalid_arguments", with: "already_removed")) }
+    await #expect(throws: MCPError.alreadyRemoved) { try await gone.call("delete_from_memory") }
 }
 
 @Test func aServerErrorOrAJSONRPCErrorFails() async throws {
@@ -153,8 +155,8 @@ func aMacOutOfReachIsUnreachable(code: URLError.Code) async throws {
     #expect(!Stub.requested(host))
 }
 
-/// A large inbox arriving in 16 KB chunks must use the whole-body read, never the per-byte progress loop.
-@Test func aBigInboxReadsOneWholeBody() async throws {
+/// A large reply arriving in 16 KB chunks must use the whole-body read, never the per-byte progress loop.
+@Test func aBigReplyReadsOneWholeBody() async throws {
     let card =
         #"{"ref":"dec_000000000001","group":"agent question","title":"t","question":"q","asker":"a","options":[],"context":"> \#(String(repeating: "word ", count: 120))\n\n*someone*\n\n\#(String(repeating: "more ", count: 200))"}"#
     let text =
@@ -291,26 +293,49 @@ func aMacOutOfReachIsUnreachable(code: URLError.Code) async throws {
         return request.url.path.hasSuffix("/files/file_a")
             ? Reply(chunks: [Data("abc".utf8)]) : Reply(status: 404)
     }
-    #expect(try await mcp.uploadFile(Data("abc".utf8), type: "image/jpeg", for: target) == "file_a")
+    let file = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    try Data("abc".utf8).write(to: file)
+    defer { try? FileManager.default.removeItem(at: file) }
+    func read(_ download: URL) throws -> Data {
+        defer { try? FileManager.default.removeItem(at: download) }
+        return try Data(contentsOf: download)
+    }
+    let chat = ChatRef(source: "line", key: "!kít:life.local")
+    let kept = try await mcp.uploadFile(
+        file, type: "image/jpeg", chat: chat, for: target, sent: { _ in /* Unread. */ })
+    #expect(kept == "file_a")
     let sent = try #require(seen.withLock { $0.last })
     #expect(sent.method == "POST" && sent.url.path.hasSuffix("/files") && sent.body == Data("abc".utf8))
+    // The chat it is for, never in the address.
+    #expect(header(sent, "x-life-chat")?.removingPercentEncoding == chat.description && sent.url.query == nil)
     #expect(header(sent, "content-type") == "image/jpeg" && header(sent, "authorization") == "Bearer access-2")
-    #expect(try await mcp.readFile("file_a", for: target) == Data("abc".utf8))
+    #expect(try read(await mcp.readFile("file_a", for: target)) == Data("abc".utf8))
     #expect(try #require(seen.withLock { $0.last }).url.absoluteString.hasSuffix("/files/file_a"))
     await #expect(throws: MCPError.failed("Life no longer has this file.")) {
         try await mcp.readFile("file_b", for: target)
     }
     // A card's file, by the card and its place in the draft.
-    #expect(try await mcp.readCardFile("dec_000000000001", index: 1, thumb: false, for: target) == Data("pdf".utf8))
+    #expect(
+        try read(await mcp.readCardFile("dec_000000000001", index: 1, thumb: false, for: target)) == Data("pdf".utf8))
     #expect(try #require(seen.withLock { $0.last }).url.query == nil)
     // A tile's picture of it: a video's poster frame.
-    #expect(try await mcp.readCardFile("dec_000000000001", index: 1, thumb: true, for: target) == Data("pdf".utf8))
+    #expect(
+        try read(await mcp.readCardFile("dec_000000000001", index: 1, thumb: true, for: target)) == Data("pdf".utf8))
     #expect(try #require(seen.withLock { $0.last }).url.query == "form=thumb")
-    let largeHost = newHost()
-    let tooLarge = client(host: largeHost) { _ in Reply(status: 413) }
-    await #expect(throws: MCPError.failed("Too large: Life takes files up to 25 MB.")) {
-        try await tooLarge.uploadFile(
-            Data("x".utf8), type: "image/jpeg", for: PairingTarget(origin: testURL("https://\(largeHost)")))
+    // Life's own words when the Mac's disk is full or his chat can't take it; nothing for a minute reads as a dropped
+    // connection.
+    let full = MCPError.failed("The Mac’s disk is full.")
+    let old = MCPError.failed("Update Life on your computer to send files over 25 MB.")
+    for (status, error) in [(507, full), (422, full), (413, old), (408, .streamDropped)] {
+        let refusing = newHost()
+        let refused = client(host: refusing) { _ in
+            Reply(status: status, chunks: [Data("The Mac’s disk is full.".utf8)])
+        }
+        await #expect(throws: error) {
+            try await refused.uploadFile(
+                file, type: "image/jpeg", chat: nil, for: PairingTarget(origin: testURL("https://\(refusing)")),
+                sent: { _ in /* Unread. */ })
+        }
     }
 }
 

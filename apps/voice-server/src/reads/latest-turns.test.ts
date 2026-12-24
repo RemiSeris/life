@@ -117,7 +117,11 @@ test("passages are newest first, each in the order spoken, with one voice id a v
 function recording(
   secondsAgo: number,
   text: string,
-  { source = "pendant-a", wake = false } = {}
+  {
+    closedAfter,
+    source = "pendant-a",
+    wake = false,
+  }: { closedAfter?: number; source?: string; wake?: boolean } = {}
 ) {
   const at = clock().getTime() - secondsAgo * 1000;
   const held = seedConversation(
@@ -135,7 +139,16 @@ function recording(
     .set({
       settings: {
         ...job.settings,
-        ...(wake ? { wake: { end: at + 1500, start: at } } : {}),
+        ...(wake && {
+          wake: {
+            end: at + 1500,
+            start: at,
+            ...(closedAfter !== undefined && {
+              closed: true,
+              speechEnd: at + closedAfter * 1000,
+            }),
+          },
+        }),
       },
       sourceId: source,
     })
@@ -216,6 +229,20 @@ test("only a marked wake joins: an unmarked recording, a later wake, another sou
       )
     )
   );
+});
+
+test("nothing said after a closed request joins it; the rest of the request itself does", () => {
+  const wake = recording(120, "Hey Life, remind me", {
+    closedAfter: 14,
+    wake: true,
+  });
+  const rest = recording(111, "to water the fern tomorrow");
+  const later = recording(102, "Are you coming to dinner?");
+  expect(shown().map((p) => [p.jobId, p.turns.length])).toStrictEqual([
+    [later.jobId, 1],
+    [wake.jobId, 2],
+  ]);
+  expect(shown().some((p) => p.jobId === rest.jobId)).toBe(false);
 });
 
 test("a voice is named by him, recognized by sound, guessed, or left unnamed", () => {
@@ -339,7 +366,7 @@ test("speech without words says how much, since when, and what will never come",
         state,
       })
       .run();
-  const held = { isTranscribing: () => true, macStuckSince: () => null };
+  const held = { isTranscribing: () => true };
   expect(wordless(db, held)).toMatchObject({
     gaveUpSeconds: 0,
     waitingSince: null,
@@ -356,10 +383,7 @@ test("speech without words says how much, since when, and what will never come",
   });
   const age = clock().getTime() - Date.parse(now.waitingSince ?? "");
   expect(Math.round(age / MIN)).toBe(12);
-  expect(
-    wordless(db, { ...held, macStuckSince: () => clock() }).blockedBy
-  ).toBe("mac_away");
-  expect(wordless(db, { ...held, isTranscribing: () => false }).blockedBy).toBe(
+  expect(wordless(db, { isTranscribing: () => false }).blockedBy).toBe(
     "transcription_off"
   );
 });

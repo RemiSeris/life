@@ -1,5 +1,5 @@
 import { clock } from "../../core/clock";
-import type { MessagingReads } from "../../sources/shared/contract";
+import type { MessagingReads } from "../../sources/shared/chat-contract";
 import { chatRefOf } from "../refs/refs";
 import type { StylePeople } from "./style-samples";
 import { chatOfRef, messagingOfSource } from "./style-samples";
@@ -40,7 +40,10 @@ export async function styleTargetOfChat(
   const ref = readCanonicalChatRef(chatRef, messagingOf);
   const { chat: key, source } = chatOfRef(ref);
   const [summary] =
-    messagingOf(source)?.chatList(now, undefined, { chats: [key] }) ?? [];
+    messagingOf(source)?.chatList(now, undefined, {
+      chats: [key],
+      only: true,
+    }) ?? [];
   const [handle] = summary?.members ?? [];
   if (
     !(summary && !summary.isGroup && summary.members.length === 1 && handle)

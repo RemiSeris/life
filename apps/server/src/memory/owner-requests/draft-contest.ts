@@ -2,7 +2,8 @@ import { clipWords } from "../../core/clip-words";
 import { clock, MIN } from "../../core/clock";
 import { AGENT_SERVICE_ID, OWNER_ASKER } from "../../core/life-names";
 import { notDone } from "../../core/refused";
-import type { Descriptor, MessagingReads } from "../../sources/shared/contract";
+import type { MessagingReads } from "../../sources/shared/chat-contract";
+import type { Descriptor } from "../../sources/shared/contract";
 import type { Cursor, StoredDraft } from "../asks/draft";
 import {
   bubblesOf,
@@ -11,7 +12,7 @@ import {
   shownRecipientOf,
 } from "../asks/draft";
 import { enabledSources } from "../units/sources";
-import { deliveryOf } from "./owner-request-delivery";
+import { isVisibleToOwner } from "./owner-request-delivery";
 import { isRedraftOf } from "./request-submission";
 import type {
   Delivered,
@@ -110,9 +111,12 @@ export const chatKeyOf = (
     d.draft.chat
   )}`;
 
+/** The ids of each running send whose messages the network has all taken, by card: his own before their outcome line (this process's). */
+export const handedIds = new Map<string, readonly string[]>();
+
 /**
  * His own sends into `d`'s chat (`chatKeyOf`) whose outcome came from the second `since` starts, by the ids `read`
- * gives them (their path's `messageIdOf`): "someone wrote since" leaves them out (`wroteSince`), so his card's own
+ * gives them, and those still waiting for one (`handedIds`) (their path's `messageIdOf`): "someone wrote since" leaves them out (`wroteSince`), so his card's own
  * send never blocks the next one. Every answered card's, his typed cards' and the agents' cards he sent.
  */
 export function ownIdsOf(
@@ -127,12 +131,12 @@ export function ownIdsOf(
   return new Set(
     list.flatMap((x) => {
       const chat = x.draft?.chat;
-      return key &&
-        chat &&
-        x.send &&
-        Date.parse(x.send.at) >= from &&
-        chatKeyOf(x, sources) === key
-        ? eventIdsOf(x.send).map((id) => path?.messageIdOf?.(chat, id) ?? id)
+      const ids = [
+        ...(handedIds.get(x.id) ?? []),
+        ...(x.send && Date.parse(x.send.at) >= from ? eventIdsOf(x.send) : []),
+      ];
+      return key && chat && ids.length > 0 && chatKeyOf(x, sources) === key
+        ? ids.map((id) => path?.messageIdOf?.(chat, id) ?? id)
         : [];
     })
   );
@@ -153,13 +157,17 @@ export function openCardsByChat(list: readonly SubmittedRequestForOwner[]) {
   return byChat;
 }
 
-/** Whether the drafts of `a` and `b` go into the same chat. */
+/** Only edits of the same message compete. The underlying chat key still serializes all sends. */
 export const isSameChat = (
   a: Pick<SubmittedRequestForOwner, "draft">,
   b: Pick<SubmittedRequestForOwner, "draft">
 ) => {
   const key = chatKeyOf(a);
-  return Boolean(key) && key === chatKeyOf(b);
+  return (
+    Boolean(key) &&
+    key === chatKeyOf(b) &&
+    a.draft?.replacesMessage === b.draft?.replacesMessage
+  );
 };
 
 /**
@@ -201,19 +209,30 @@ export function contestOf(
     : { ...d, replaces: held.id };
 }
 
+/** Whether an agent's draft is partly his: edited by hand, redrafted on his change, or being changed now. Another message he asks for never takes it away. */
+const isShapedByHim = (
+  d: Pick<SubmittedRequestForOwner, "changed" | "handEditedAt" | "revision">
+) =>
+  d.handEditedAt !== undefined ||
+  d.revision !== undefined ||
+  isRedraftOf(d.changed);
+
 /**
  * The open cards he asked for (`owner`'s, never his typed ones) in the chat of `d`'s draft, not past their deadline: what
- * an agent's card `d` waits behind. None for his own card, nor for one he edited by hand: those words are his too. His
+ * an agent's card `d` waits behind. None for his own card, nor for one he shaped (`isShapedByHim`): those words are his too. His
  * card that itself waited on one (`contests`) counts only as the card `d` waits on (`held`), so two cards never wait on
  * each other.
  */
 export const hisOpenCardsOf = (
   list: readonly SubmittedRequestForOwner[],
-  d: Pick<SubmittedRequestForOwner, "asker" | "draft" | "handEditedAt">,
+  d: Pick<
+    SubmittedRequestForOwner,
+    "asker" | "changed" | "draft" | "handEditedAt" | "revision"
+  >,
   held: string | undefined,
   now: Date
 ) =>
-  d.asker === OWNER_ASKER || d.handEditedAt !== undefined
+  d.asker === OWNER_ASKER || isShapedByHim(d)
     ? []
     : list.filter(
         (x) =>
@@ -246,7 +265,8 @@ export function heldChatOf(
   asker: Asker,
   merging: string[],
   isSending: (d: SubmittedRequestForOwner) => boolean,
-  now: Date
+  now: Date,
+  isRedraft = false
 ) {
   const byId = new Map(list.map((d) => [d.id, d]));
   const same = list.filter(
@@ -260,12 +280,12 @@ export function heldChatOf(
       isSameChat(d, { draft }) &&
       // Its asker's own card past its deadline: the new one takes its place once it reaches him (`withSupersededOf`).
       !isOwnPastDeadlineOf(d, asker, now) &&
-      // Nor does a card he asked for hold an agent's past its deadline.
+      // Nor does a card he asked for hold an agent's past its deadline, or one redrafted on his change: both are his.
       !(
         d.state === "open" &&
         d.asker === OWNER_ASKER &&
         !isOwnerComposedMessage(d) &&
-        Date.parse(d.deadline) <= now.getTime()
+        (isRedraft || Date.parse(d.deadline) <= now.getTime())
       )
   );
   const blocking =
@@ -411,6 +431,13 @@ export function contestOfAskIn(
   if (replacing && !revised) {
     return { at: now.toISOString(), replacing };
   }
+  if (
+    revised &&
+    (draft?.replacesMessage !== undefined ||
+      revised.draft?.replacesMessage !== undefined) &&
+    !isSameChat(revised, { draft })
+  )
+    throw notDone("A revision cannot change the edit target.");
   const merging = merged ? [merged.held.id, merged.waiting.id] : [];
   if (revised) {
     merging.push(revised.id);
@@ -419,7 +446,15 @@ export function contestOfAskIn(
     // A revision keeps its card's place: "someone wrote since" still counts from the card he asked to change.
     at: revised?.at ?? now.toISOString(),
     claims: merged?.held.id ?? revised?.id,
-    contests: heldChatOf(all, draft, by, merging, isSending, now),
+    contests: heldChatOf(
+      all,
+      draft,
+      by,
+      merging,
+      isSending,
+      now,
+      isRedraftOf(ask.changed)
+    ),
     merged,
     replacing: revised && [revised],
     revised,
@@ -467,7 +502,7 @@ function onlyOwnOf(own: SubmittedRequestForOwner[]) {
 
 /**
  * A card he asked the main session for, among the cards into its chat: it waits on none (only a running send there
- * refuses it). Every other asker's card there gives way (`yielding`), but one he edited by hand; its own others stay
+ * refuses it). Every other asker's card there gives way (`yielding`), but one he shaped (`isShapedByHim`); its own others stay
  * open (`alsoOpen`) unless `revises`, or a redraft's mark with exactly one there, names the one it replaces. "Someone
  * wrote since" counts from now.
  */
@@ -507,6 +542,13 @@ export function contestOfMainSessionAsk(
   } else if (!merged && isRedraftOf(ask.changed)) {
     revised = onlyOwnOf(own);
   }
+  if (
+    revised &&
+    (draft?.replacesMessage !== undefined ||
+      revised.draft?.replacesMessage !== undefined) &&
+    !isSameChat(revised, { draft })
+  )
+    throw notDone("A revision cannot change the edit target.");
   const others = same.filter(
     (d) => d.asker !== OWNER_ASKER && d.state !== "withdrawn"
   );
@@ -525,9 +567,7 @@ export function contestOfMainSessionAsk(
     replacing: revised && [revised],
     revised,
     yielding: isNewMessageDraft(draft)
-      ? pending.filter(
-          (d) => d.asker !== OWNER_ASKER && d.handEditedAt === undefined
-        )
+      ? pending.filter((d) => d.asker !== OWNER_ASKER && !isShapedByHim(d))
       : [],
   };
 }
@@ -539,31 +579,35 @@ const firstWordsOf = (d: StoredDraft) =>
     8
   );
 
-/**
- * Whether the Send of `sent` takes the place of `other`, a card into the same chat: every one, but the other of two
- * cards he asked for (each its own message, unless one is his typed card) and, for a card he asked for, a draft he
- * edited by hand.
- */
-export const isReplacedBySendOf = (
-  sent: Pick<SubmittedRequestForOwner, "asker" | "origin">,
-  other: Pick<SubmittedRequestForOwner, "asker" | "handEditedAt" | "origin">
-) =>
-  sent.asker !== OWNER_ASKER ||
-  isOwnerComposedMessage(sent) ||
-  isOwnerComposedMessage(other) ||
-  (other.asker !== OWNER_ASKER && other.handEditedAt === undefined);
+/** What tells whether a card holds a message of his. */
+type Shaped = Pick<
+  SubmittedRequestForOwner,
+  "asker" | "changed" | "handEditedAt" | "origin" | "revision"
+>;
+
+/** Whether card `d` is a message of his: one he asked for, or an agent's draft he shaped (`isShapedByHim`). */
+const isHisMessage = (d: Shaped) => d.asker === OWNER_ASKER || isShapedByHim(d);
 
 /**
- * His card shown at once in the place of the card it revises (`revised`), as that one was: delivered at `now` (its gate
- * passed, or it went ungated past its wait), so the new card is delivered with no push (he is looking at it), stamped
- * when its line is written: it keeps the old card's `at`, so only this line says when it reached his thread.
+ * Whether the Send of `sent` takes the place of `other`, a card into the same chat: every one, but the other of two
+ * messages of his (`isHisMessage`), each its own, unless one is his typed card.
+ */
+export const isReplacedBySendOf = (sent: Shaped, other: Shaped) =>
+  isOwnerComposedMessage(sent) ||
+  isOwnerComposedMessage(other) ||
+  !(isHisMessage(sent) && isHisMessage(other));
+
+/**
+ * His card shown at once in the place of the card it revises (`revised`), when that one is in the open requests at `now`, its
+ * push still to come or not: the new card is delivered with no push (he asked for the change, he is looking at it),
+ * stamped when its line is written: it keeps the old card's `at`, so only this line says when it reached his thread.
  */
 export const revisionDeliveryOf = (
   revised: SubmittedRequestForOwner | undefined,
   id: string,
   now: Date
 ) =>
-  revised && deliveryOf(revised, now).state === "delivered"
+  revised && isVisibleToOwner(revised, now)
     ? [
         {
           at: clock().toISOString(),

@@ -2,25 +2,58 @@ import LifeUI
 import SwiftUI
 import UIKit
 
+/// What waits below him at a chat's foot: "2 new messages", Life's draft ("Draft ready"), someone's reaction to a
+/// message of his out of sight ("❤️ to your message"); with nothing new, the thread's own arrow down.
 struct NewMessagesPill: View {
-    let count: Int
+    enum Waiting: Equatable {
+        case messages(Int)
+        case reaction(String)
+        case draft
+        case nothing
+    }
+
+    let waiting: Waiting
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: Metrics.Spacing.xs) {
-                Text("\(count) new").font(.lineStrong).monospacedDigit().contentTransition(.numericText())
-                Glyph(.fold, size: Metrics.Chat.badge * 0.75).rotationEffect(.degrees(180))
+                if let words {
+                    Text(words).font(.lineStrong).monospacedDigit().contentTransition(.numericText())
+                        .transition(.opacity)
+                }
+                // A reaction can be above him: no arrow says which way.
+                if !isReaction { Glyph(.arrowDown, size: words == nil ? 18 : Metrics.Chat.badge) }
             }
             .foregroundStyle(Palette.fg)
-            .padding(.horizontal, Metrics.Spacing.l)
-            .frame(minHeight: Metrics.chip)
-            .glassEffect(.overContent.interactive(), in: .capsule)
-            .frame(minHeight: Metrics.tapTarget)
+            .padding(.horizontal, words == nil ? Metrics.Spacing.zero : Metrics.Spacing.l)
+            .frame(minWidth: Metrics.disc, minHeight: Metrics.disc)
             .contentShape(.capsule)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(count == 1 ? "1 new message" : "\(count) new messages")
-        .accessibilityHint("Goes to the newest")
+        // The thread's own arrow-down glass (`RootView.scrollToBottomButton`; the owner, 23 Dec 2026).
+        .glassEffect(.bar.interactive(), in: .capsule)
+        .accessibilityLabel(words ?? "Scroll to bottom")
+        .accessibilityHint(hint)
+    }
+
+    private var isReaction: Bool { if case .reaction = waiting { true } else { false } }
+
+    private var words: String? {
+        switch waiting {
+        case .messages(1): "1 new message"
+        case .messages(let count): "\(count) new messages"
+        case .reaction(let key): "\(key) to your message"
+        case .draft: GlanceCopy.draftReady
+        case .nothing: nil
+        }
+    }
+
+    private var hint: String {
+        switch waiting {
+        case .messages, .nothing: "Goes to the newest"
+        case .reaction: "Goes to the message"
+        case .draft: "Goes to the draft"
+        }
     }
 }

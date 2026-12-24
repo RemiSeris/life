@@ -127,7 +127,7 @@ tags for what the unit is about, such as `philosophy`, `ai`, `construction` (cod
 them; the model is shown the 40 most used so far and asked to reuse them); `kind` (voice only): conversation,
 small-talk, media, dictation, customer. Code caps a commit's importance at 1 (commits are never extracted). A unit's current
 verdict is the latest line for its `id` and current `hash`: judged again when the content changes. It is reused while
-the prompt version (`madeBy.prompt`: `memory-triage.v3` to v3.2 until 18 Oct, the owner's own views at 2 from v3.2; `memory-episodes.v2` on 18 Oct, `memory-episodes.v3` from 18 Oct, which also says who the day's unknown people are, `memory-episodes.v4` from 20 Oct, which weighs what goes on between the owner and the people close to them, `memory-episodes.v5` from 2 Nov, which times an episode by when it happened, not by everything about it, `memory-episodes.v6` from Nov 2026, which reads the phone's stays, makes only what happened an episode and judges only the new units, `memory-episodes.v7` from 5 Nov 2026, which links an unknown handle or name to the person in the directory it is, `memory-episodes.v8` from 15 Nov 2026, which keeps a plan he takes part in at 2 or more, `memory-episodes.v9` from 20 Nov 2026, which links a name or handle to anyone on its map, flags organizations and keeps a name the lines explain, `memory-episodes.v11` since 21 Nov 2026, which keeps an open direct ask between the owner and someone the owner knows at 2 or more) is unchanged; a day is read again when one of its units has no current verdict by that prompt, or a `reread` names one of its units after its verdict, and then only those units go in full. The chat's own project decides an `areaHint`
+the prompt version (`madeBy.prompt`: `memory-triage.v3` to v3.2 until 18 Oct, the owner's own views at 2 from v3.2; `memory-episodes.v2` on 18 Oct, `memory-episodes.v3` from 18 Oct, which also says who the day's unknown people are, `memory-episodes.v4` from 20 Oct, which weighs what goes on between the owner and the people close to them, `memory-episodes.v5` from 2 Nov, which times an episode by when it happened, not by everything about it, `memory-episodes.v6` from Nov 2026, which reads the phone's stays, makes only what happened an episode and judges only the new units, `memory-episodes.v7` from 5 Nov 2026, which links an unknown handle or name to the person in the directory it is, `memory-episodes.v8` from 15 Nov 2026, which keeps a plan he takes part in at 2 or more, `memory-episodes.v9` from 20 Nov 2026, which links a name or handle to anyone on its map, flags organizations and keeps a name the lines explain, `memory-episodes.v11` since 21 Nov 2026, which keeps an open direct ask between the owner and someone the owner knows at 2 or more, `memory-episodes.v12` from 22 Dec 2026, which leaves an order the owner gives an AI as that AI's work, never the owner's to-do) is unchanged; a day is read again when one of its units has no current verdict by that prompt, or a `reread` names one of its units after its verdict, and then only those units go in full. The chat's own project decides an `areaHint`
 the model is shown (`Chat` -> the projects whose `chats` list it -> their `area`); it is a hint, never an override. A unit with no line for its current content is
 not judged yet; a dropped unit's lines are ignored.
 
@@ -149,7 +149,7 @@ ID cards, invoices, plans.
 ## episodes/YYYY-MM-DD.jsonl
 
 What happened in the owner's life: one line per episode (a trip, a dinner, a flight, a coffee), written by
-`bun life memory episodes` (prompt `memory-episodes.v11`) from one day of units read together across every channel, in
+`bun life memory episodes` (prompt `memory-episodes.v12`) from one day of units read together across every channel, in
 time order, with where his phone stayed and the episodes of the day before that may continue into it (the same call
 writes the day's verdicts). A plan is never an episode: it is a fact with its `when`. A day read again sends only its
 new units in full; its episodes as they stand are the state, and the reply gives the new or changed ones and those
@@ -266,7 +266,7 @@ writes `truth/`.
 ## imported.jsonl
 
 Which conversations of the owner's claude.ai and ChatGPT exports are about the owner's life, written by `bun life import
-<folder>` (the fast-tier model, once per conversation and prompt version, from its title and the start of the owner's pruned
+<file or folder>` (the fast-tier model, once per conversation and prompt version, from its title and the start of the owner's pruned
 messages), append-only: `{schemaVersion: 1, conversation, keep, why, hash?, madeBy, at}`. `conversation` is
 `<source>:<id>`; the latest line per conversation wins. `hash` is a hash of what the model read (the title and the start
 of the owner's pruned messages): a newer export judges a conversation again only when it differs. A line from before
@@ -300,10 +300,10 @@ outside the lock, schemaVersion 3, by `kind`:
   `agent` (`agt_…`, a registered agent's, optional), `assignment` (the agent service's `asg_…` that asked it, which owns it when
   the agent service's `request_owner` row is missing; optional), `subject` (a matter step's id, `project:<id>` or `area:<id>`,
   optional), `matter` (the matter it was asked on, as the ask resolved it: the finder's pick on a tie among the
-  matters its subject step rides on, which the inbox and his answer take; optional, cards before it have none), `project` (on cards from 4 to 8 Dec 2026 only: the asking agent's project, whose instructions the gate and the push still read on them; no new card carries it), `title` (one line, 80 chars), `question` (one line, 120 chars), `draft` (optional, `memory/asks/draft.ts`. What the
-  agent gives: `channel`, the source it goes through; `to`, the chat's name once stored; `text`, `files` (1 to 10
-  absolute paths, sent in order; since 4 Dec 2026, a single `file` before, rewritten by the app's migration), or `reaction` (an emoji, with `onMessage` and nothing else); `onMessage`, a message's id as `read_chat_history`
-  gives it (replied to, or reacted to); `mentions` (`[{name, sender}]`, each an `@name` of `text`, in order); for mail,
+  matters its subject step rides on, which the open requests and his answer take; optional, cards before it have none), `project` (on cards from 4 to 8 Dec 2026 only: the asking agent's project, whose instructions the gate and the push still read on them; no new card carries it), `title` (one line, 80 chars), `question` (one line, 120 chars), `draft` (optional, `memory/asks/draft.ts`. What the
+  agent gives: `channel`, the source it goes through; `to`, the chat's name once stored; `text`, `files` (absolute
+  paths, as many as he likes, sent in order; since 4 Dec 2026, a single `file` before, rewritten by the app's migration), or `reaction` (an emoji, with `onMessage` and nothing else); `onMessage`, a message's id as `read_chat_history`
+  gives it (replied to, or reacted to); `mentions` (`[{name, sender}]`, each an `@name` of `text`, in order; refused unless `name` starts the name of that `sender`, whom Life knows, or is another of theirs, and is no part of the name of another writer there Life can place); for mail,
   `from`, `subject`, `cc`, with addresses as `to`. What Life stamps when asked: `chat`, the chat key it resolved (none
   on cards asked before Life could send, which send nothing); `files`, each as `{path (its real path), name, size, mime,
   sha256}`, in order; `quoted` as `{sender, text, file?}` (`file` as `recent`'s: a chat message's first file), and for mail `subject` (the message `onMessage` names, redacted: a reply's first 300 characters, a reaction's whole); `recent`, the
@@ -318,7 +318,8 @@ outside the lock, schemaVersion 3, by `kind`:
   when asked, in UTC), `onSilence` (an option id, never an outgoing or `ends` one, or null), `contests` (Life's stamp:
   the open card of another asker that held the draft's chat when asked, which this one waits on, `memory/owner-requests/draft-contest.ts`),
   `merges` (the waiting card this one, the holder's, asks for both: that card is withdrawn for it, worked out when read),
-  `plan` and `gathered` (on any card, optional: the steps after his yes, each `{text, by, when?, channel?}`, and `{text}`, the line its source chip shows; plan cards before 25 Nov 2026 have options `start` and `decline`). `ask`, `recommended` (every agent's card since 25 Nov 2026: its imperative line, the recommended option's id; cards before 3 Dec 2026 may also hold `follow`, suggested next asks never shown, ignored), `edits` (a draft's quick changes), `push` (since 19 Dec 2026: its asker's call on telling him, `now`, `good_moment` or `none`, read by the gate; unset pushes only when due within his `cardMaxHoldHours`, 12 by default), `changed` (what changed on a subject asked again after his Drop or take-over), `instructions` (the ids of his instructions in force when asked), `sourceVersions` (the agent service's fingerprint of its matter's cited sources when asked, since 3 Dec 2026); cards before them have none, which is true of them. `origin: "typed"` (Life's stamp, since 9 Dec 2026): his typed card, typed in Messaging on his phone, written only when the connector's `typed` part came from his phone's token (`isHisPhone`), never from an asker's field; it decides that only his phone answers the card, that it is never pushed nor in any inbox (delivered silently in its ask's own append), and that it preempts an agent's draft only at his Send. A `draft` needs
+  `answersAsk` (an agent's card since 23 Dec 2026, optional: the told ask of his it answers, checked when asked and at each look of the gate),
+  `plan` and `gathered` (on any card, optional: the steps after his yes, each `{text, by, when?, channel?}`, and `{text}`, the line its source chip shows; plan cards before 25 Nov 2026 have options `start` and `decline`). `ask`, `recommended` (every agent's card since 25 Nov 2026: its imperative line, the recommended option's id; cards before 3 Dec 2026 may also hold `follow`, suggested next asks never shown, ignored), `edits` (a draft's quick changes), `push` (since 19 Dec 2026: its asker's call on telling him, `now`, `good_moment` or `none`, read by the gate; unset pushes only when due within 12 hours, `CARD_MAX_HOLD_HOURS`), `changed` (what changed on a subject asked again after his Drop or Discard), `instructions` (the ids of his instructions in force when asked), `sourceVersions` (the agent service's fingerprint of its matter's cited sources when asked, since 3 Dec 2026); cards before them have none, which is true of them. `origin: "typed"` (Life's stamp, since 9 Dec 2026): his typed card, typed in Messaging on his phone, written only when the connector's `typed` part came from his phone's token (`isHisPhone`), never from an asker's field; it decides that only his phone answers the card, that it is never pushed nor in any inbox (delivered silently in its ask's own append), and that it preempts an agent's draft only at his Send. A `draft` needs
   exactly one outgoing option; a draft with `sendBlocked` none, alone on its card. A payment card adds `needs` (typed facts he needs in hand, `memory/asks/needs.ts`; one is an
   `amount`; an access card's one is `access`, `{steps: [{text, check, freeGb?}]}`), `doneSeenBy` (`payment`, `access` or `tap`: who sees the step done), `looks` on an option (his pick of it alone makes
   Life look for the step done) and `takes: "note"` on an option (it needs his words). An `ends` option needs a subject on an open matter: for `step`, one of its open steps.
@@ -354,9 +355,12 @@ outside the lock, schemaVersion 3, by `kind`:
   its observations by an `outdated` correction); nothing left open counts as ended. With none 31 minutes after his
   answer, it never ended (worked out when read).
 - `delivered` (`recordDelivered`, the gate's): `id`, `at`, `verdict` (`deliver`, `hold` with `until`, `send_back`), `silent`
-  (a delivered card never pushed), and the record `note`, `readings`, `rules`, read by nothing that decides. The latest
-  stands; `deliveryOf` reads it: held until `until` or sent back, a card is in no list; an agent's card with `ask` and no
-  line is `pending` (open until the gate's tick); a card before the gate is delivered.
+  (a delivered card never pushed), `note` (what a sent-back card's agent is told), `rules` (what decided it) and, on lines
+  before 22 Dec 2026, `readings`, no longer read; `decidedBy` (since 22 Dec 2026, optional: the ids of his instructions behind that
+  rule; absent on older lines and when none decided) and `isHisAsk` (since 23 Dec 2026, optional: whether the card answered an ask of his then; absent on older lines, where it isn't known), read by `read_settings`' `yesterday` and to tell a repeated hold. The latest stands; `deliveryOf` reads it: a hold delays only the push, so
+  the card stays open and in his lists (but one held with the rule `face id inline`); once `until` passed, or with no line on
+  an agent's card with `ask`, it is `pending`, its push for the gate to decide; sent back, it is in no list; a card before the
+  gate is delivered. The first line that shows it dates it in his thread.
 - `answer-withdrawn` (`withdrawAnswer`, his Undo through `answer_request_for_owner`): `id`, `at`, `unsent` (the sent message Life
   deleted for everyone first), `removed` (the calendar event Life removed first: a later `adds` writes again). It voids his answer as `not sent:` does: the card is open again.
 - `parts-deleted` (`recordPartsDeleted`, his Undo, once it deleted any message of its send): `id`, `at`, `deleted` (every
@@ -373,6 +377,8 @@ outside the lock, schemaVersion 3, by `kind`:
   the asker's own has none, and lines before it lack it), and `replacedBy` (`answerSubmittedRequest`, by Life: the newer card
   his Send sent, which `replaces` it), and `byOwner` (true when his word withdrew another asker's card, so that asker hears it).
 - `kept` (`submitOwnerRequest`, the holder's keep): `id` (the waiting card), `at`, `why`.
+- `revision-stopped` (`stopRevision`, since 23 Dec 2026): `id`, `at`. His Stop of the change he asked (`revision-asked`):
+  the draft stays as it is, his Send is back, a later `revises` is refused.
 - `draft-edited` (`editDraftByHand`, since 18 Dec 2026): `id`, `at`, `draft` (his words in the card's draft, its files,
   reply and destination kept), `bubblesByOwner` (the bubble indexes in his own words, against Life's last draft). On the
   same card, open: the latest stands, Life's last words kept as `agentDraft`, `handEditedAt` its instant; it ends his ask
@@ -400,6 +406,12 @@ splits change it through the same fold (`memory/matters/matter-events.ts`). The 
 `matter-index-reads.ts` serves indexed `MatterNow` records; there is no snapshot carry or version writer.
 His event on a field beats Life's later events until he hands it back. Life's close needs fresh raw evidence;
 after his reopen it needs evidence newer than that reopen. Deletion previews name individual log event ids.
+`opened` and `revised` may carry `followedFor` (`instruction`, `money`, `legal`, `health`, `promise`, `none`): why
+Life follows the matter. A matter he asked for (`origin` `ask` or `agent`, or an `owner-step:` key with no reason) keeps its protection: no look judges it `instruction` or `none`. Absent means not judged yet, true of every line written before it. For `money`, `legal`,
+`health`, `promise` or absent, the writer refuses Life's drop without his word or proof (`protected`,
+`memory/matters/matter-protection.ts`); the fold does not, so a rebuild keeps past closures.
+`revised` may carry `lookedAt`, when the night's sweep last looked at the matter (code's mark, beside the reason that look
+judged): a wait's `until` before it is not looked at again. Absent means no look since the field exists.
 
 ## matter-versions.jsonl
 
@@ -460,11 +472,11 @@ never his.
 
 ## instructions.jsonl
 
-What he wants of Life, append-only, one synchronous line each under the short instruction lock (`appendOwnerInstruction`, `memory/ledger/apply-instruction.ts`,
-called only by `applyInstruction`): `{schemaVersion: 2, id: "ins_…", at, scope, text, said, effect?, until?, replaces?, alsoReplaces?, via?}`;
+What he wants of Life, append-only, one synchronous line each under the short instruction lock (`appendOwnerInstruction`, `memory/matters/apply-instruction.ts`,
+called only by `applyInstruction`): `{schemaVersion: 2, id: "ins_…", at, scope, text, said, understood?, effect?, until?, replaces?, alsoReplaces?, via?}`;
 `via: "tap"` when he set it on his screen (`said` his typed words or the row's sentence; older lines lack it). `scope` is
 where it holds, in words (1–300 characters: "everything", "the shop's supplier orders"), read by the model deciding;
-`text` the instruction as Life holds it; `said` his words verbatim. `effect`, only when code enforces it:
+`text` the instruction as Life holds it; `said` his words verbatim; `understood` how the model that saved it understood it (what starts and stops it included), for him to check on the page, never read by a model as an instruction; kept while the words, control and expiry stand or the line just ends, dropped when one changes without a new reading, absent on a tap's line and on older ones. `effect`, only when code enforces it:
 `{kind, about, spec?}`, `kind` one of push level (`quiet`, `interrupt`), `batch`, `later`, `budget`, `sensitive`, an
 exact `alert` (`spec`), impact, `offer`/`private`, `drafts`/`no-drafts` and `direct`/`no-direct`; `about` the one
 subject it holds on (`all`, `person:<id>`, `project:<id>`, `matter:<id>` or `channel:<source or chat key>`). Every other
@@ -497,12 +509,12 @@ something in conversation (`bun life memory correct '<json>'`, which checks and 
 | `owner-request-dismissed`                        | `ref`                                                                                                                                                                                                                                                                                                                                                | His word that one of Life's own questions about who someone is (a guessed person, a Contacts card, a name, a voice, a same person, an at organization) is not worth asking, his "I don't care" tapped (`answer_request_for_owner` `not-relevant`) or said through Ask Life: `requestsForOwnerOf` never asks that ref again (a name's is `name:<nameKey>`), and only that one: another guess going by the same name still is. His word only (`dismissRequestByOwnerInstruction`, `answerRequestForOwner`).                                                                                                                                                                                                                                                                                                                             |
 | `deferred`                                       | `ref` (any request's), `until` (an instant), `matter` (optional: the matter it held, read at his Later)                                                                                                                                                                                                                                              | His Later on a request (`laterOf`: persisted `askAgainAt`, tomorrow 9:00, sooner before its deadline, or his `later` instruction's time of day, strictly before any known future deadline); the latest for a ref wins (`laterUntilOf`); a your move card's holds its matter whole (`move:<matter>`). His Undo lifts `matter` (`laterMatterOf`), followed to where it was folded: a snooze ended at its own instant, which the matter's fold reads as lifted. Replaced `your-move-not-now` on 25 Nov 2026 |
 | `step-not-yet`                                   | `ref` (`move:<matter>/<step>` or `matter_<id>`), `until` (an instant), `matter` (optional), `step` (optional)                                                                                                                                                                                                                                        | His "Not yet" on a `your move` (`not-yet`) or `ending` (`false`) check (`notYetOf`): keeps the step and matter open with its due date unchanged (never writes a matter `defer` or `snooze` control) and persists the exact return time `until` (strictly before any known future deadline). Retires `not-now`. His Undo lifts it with a `step-not-yet` line at `now`. |
-| `move-ended`                                     | `ref` (the your move card's), `matter`, `steps` (what it closed), `items` (their to-do items), `dropped`, `matterEventId` (its last accepted end event; old `matterRev` is display history only), `title`, `context` and `said` (the card's, as he saw it; hidden on his opening screen once a deletion follows), `note`                             | His Mark step done or Drop on a your move card (`endByHisWord`): what his Undo takes back (`undoMoveEnd`, while `moveEndToUndoOf` allows it); never read as an ending itself                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `move-ended`                                     | `ref` (the your move card's), `matter`, `steps` (what it closed), `items` (their to-do items), `dropped`, `matterEventId` (its last accepted end event; old `matterRev` is display history only), `title`, `context` and `said` (the card's, as he saw it; hidden among his open requests once a deletion follows), `note`                             | His Mark step done or Drop on a your move card (`endByHisWord`): what his Undo takes back (`undoMoveEnd`, while `moveEndToUndoOf` allows it); never read as an ending itself                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `matter-reopened`                                | `steps`, `matter`, `note`                                                                                                                                                                                                                                                                                                                            | Read-only observation history. The connector still accepts this word for a Reopen request; writers emit matter events and an observation-only lift instead                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `observations-restored`                          | `observations` (observation ids only), `note`                                                                                                                                                                                                                                                                                                        | Lifts earlier outdated observations after his Reopen or Undo. No matter state; `outdatedBy` remains pure over corrections                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `matter-direction`, `matter-important` (retired) | legacy step-pinned fields                                                                                                                                                                                                                                                                                                                            | Retired (Life picks goal, next step, importance, icon and projects itself): kept parse-only so historical lines still read, ignored by every reader, refused by writers (`RETIRED_MATTER_CORRECTION_KINDS`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `closeness`                                      | `person`, `personal` and/or `work` (a level)                                                                                                                                                                                                                                                                                                         | The owner's word on how close someone is: wins over the judged level (`closeness.jsonl`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
-| `deleted`                                        | `refs: [unit_…, obs_…, ep_…, msg:<source>\|<id>, a turn's ref, file:<ref>, a matter, a card]`, `cuts: [{ref, from, to, digest}]`, `oldHashes: [hash]`, `shown: [<read key>]`, `keptMatterVersions: [{key, dropped}]` (optional), `withSources`, `said` (a digest of his words, never them: they could quote what he deleted; at most 300 characters) | His word that they go from his memory (`memory/corrections/deletions.ts`): a ref's line is gone whole and a cut's places are blanked when the digest is the words at them (`deletedWordsOf`), so nothing of the words is stored; `oldHashes` are the hashes of the units it changed, whose facts are gone, never replaced; `shown` are the derived reads (`persona:<ref>`, `history:<ref>:<month>`, `situation:<ref>`, `project-situation:<project>`, `matter-situation:<matter>`) it was shown, hidden until redone; `keptMatterVersions` historical version fragments, parsed but unused; new deletions emit none and use matter log event ids among `refs`; `withSources` preserves prior intent only, always false on new writes. No source is purged. Written by `deleteFromMemory` only, on the preview's `confirm` |
+| `deleted`                                        | `refs: [unit_…, obs_…, ep_…, msg:<source>\|<id>, a turn's ref, file:<ref>, a matter, a card, screen-words:<number>, screen-words:<from>/<to>[/<app>]]`, `cuts: [{ref, from, to, digest}]`, `oldHashes: [hash]`, `shown: [<read key>]`, `keptMatterVersions: [{key, dropped}]` (optional), `withSources`, `said` (a digest of his words, never them: they could quote what he deleted; at most 300 characters) | His word that they go from his memory (`memory/corrections/deletions.ts`): a ref's line is gone whole and a cut's places are blanked when the digest is the words at them (`deletedWordsOf`), so nothing of the words is stored; `oldHashes` are the hashes of the units it changed, whose facts are gone, never replaced; `shown` are the derived reads (`persona:<ref>`, `history:<ref>:<month>`, `situation:<ref>`, `project-situation:<project>`, `matter-situation:<matter>`) it was shown, hidden until redone; `keptMatterVersions` historical version fragments, parsed but unused; new deletions emit none and use matter log event ids among `refs`; `withSources` preserves prior intent only, always false on new writes. No source is purged. Written by `deleteFromMemory` only, on the preview's `confirm` |
 
 ## pages/people/<id>.md and pages/areas/<slug>.md (layer L3)
 
@@ -539,8 +551,8 @@ Sections, in order:
   days, counted by code. Not generated by the model and not in `lines`.
 
 To-dos stay observations (their `type`): Reminders are written only by actions on the owner's clear request (`ledger.jsonl`).
-`read_day` lists as due the open matters (`matterOf`: a promise, a wait or a to-do is open until its newest has an ending; a lone promise or to-do the owner said, at any importance, or a lone importance-3 wait, is a matter of one) whose `when` is that day or up to a week before
-(`dueOf`, then `openItems` in `apps/server/src/memory/reads/open-items.ts`; the owner's choice of 20 Oct: what the owner said, not what a mail asks of the owner), with
+`read_day` lists as due the open matters (`matterOf`: a promise, a wait or a to-do is open until its newest has an ending; a lone promise or to-do the owner said, at any importance, or a lone importance-3 wait, is an owner step, read as one) whose `when` is that day or up to a week before
+(`dueOf`, then `openItems` in `apps/server/src/memory/lookups/open-items.ts`; the owner's choice of 20 Oct: what the owner said, not what a mail asks of the owner), with
 the owner's to-do items, waiting items and the replies the owner owes; an undated one shows the day after it was said and 3 days
 after, then is stale, never due. It is the one place code checks `speaker`, against the rule above,
 because it only narrows a list the owner reads: the owner's to-do in a voice that the voice server left unnamed is missed. Rules code enforces:
@@ -565,19 +577,19 @@ line the owner deletes is recorded as `not-important` for its observations on th
 ## situations/<id>.json
 
 The situation (docs/glossary.md) of the owner (`me`), someone with a page or an organization of his directory, written by
-`situations.ts` each night when its inputs changed, one call per subject with an episode: `subject` (`person:<id>`),
+`situations.ts`, by day and at night, when its inputs changed, one call per subject with an episode: `subject` (`person:<id>`),
 `parts` (each `markdown`, written to him as "you", and `cites`: the `ep_` ids of the episodes, the page's ref or the
-story's `<ref>/story` it rests on), `shown` (every ref the call was shown, cited or not: a deletion reaching one hides it), `inputs` (a hash of the prompt's variant name (`madeBy.prompt`) and what was shown:
-the episodes of importance 2 or more with them in the 30 days ending at their newest, a digest of the page and, while the
+story's `<ref>/story` it rests on), `shown` (every ref the call was shown, cited or not, with the units and facts behind its episodes and the facts in none: a deletion reaching one hides it), `inputs` (a hash of the prompt's variant name (`madeBy.prompt`) and what was shown:
+the episodes with them in the 30 days ending at their newest, the last 10 with their facts, a digest of the page with the facts that sit in no episode and, while the
 `personas` add-on is on, the persona's readings; never the story, another summary, and never the date), `built`,
-`madeBy`, `schemaVersion` (2; a file of 1 reads as absent until its night). Rewritten whole, never from its own last
+`madeBy`, `schemaVersion` (2; a file of 1 reads as absent until it is redone). Rewritten whole, never from its own last
 version; kept however old their newest episode; removed when the person has no page any more or the organization left
 his directory. A reader drops a part whose episode is no longer live, and the whole situation when `madeBy.prompt` is
 not the variant now or a deletion it was shown is newer (`situation:<ref>`). His correction is a line on the page.
 
 ## project-situations/<project>.json
 
-Where a project underway stands now, written by `project-situations.ts` each night when its inputs changed, in the
+Where a project underway stands now, written by `project-situations.ts`, by day and at night, when its inputs changed, in the
 situation's shape: `subject` (its directory id), `parts` (`cites`: the refs of the matter steps it rests on), `inputs` (a
 hash of the prompt's variant name and what was shown: the directory entry's deadlines, name, status and notes, and each
 running matter's name, goal, next step, open steps and newest 12 steps; never the date and never a matter's status,
@@ -653,7 +665,7 @@ confirmed. A refusal holds in every calendar. No appointment citing every fact o
 ## ledger.jsonl
 
 What Life did outside itself on the owner's clear request (appended by `changeTodoItem`, `apps/server/src/host/acts/change-todo-item.ts`), what the owner changed in
-Reminders by hand (read back by the watcher, `apps/server/src/host/watcher/todo-list-changes.ts`), and the owner's asks of his agents (`apps/server/src/host/owner-requests/asks.ts`):
+Reminders by hand (read back by the watcher, `apps/server/src/host/watcher/todo-list-changes.ts`), and the owner's asks of his agents (`apps/server/src/host/acts/asks.ts`):
 `{schemaVersion: 1, id, at, kind, instruction?: {ref, quote, at}, why, target, before?, after, result, error?, via, timing?}`.
 
 - `id`: `entry_` + 12 hex of SHA-1 over `ref | kind | normalized title` (an ask: its `after.title`, which is none now; a split hashed its
@@ -674,7 +686,7 @@ Reminders by hand (read back by the watcher, `apps/server/src/host/watcher/todo-
   the to-do item's deepLink UUID (it finds it after a move); a line read from Reminders may carry `created`, `deleted`,
   `lost` (gone from the owner's lists and not in Recently Deleted: purged, or on a shared list) and, in `before`, the old
   `id` of a to-do item whose move gave it a new one. An ask's
-  `after`: `agent` (`agent_service`, the built-in agent his asks go to; before 21 Nov 2026 also an agent of the old `agents` setting: his spoken ask of the agent service has `conversation`; his word about a registered agent has `agentChange`: the change `change_registered_agent` names, `AgentChange`; or his complaint, with `complaint`: `{ref, cause, card, report, kind, stage, prompt}`, `Complaint`: the last three the card's kind, the stage that made it and its prompt when made, its `instruction.ref` `complaint:<its key>`; lines before 22 Nov 2026, his press of "Wrong…", also hold `shown` and `isAsShown`), `confidence` (`high`: the voice server says the owner spoke, or a session; `low`: no speaker, or the owner's own wake misheard as a name), and for speech `conversation`
+  `after`: `agent` (`agent_service`, the built-in agent his asks go to; before 21 Nov 2026 also an agent of the old `agents` setting: his spoken ask of the agent service has `conversation`; his word about a registered agent has `agentChange`: the change `change_registered_agent` names, `AgentChange`, and for a start in his own words through Ask Life `entry`, the thread entry they are in; his words handed to one agent have `to`, `entry`, `kind`, `matter`, `reportsTo` and `context`, what Life added for the worker, never his words; or his complaint, with `complaint`: `{ref, cause, card, report, kind, stage, prompt}`, `Complaint`: the last three the card's kind, the stage that made it and its prompt when made, its `instruction.ref` `complaint:<its key>`; lines before 22 Nov 2026, his press of "Wrong…", also hold `shown` and `isAsShown`), `confidence` (`high`: the voice server says the owner spoke, or a session; `low`: no speaker, or the owner's own wake misheard as a name), and for speech `conversation`
   and `turns` (the turn numbers when it was heard; a late upload can move them, so `fetch` takes the `ref`, and the
   event carries only that), and `wakeStart` when it matched his phone's own wake mark (that mark's `start`: his phone's
   key for the ask's state, and why the server's receipt push is skipped; `wakeMarked: true` on lines before 21 Dec 2026),
@@ -821,11 +833,13 @@ the chat page; nothing of them reaches units (`sources/tests/memory-reads-unchan
 - `message_details` (bridged and WhatsApp stores): one row per message version that carries details or is an edit,
   `{chat, eventId|id, stream, editedAt, replyTo, kind, preview, thumbnail, seenAt}`; `stream` the version's own order
   (a bridged event's stream ordering; WhatsApp: the archive rowid of the message's first version), `editedAt` an edit's
-  own time (bridged), `kind` `gif` or `voice` (bridged; WhatsApp's is its row's type), `preview` JSON `{url, title,
-  description, image}`. Read per field by `stream`, never by rowid; no unique key, every write deduped
+  own time (bridged events), `kind` `gif` or `voice` (WhatsApp's is its row's type, `gif` beside it when its bridge says so;
+  on a type 12 row, why its content was not given: `view-once`, `undecryptable`, `withheld`, `unsupported`), `preview`
+  JSON `{url, title, description, image}` (an Instagram post shared with its picture: its link and whole title; WhatsApp's
+  `image` is a file under `media/`). Read per field by `stream`, never by rowid; no unique key, every write deduped
   (`insertDetails`, `sources/archive/archived.ts`).
 
-The independent WhatsApp cursors in `LIFE_STATE_DIR` are `archive-whatsapp-bridge.json` (login, first link, adopted baseline, cutover, stream and pending mappings) and `archive-whatsapp-history.json` (explicit Desktop request, progress, frozen upper key and account). A prepared `.next` cursor is published only on a matching committed slice. `archive-whatsapp-bridge-issue.json` holds a blocking account or identity issue until resolved. An unverified adoption candidate there can only be used to request the two Desktop matches. It never authorizes capture or sends.
+The independent WhatsApp cursors in `LIFE_STATE_DIR` are `archive-whatsapp-bridge.json` (login, first link, adopted baseline, cutover, stream and pending mappings) and `archive-whatsapp-history.json` (explicit Desktop request, progress, frozen upper key and account). A prepared `.next` cursor is published only on a matching committed slice. `archive-whatsapp-bridge-issue.json` holds a blocking account or identity issue until resolved. `archive-whatsapp-bridge-details.json` is the range of the one-time re-read that gives messages copied since the cutover what an earlier copier left out (replies, previews, the GIF mark, calls, stickers, places, notices, with their edits and deletions): `after` and `through` its events, `from` and `to` the archive rows it added, which are history and never arrivals (`to` absent until it is done). An unverified adoption candidate in the issue file can only be used to request the two Desktop matches. It never authorizes capture or sends.
 
 ## The matter index (not in memory/)
 
@@ -846,14 +860,15 @@ One rebuildable derived SQLite store in `LIFE_STATE_DIR/memory/matter-index.sqli
   leave the deletions stamp unchanged and never trigger a rebuild.
 
 Grow and full rebuild each run in one `BEGIN IMMEDIATE` transaction, re-reading the cursor inside it so concurrent
-processes never interleave. Every connection and corrupt-file recovery holds the sibling `.lock` through close; a lock timeout
+processes never interleave. A read of an index that already covers the log and the deletions (version, cursor and stamp) takes no lock
+and writes nothing, on a kept read-only connection (Windows opens one per read: it deletes no file held open). Every connection that writes, and corrupt-file recovery, holds the sibling `.lock` through close; a lock timeout
 or SQLite busy answers a read from the last committed snapshot and refuses a write as `busy`, never reading the log whole. The next read rebuilds a missing or corrupt index. Each custom log defaults to
 its own `<log>.sqlite`; an explicit cache path wins.
 
 ## The Mac's access statuses (not in memory/)
 
-`LIFE_STATE_DIR/access-statuses.json`: `{statuses: {accessibility, calendars, contacts, full_disk_access, photos}, freeGb}`,
-each status `done`, `missing` or `refused`, as the permissions helper last read them (`host/setup/mac-access.ts`'s `readAccessNow`,
+`LIFE_STATE_DIR/access-statuses.json`: `{statuses: {accessibility, automation, calendars, contacts, full_disk_access, microphone, photos, screen_recording}, freeGb}`,
+each status `done`, `missing` or `refused`, as the permissions helper last read them (`host/platform/mac-access.ts`'s `readAccessNow`,
 on the watcher's minute while an access card or Messages handoff is active, and on his "Show on my computer"). Rewritten whole when it changes, never
 migrated: machine state, from which an access card's steps are worked out when read (`memory/asks/access.ts`).
 
@@ -861,7 +876,7 @@ migrated: machine state, from which an access card's steps are worked out when r
 
 `LIFE_STATE_DIR/computer-handoffs.json`: `[{id, title, detail?, steps?: [{check, status, text}], action, requestedAt, acknowledgedAt}]`,
 the steps sent from his phone ("Show on my computer") to Life's menu bar on macOS or system tray on Windows (`memory/asks/computer-handoff.ts`,
-written through the single file-locked writer in `host/setup/computer-handoffs.ts`, `computer-handoffs.json.lock`). Machine state, never memory:
+written through the single file-locked writer in `host/platform/computer-handoffs.ts`, `computer-handoffs.json.lock`). Machine state, never memory:
 `acknowledgedAt` is `null` (`pending`) until the desktop UI acknowledges holding the step (`shown`), and only an explicit click on his computer
 runs `action` (`host/setup/open-computer-handoff.ts`). Stale entries whose cards lapsed, were withdrawn, deferred, or resolved are cleared by
 the watcher's minute job (`host/owner-requests/done-seen.ts`).
@@ -871,6 +886,15 @@ the watcher's minute job (`host/owner-requests/done-seen.ts`).
 `LIFE_STATE_DIR/mac-steps-opened.json`: `{<step id>: {at, was}}`, the Mac steps last opened on his Mac (`openMacSetupStep`,
 `host/setup/mac-steps.ts`): when (ms), and the step's status then. A step reads `waiting` while its status is still `was` (not
 `done`), an hour at most. Rewritten whole on each opening, never migrated: machine state.
+
+## Unfinished imports (not in memory/)
+
+`LIFE_STATE_DIR/imports/<chatgpt|claude>.json`: `{source, folder, startedAt, done, total, days?}`, an import of his export that has
+not ended (`host/integrations/unfinished-imports.ts`; written by `host/backups/assistant-import.ts` alone): `folder` its
+unpacked export beside it (`unpacked-<12 hex>/`, its conversation files alone, `<folder>.lock` while a process uses it), `done` the
+conversations judged of the `total` it judges, `days` the first and last day to collect when it ends (`{from, to}`, those of an import it took the place of included). A new file of the same assistant takes a stopped import's place, its copy kept first. Rewritten whole as each call ends, removed with its folder when the import
+ends. `import.lock` is held while one runs, the assistant as its note. What is judged is in `imported.jsonl`: this file only counts and lets
+"Continue" find its export. Never exported, never migrated: machine state.
 
 ## Why the agent service parked (not in memory/)
 
@@ -907,9 +931,9 @@ paired apps:
 app's OAuth client name>"), or his answer to a card; `from` (a setting's, since 9 Dec 2026; older lines have none) the
 door it came through: `agent`, `tap`, `typed`, `spoken`, `terminal`, `setup`, `card`, or `filter` (a chat filter of his caught chats or let them back: `allowedBy` is the filter's words). Written only inside `changeSetting` (`host/settings/settings-gate.ts`),
 `designCatalogAt().change` (`host/design/design-catalog-store.ts`), `changeDirectoryEntry` (`host/acts/change-directory-entry.ts`), `changeLocalChatState` (`host/messaging/chat-marks.ts`), `recordFilterReadings` (`host/messaging/chat-filters.ts`), `revokePairedApp`
-(`host/http/oauth.ts`) and, for his phone's
+(`host/http/oauth.ts`), a view of his computer's screen once it ended (`act: "host"`, `ref: "computer-screen"`, `what` how long, never what was seen or typed; `host/http/computer-screen.ts`) and, for his phone's
 settings (applied by his phone), the main session's `change_setting` agent tool server, through
-`recordOwnerChange` (`host/settings/owner-changes.ts`); read only by the action log (`host/agents/action-log.ts`). Never rewritten or
+`recordOwnerChange` (`host/health/owner-changes.ts`); read only by the action log (`host/agents/action-log.ts`). Never rewritten or
 migrated.
 
 ## Chat marks (not in memory/)
@@ -949,7 +973,7 @@ by the client's removal, carried as the `phone` claim on its tokens), the signin
 `phoneIds` (the endpoint ids of the phones that proved a pairing code).
 
 `LIFE_STATE_DIR/1password.json` (`SECRETS.onePassword`, mode 0600, out of every export and backup; written by
-`connectOnePassword` in `host/owner-requests/one-password-vault.ts` and deleted on Disconnect): `{token, vaultId,
+`connectOnePassword` in `host/site-sign-in/one-password-vault.ts` and deleted on Disconnect): `{token, vaultId,
 vaultName}`, the connected read-only 1Password service account scoped to one vault.
 
 ## The agent service's store (not in memory/)
@@ -963,13 +987,47 @@ runtime), current session and link, `status` `active`, `stopped`, `handed_over` 
 wait (`wait_events`, `wait_until`, `wait_reason`, `wait_is_default`; the store refuses an open assignment with no
 `wait_until`), `notes_path` (its notes file, in `agentService.agentsRepo`, else under the agent service's folders), `closed_at`, `outcome`, `why_not_started`,
 `matter_id` (its matter, by Start or the hand-out: its whole subject; null for an intention's and an agent's own);
-its requests are `request_owner`'s), `session` (every session it had, with its link, `context_at_first_call`, the context its first turn's usage reported, and `rules_digest`, the SHA-256 of the main session’s original brief used to decide whether it can resume; append-only, with `ended_at` / `why_ended` updated when a session ends or a parked session (`why_ended = 'runtime'` from his move's switch, `'fallback'` from the trip home) is reopened on a runtime switch within a day of its end or a rollback; `'resume failed'` when a reopened one never began a turn; `'reads'` from its start on a read-only turn's session, which nothing resumes; `'shared instructions'` on every session open or parked when store step 15 ran, begun when agents' instructions sat in a shared home, which nothing resumes), `event` (an assignment's
+its requests are `request_owner`'s), `session` (every session it had, with its link, `context_at_first_call`, the context its first turn's usage reported, and `rules_digest`, the SHA-256 of the brief the main session opened on, a record no decision reads; append-only, with `ended_at` / `why_ended` updated when a session ends or a parked session (`why_ended = 'runtime'` from his move's switch, `'fallback'` from the trip home) is reopened on a runtime switch within a day of its end or a rollback; `'resume failed'` when a reopened one never began a turn; `'reads'` from its start on a read-only turn's session, which nothing resumes; `'shared instructions'` on every session open or parked when store step 15 ran, begun when agents' instructions sat in a shared home, which nothing resumes), `event` (an assignment's
 queued events, one row per assignment and event id, an event id queued once per agent (`queue`), `name` `message.received`, `requestForOwner.answered`, `requestForOwner.lapsed`, `requestForOwner.withdrawn`, `draft.contested` (`{id, asker, channel, chat, held, until}`, event id `<card>.draft.contested`) and `draft.kept` (`{id, held}`), `ask.told` (his words through Ask Life the main session told one agent, its ask's id as `event_id`, `{ask, at, by}` as payload (`by`: `{to, why: "told"}`), facts only: the ask's receipt) `work.reported` (a worker's result for the assignment it reports to, event id `result:<entry>:<from>`, `{at, entry, from}`, facts only) or `matter.related` (the wide net: a message's id, or a recording's `<unit id>@<its last line's instant>`), its facts as `payload`, `consumed_at`, `dropped_at`; how many turns it was handed, while queued, is its rows in `turn_input`), `turn` (each agent turn, on one assignment; and each spend-only turn (cause `compaction`, no `begun_at`, no outcome: Life's compactions of the main session recorded until 17 Dec 2026): its
 cause, `matter_id` (its assignment’s matter at turn start, null for unbound or pre-version-5 turns), its end, its outcome (`cut` when the agent service helper was stopped under it, closed at its next start, its wake owed again), its tokens (`tokens_in` its fresh input alone, its cache reads in `tokens_cached`; store step 14 `t3-cache-counted-once` took them out of the T3 Codex turns written before that held, the owner's yes of 18 Dec 2026), `context_used`: the context at its last usage update, `model`: what it ran on as `<runtime>:<model>`, `default` for the runtime's own, snapshotted at its start; null on older turns; `cost_usd`: the dollars its provider billed for its models (a metered provider, summed over its runs), null on a plan's runtime or a run without its cost), `delegated_usd`: the dollars of the T3 tasks its run delegated, each at its own provider's and model's prices, null when none (store step `turn-delegated-usd`), `anchor` (an intention's assignment's `ins_…`, nothing else; none for a matter's, bound by `matter_id` alone, nor an agent's own), `request_owner` (which assignment asked each request, `request_id`, `assignment_id`: written in one transaction with the card's line, `assignmentOfOwnerRequest`; with no row, the assignment the line names; a card asked before either is its asker's one assignment then), `spending_stop_request` (binds a spending-stop approval card `request_id` to its `assignment_id`, `turn_id`, and `approve_option` so `spentOf` resumes only on his visible approval of that option for that assignment on that turn’s matter), `turn_input` (the turn-input ledger, what each turn was handed, one row a thing: `turn_id`, `source` (`event`: a queued event handed in the turn's claim, or steered in, `ref` its `event_id@received_at`; a turn that never began counts none: its event rows go when it ends; `step`: a matter step its record or packet showed, `ref` the step), `handed_at`, `applied_at` (when the turn took it in: an event at once, his words steered in when the agent tool server's refusal makes the worker read them, `applyRefusal`; a step when the turn ends unfailed, deleted when it fails or is cut); settlement consumes or drops only its applied events, never his words applied in the step it ended on; an event's rows are its hand count while it is queued, deleted once it is settled (its state is on its `event` row); a step's are what its assignment was shown; a re-point or a move forgets the steps), `main_question` (the main session's question to an assignment while answerable: its words, the thread entry it was asked from, when its agent read it; the main session's wait for its reply is the helper's memory only, so a reply after a restart follows his ask as a late one), `turn_plan` (a worker turn's task list as its run last wrote it, one row a turn: `done`, `total`, `running` (the active step or, before the first plan, the worker’s opening subject with zero tasks), `at`; written only by the T3 runtime's listener, `recordTurnPlan`; store step `turn-plan`), `quiet_line` (an assignment's quiet line, one row each: `doing`, `eta` (ISO, null when not said), `at`, `rev` (a fresh id per write, what a deletion names: `quiet:<assignment>@<rev>`); written only by the agent tool server's `set_assignment_wake_conditions` and `replace_matter_work_notes` when given `doing`, `writeQuietLine`), `agent_change` (each of his asks
 of the agent service it applied: the agent it touched or why not, once), `report_line` (one per source per day, `posted_at`) and
-`cursor` (where the message, answer and ask reads stopped; `spoken-asks`: JSON `{line, waiting}`, the ledger lines read and the spoken asks still waiting for a place; `spoken-ask-unsent-pushes`: JSON `[{entryId, kind, at, attempts, nextAt}]`, the answered or failed pushes not accepted yet, retried for a day; `work:<entry>:<assignment>`: JSON `HandedRecord`, a handed ask's result and its delivery; `awaited_results:<assignment>`: JSON `{at, results, subject}`, the assignments whose results it waits for), `move` (his
+`cursor` (where the message, answer and ask reads stopped; `spoken-asks`: JSON `{line, waiting}`, the ledger lines read and the spoken asks still waiting for a place; `spoken-ask-unsent-pushes`: JSON `[{entryId, kind, at, attempts, nextAt}]`, the answered or failed pushes not accepted yet, retried for a day; `work:<entry>:<ask>`: JSON `HandedRecord`, a handed ask's result and its delivery, with the `card` its ended work left to tell him instead (`isFailure`: it ended without a result) and, while the work is still open, when he was last told it keeps failing (`failureToldAt`, optional); `card-results`: a JSON list of the ended assignments whose card is still to tell him; `awaited_results:<assignment>`: JSON `{at, results, subject}`, the assignments whose results it waits for; `owner-day`: JSON `{began, seen}`, when his day began and his newest opening or ask counted, `agent-service-reads/owner-day.ts`; `thread_from_notification:<entry>`: `1`, his ask was a tap in a notification, so its ending owes his phone a push), `move` (his
 move, decision 78, keyed by his ask: the agent it moves from or switches, the matter's `assignment_id` (none: a runtime
 switch), `to_agent` and `to_runtime`, a switch's `from_*` (runtime, model, effort, session, link) for its rollback,
 `asked_at`, `moved_at`, `failed_at` and `failed` (a `MoveFailure` code); its phase is worked out from it and its turns),
 `turn.move` (the move a turn after the commit belongs to, until one begins), `runtime_block` (why each runtime
 could not run at the agent service's last look, `why` null when it could). Every `runtime` column holds a T3 instance id (`claudeAgent`, `codex`, `pi` or any other T3 offers; store step `selections-from-runtimes` mapped the old runtime names and sent pi's fallback agents home), never a provider name of Life's. `role_runtime_seen`: per standing role, the selection its setting named at the agent service's last look (`selectionKeyOf`, or `none`; `followRuntimeSettings`), so only a change of it switches the agent. `native_session` was dropped (store step `drop-native-session`): the send guard's hook names an act by T3's thread, the turn's own session, so the action log finds its turn by `turn.session` (`actTurnsOf`).
+
+`reminder` (store step `reminder`): what he asked to be reminded of, one row each. `id` (`rem_…`), `said` (his words), `title`, `line`
+(one useful fact, or null), `schedule` (JSON, `ReminderSchedule`: `at`, a wall time or an instant, with `every`, `days`, `monthDays`, `times`, `between`,
+`until`), `zone` (null: where he is), `again_minutes` (unanswered, it rings again after so many), `stale_minutes` (unanswered so
+long, it no longer matters), `state` `open`, `done` or `stopped`, `revision` (up on each change of his), `last` (the newest time
+considered, with its zone), `again_at` (when it rings before its next time), `entry_id` (its ring on the thread), `asked_entry` (the ask that
+set it), `ring` (how many times it rang), `since_ring` (the first ring for the time it is on), `due_at` (that time), `answered`
+`done`, `later` or `moved` (its time changed under the ring), `answered_at` (his Undo names it), `before` (JSON: the row as it stood before his newest
+change or answer, for his Undo; null once it rings, is undone or is deleted; store step `reminder-undo`), `created_at`, `ended_at`, `deleted_at` (blanked by his deletion).
+`alarm` (1: it rings as an alarm on his iPhone; null: a notification; store step `reminder-alarm`).
+A ring is a `thread_entry` of kind `reminder`.
+
+What Life tells him now is a `thread_entry` of kind `told_now` (`words` null); its `ask_key` is `told:<ref>:<digest>+…`, the
+records it names at the deadline and steps they then had, so none is told twice until those change.
+
+State for the phones that ring by themselves (`reminder-ringing.ts`), no words in it. `LIFE_STATE_DIR/reminder-phones.json`,
+by the phone's OAuth client, rebuilt at its next contact
+(`isAlarmRefused`: whether he refused Life's alarms; a held ring with `alarm` is one) and dropped on his revoke of that client or when the same push token comes under another: `isAllowed`, `seenAt`, `token` (its push token) and
+`held`, the rings it set: `id`, `revision`, `at`, `repeat` (every time from then on), `wall` (set by his wall clock).
+`LIFE_STATE_DIR/reminder-rung.json`: by ring entry, the push tokens of the phones that held it, so its push skips them.
+
+## Screen words (`archive/screen.sqlite`, table `screen_words`)
+
+What the front window of his computer said (his yes of 23 Dec 2026), beside Screen Time's `events` and never made into a unit. Append-only.
+
+| Field | Values | Meaning |
+|---|---|---|
+| `id` | integer | The row; its ref is `screen-words:<id>` |
+| `at` | ISO instant, UTC | When it was seen |
+| `app`, `appName` | text | The app's bundle id (on Windows its program, `chrome.exe`), and its name |
+| `title` | text, one line | The window's title, empty when it has none |
+| `words` | text | The lines this look added, top to bottom; empty when only the title was new |
+
+The table is added when the setting is first on (`withScreenWordsArchive`), after a copy of the store beside it (`screen-before-words-<when>.sqlite`).

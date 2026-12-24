@@ -21,7 +21,9 @@ struct SetupFoot: View {
         let steps = setup.progressSteps
         HStack(spacing: Brand.Spacing.m) {
             if setup.canGoBack {
-                back.disabled(setup.startingBackup || setup.savingFar || setup.sourceProgress != nil || setup.isAIBusy)
+                back.disabled(
+                    setup.startingBackup || setup.savingFar || setup.sourceProgress != nil || setup.isAIBusy
+                        || setup.voice.isSaving)
             }
             if steps.count > 1 {
                 HStack(spacing: Brand.Spacing.compact) {
@@ -44,11 +46,25 @@ struct SetupFoot: View {
                 Chip(words: "Skip for now") { setup.skipSources() }
                     .disabled(setup.sourceProgress != nil)
             }
+            // Not while a key waits to be saved: setup can't end over it.
+            if setup.step == .backup && setup.backupKey == nil && setup.backupRepository == nil && !setup.isKeyUnread {
+                Chip(words: "Skip for now") { setup.advance() }.disabled(setup.startingBackup)
+            }
+            if setup.step == .computerScreen, setup.canLeaveScreenOff {
+                QuietChip(words: "Not now", act: leaveScreenOff).disabled(setup.isSavingScreen)
+            }
+            if setup.step == .voice, let quiet = setup.voiceQuietAnswer {
+                QuietChip(words: quiet) { setup.leaveVoiceScreen() }.disabled(setup.voice.isSaving)
+            }
             if let answer {
                 Button(answer, action: act).buttonStyle(CreamButton()).disabled(!isAnswerOn)
             }
         }
         .padding(.top, Brand.Spacing.m)
+    }
+
+    private func leaveScreenOff() {
+        Task { await setup.leaveScreenOff() }
     }
 
     /// A step back: a circle of cream at a tenth, its chevron alone.

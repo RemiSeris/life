@@ -39,8 +39,7 @@ and it never pays twice for the same audio.
 - **Listening that follows the words:** the transcript lights as audio plays; tap a line to jump there.
 - **Who spoke:** speaker recognition that only learns from your own answers, and one short list of voices to name.
 - **Limitless Pendant controls:** hold the button to pause or resume recording.
-- **Dictation stays out:** when you dictate to your Mac, the recorder hears it too; the voice server keeps that audio but never
-  sends it to a transcriber or a model.
+- **Phone dictation stays out:** what the recorder hears while you dictate on your iPhone is never transcribed twice.
 - **Glances:** widgets, Control Center, Shortcuts and a Watch app, each showing the recorder's last report with its
   age.
 - **Your data, portable:** an open export format, encrypted daily backups of the server, and a read API for other
@@ -53,11 +52,10 @@ flowchart LR
   P(["Pendant or Omi"]) -- "Bluetooth" --> I["iPhone<br/>stores every page, uploads speech"]
   subgraph Mac["Your Mac · Life.app"]
     S["voice server<br/>SQLite · audio folder"]
-    H["Mac helper<br/>your ChatGPT or Claude subscription"]
   end
-  I -- "Mac link, tailnet or your domain" --> S
+  I -- "Mac link" --> S
   S -- "speech blocks" --> E["Local or MAI<br/>transcription"]
-  S <-- "chapters, titles, summaries" --> H
+  S <-- "who each voice is" --> C["Claude or ChatGPT<br/>your subscription"]
   S -- "read API" --> R["Readers such as Life"]
   S -. "words, summaries" .-> I
 ```
@@ -65,8 +63,8 @@ flowchart LR
 - The phone acknowledges a page to the recorder (which then deletes it) only once the page is on disk and fsync'd.
 - Speech goes up in fragments; the server closes them into short blocks, transcribes each block in the selected language mode, and
   places every word back in capture time.
-- Summaries run through the Mac helper on your own subscription, in an empty folder with no tools. When the Mac is
-  away, they wait; there is no paid fallback.
+- The server reads who each voice is on your own subscription, in an empty folder with no tools. When you are signed
+  out or at your limit, it waits; there is no paid fallback.
 - The phone keeps a local copy of everything it shows, so every screen opens at once, offline.
 
 More in [docs/voice/architecture.md](architecture.md).
@@ -78,7 +76,6 @@ More in [docs/voice/architecture.md](architecture.md).
 - A Mac that stays on, on macOS 15 or later, for the server.
 - An [OpenRouter](https://openrouter.ai) key only for cloud speech (billed per hour).
 - A ChatGPT subscription with the Codex CLI, or a Claude subscription with Claude Code, for summaries.
-- A way for the phone to reach the Mac: [Tailscale](https://tailscale.com) on both (free), or a domain on Cloudflare.
 - Optional: the [identity service](../../apps/voice-identity) for speaker recognition. Search by meaning runs on the Mac, no key.
 - To build: Xcode 27, [XcodeGen](https://github.com/yonaskolb/XcodeGen) 2.46+, [Bun](https://bun.sh) 1.4, Homebrew's
   `librsvg`, and an Apple developer team to sign the app.
@@ -101,13 +98,12 @@ Build it with `bun scripts/packaging/app.ts`:
 bun scripts/packaging/app.ts          # builds Life.app (ad hoc signed without LIFE_SIGN_IDENTITY)
 ```
 
-Move it to Applications and open it. To bring in earlier recordings, choose **Imports** → **Voice recordings…**
-in Life’s menu. The phone reaches the Mac over the Mac link carried by its
-pairing QR (iroh, encrypted end to end), and Life's connector for other clients goes on your tailnet with
-`bun life connect`. Life.app then keeps the voice server and the Mac
-helper running as launchd jobs (`apps/server/src/host/processes/voice.ts`), even while Life is closed. Under **Settings ›
-Voice**, sign the Mac helper in to your subscription: ChatGPT in the browser (Life carries its own Codex), or Claude
-by pasting the token `claude setup-token` prints. Turn on the daily backup and keep its password somewhere safe.
+Move it to Applications and open it. To bring in earlier recordings, choose **Pendant**, then **Import recordings**
+in Life’s window. The phone reaches the Mac over the Mac link carried by its
+pairing QR (iroh, encrypted end to end), and Life's connector for other clients is reached at your web address. Life.app then keeps the voice server
+running as a launchd job (`apps/server/src/host/processes/voice.ts`), even while Life is closed. Under **Settings ›
+Voice**, sign voice in to ChatGPT in the browser (Life carries its own Codex); with Claude, it uses the Claude Code login
+Life already has. Turn on the daily backup and keep its password somewhere safe.
 
 **The iPhone.**
 
@@ -124,8 +120,8 @@ the Pendant screen.
 
 - **Status at a glance:** Life's menu shows **Voice** and **Pendant**, each with a dot, red when something is wrong
   ([set up voice](../../docs/use/voice.md)).
-- **Pause processing:** Settings → Processing on the phone (transcription and AI, each on or off).
-- **Switch the summary engine:** Settings → Processing → AI model on the phone, or Settings › Voice in Life.
+- **Pause processing:** Settings → Pendant → Speech to text on the phone (Transcribe audio, on or off).
+- **Switch the summary engine:** Settings → AI usage → Memory AI on the phone.
 - **Connect a reader:** `bun run --cwd apps/voice-server mint-token read` prints a token for a program that follows your
   conversations ([docs/voice/voice-source.md](voice-source.md)) and its hash: put `READ_TOKEN_HASH=<hash>` in
   `~/Library/Application Support/Life/voice/server.env`, then restart the voice server
@@ -138,11 +134,10 @@ the Pendant screen.
 See [Contributing](../../CONTRIBUTING.md) for isolated setup and [the check](../operations.md#the-check) for scope and prerequisites.
 
 ```sh
-bun run check                                # affected checks
-bun run check --full                         # all suites available on this platform
+gh workflow run portable.yml --ref <branch> -f group=voice   # the suite, on hosted CI
 bun run fix                                  # format
 bun run --cwd apps/voice-server test ./src/reads/feed-contract.test.ts
-swift test --package-path apps/ios/Kit --scratch-path .build/kit
+swift test --package-path apps/ios/Kit --scratch-path .build/kit --filter WireTests   # one Kit suite, never on the shared Mac; all of them: group=apple
 bun run --cwd apps/voice-server dev                # the server from a checkout, with apps/voice-server/.env (see .env.example)
 ```
 
@@ -168,7 +163,6 @@ Contributor and agent rules, with the invariants no change may break: [AGENTS.md
 | [Providers](providers.md)                          | What each outside service sees and keeps                                      |
 | [Voice-source contract](voice-source.md)           | The read API for other programs                                               |
 | [Design](design.md)                                | The look and each screen                                                      |
-| [The Mac helper](../../apps/voice-quiet/README.md) | How it runs, its sign-in, its log                                             |
 
 ## Security
 

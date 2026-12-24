@@ -18,14 +18,18 @@ import { readMatterBook } from "../../memory/matters/matters";
 import { readPeople } from "../../memory/people/read-people";
 import { dayNow } from "../../memory/time/zone-store";
 import { AgentChange } from "../../records/registered-agent";
+import { ask } from "../acts/asks";
 import { requested } from "../acts/change-todo-item";
 import type { ProgressStep, ToolCall } from "../connector/tool-call";
-import { ask } from "../owner-requests/asks";
 
 // His word about a registered agent, from a chat (`change_registered_agent`): one ask of the agent service (`AGENT_SERVICE_ID`) in
 // the ledger, with the change it names (`after.agentChange`). The connector starts nothing: the agent service applies it within a
 // tick (`agent-service/moves/agent-changes.ts`), and this waits a few seconds for what it did. Only Life-side facts are checked here
 // (his subject's matter); which agent, its status, the runtime and the folder are the agent service's.
+
+/** What an agent handing his words on may add beside them (a start here, `forward_owner_ask_to_agent`). */
+export const HANDED_CONTEXT_SAYS =
+  'Only what this work needs that his words don\'t say, in your words: what "that" refers to, files by path, what you already found. It reads this beside his words, never as them; files he attached to the ask go along by themselves';
 
 /** What the connector takes: the change, with a matter named by any of its ids (`step`), and his words. */
 export const RegisteredAgentChange = AgentChange.omit({
@@ -38,6 +42,7 @@ export const RegisteredAgentChange = AgentChange.omit({
   agent: AgentChange.shape.agent.describe(
     "The agent (agt_…), all but start; with hand_over and a `step`, the agent the matter moves to; with start and a `step`, his explicit pick of registered agent"
   ),
+  context: AgentChange.shape.context.describe(HANDED_CONTEXT_SAYS),
   folder: AgentChange.shape.folder.describe(
     "Where its sessions start, an absolute folder (start); none: a folder of its own"
   ),
@@ -154,7 +159,7 @@ function startResult(
 ) {
   const reason = s ? startFailure(s) : null;
   const isStarted = stages.length === START_STAGES.length;
-  let state = "unconfirmed";
+  let state: "not_started" | "started" | "unconfirmed" = "unconfirmed";
   if (reason) {
     state = "not_started";
   } else if (isStarted) {
@@ -164,6 +169,7 @@ function startResult(
     action: "start",
     agent: s?.agent?.id ?? null,
     ask: askId,
+    assignment: s?.assignment?.id ?? null,
     failed: isStarted
       ? null
       : {
@@ -246,7 +252,7 @@ async function waitForChange(
       return {
         action: change.action,
         agent: done.agent_id ?? change.agent ?? null,
-        state: "done",
+        state: "done" as const,
       };
     }
     await Bun.sleep(POLL_MS);
@@ -254,15 +260,15 @@ async function waitForChange(
   return {
     action: change.action,
     agent: change.agent ?? null,
-    state: "unconfirmed",
+    state: "unconfirmed" as const,
   };
 }
 
-/** Where his word about a registered agent came from: a chat (`connector`), a CLI session (`session`), or Ask Life (with its ref). */
+/** Where his word about a registered agent came from: a chat (`connector`), a CLI session (`session`), or Ask Life (with its ref and, for a start in his own words, the thread `entry` they are in). */
 export type AgentChangeSource =
   | { via: "connector" }
   | { via: "session" }
-  | { ref: string; via: "ask-life" };
+  | { entry?: number | undefined; ref: string; via: "ask-life" };
 
 /**
  * Records his word as an ask of the agent service, then reports what the agent service did with it (JSON): a start's stages, each as its
@@ -312,7 +318,13 @@ export async function changeRegisteredAgent(
         };
   const line = ask(
     askSpec.instruction,
-    { agent: AGENT_SERVICE_ID, agentChange: change, confidence: "high" },
+    {
+      agent: AGENT_SERVICE_ID,
+      agentChange: change,
+      confidence: "high",
+      ...(source.via === "ask-life" &&
+        source.entry !== undefined && { entry: source.entry }),
+    },
     askSpec.via,
     askSpec.why
   );
@@ -322,7 +334,7 @@ export async function changeRegisteredAgent(
       action: "hand_over",
       agent: change.agent ?? null,
       move: line.id,
-      state: "asked",
+      state: "asked" as const,
     };
   }
   return isStart

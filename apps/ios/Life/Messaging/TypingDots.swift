@@ -2,6 +2,8 @@ import LifeUI
 import SwiftUI
 import UIKit
 
+/// Someone typing: three dots that bob in turn round their line's middle, still under Reduce Motion (they fade
+/// instead).
 struct TypingDots: View {
     /// One rise of each dot, in seconds.
     private static let period = 1.2
@@ -30,6 +32,7 @@ struct TypingDots: View {
             withTransaction(still) { isRisen = false }
         }
         .frame(minHeight: Metrics.Spacing.l, alignment: .center)
+        .geometryGroup()  // As `Spinner`: a list that moves as they appear is never repeated with them.
         .accessibilityLabel("Typing")
     }
 }

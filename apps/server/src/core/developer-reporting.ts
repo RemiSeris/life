@@ -10,7 +10,7 @@ declare const LIFE_POSTHOG_PROJECT: string;
 const PROJECT: string =
   typeof LIFE_POSTHOG_PROJECT === "string" ? LIFE_POSTHOG_PROJECT : "";
 declare const LIFE_RELEASE: string;
-const RELEASE: string =
+export const RELEASE: string =
   typeof LIFE_RELEASE === "string" ? LIFE_RELEASE : "development";
 // The start stays local so delayed phone uploads cannot cross consent periods. On unless `false` (his Off): Life
 // writes the random ID and start where none is stored at its start (`mintReportingConsents`).
@@ -221,6 +221,14 @@ const PhoneEvent = z.union([
         "location",
         "microphone",
         "health",
+        "awake",
+        "backup",
+        "past",
+        "answers",
+        "google",
+        "place",
+        "voice",
+        "chats",
         "all_set",
       ]),
     })
@@ -322,7 +330,7 @@ const basePropertiesOf = (distinctId: string): Record<string, unknown> =>
   ]);
 
 // Privacy: only fixed events, numeric versions, elapsed seconds and an independent random ID per switch to PostHog EU.
-// Turn either off in Settings → General. No SDK, automatic properties, profiles or queue.
+// Turn either off in Settings → Privacy → Usage and diagnostics. No SDK, automatic properties, profiles or queue.
 const captureOf = (
   reporting: z.infer<typeof Reporting> | undefined,
   report: unknown,

@@ -5,6 +5,7 @@ import { rmSync } from "node:fs";
 import type { AuthInfo } from "@modelcontextprotocol/server";
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 
+import { OWNER_CHANGES } from "../host/health/owner-changes";
 import { lifeServerOf, tool } from "../host/http/mcp-tool";
 import {
   changeLocalChatStateOver,
@@ -17,12 +18,11 @@ import type {
 } from "../host/messaging/chat-fold";
 import { CHAT_MARKS, CHAT_READ_THROUGH } from "../host/messaging/chat-marks";
 import type { TranslateDeps } from "../host/messaging/translate-text";
-import { OWNER_CHANGES } from "../host/settings/owner-changes";
 import type { Deletions } from "../memory/corrections/deletions";
 import { NO_DELETIONS } from "../memory/corrections/deletions";
 import { chatRefOf } from "../memory/refs/refs";
 import { CHAT_SEARCH } from "../memory/search/chat-search-index";
-import type { ChatTakes, SendPath } from "../sources/shared/contract";
+import type { ChatTakes, SendPath } from "../sources/shared/chat-contract";
 import { whatsappSource } from "../sources/whatsapp/whatsapp-source";
 import { fakeMessaging, fakePeople } from "./messaging-fake";
 
@@ -102,7 +102,11 @@ export const style = () => Promise.resolve({ digest: "s1", lines: [SHORT] });
 export const translate: TranslateDeps = {
   ask: (input) => {
     translated.push(input);
-    return Promise.resolve({ text: "ส่งให้แล้วนะครับ" });
+    return Promise.resolve({
+      back: "I have sent it to you",
+      differs: "Thai makes you sound a little more polite here.",
+      text: "ส่งให้แล้วนะครับ",
+    });
   },
   chat: chatNow,
   style,

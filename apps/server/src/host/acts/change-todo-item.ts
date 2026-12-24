@@ -9,11 +9,9 @@ import { oneAtATime, oneAtATimeAcross } from "../../core/lock";
 import { log } from "../../core/log";
 import { errorOf } from "../../core/log-line";
 import { LIFE_STATE_DIR } from "../../core/paths";
-import { PREFERENCE_DEFAULTS } from "../../core/preferences";
 import { TimedOut } from "../../core/proc";
 import { mayHaveHappened } from "../../core/refused";
 import { refuseOutwardInCopy } from "../../core/replay";
-import { readPreferences } from "../../core/settings";
 import { normalize } from "../../memory/identity/unit-names";
 import { readLedger } from "../../memory/ledger/read-ledger";
 import { endStepsOnRecords } from "../../memory/matters/matter-controls";
@@ -24,8 +22,6 @@ import type { Instruction } from "../../records/ledger-entry";
 import { LedgerEntry, stands } from "../../records/ledger-entry";
 import type { Observation } from "../../records/observation";
 import { TOP_AT } from "../../records/unit";
-import { ownerSpoke } from "../../sources/voice-server/voice-server-feed";
-import { withStore } from "../../sources/voice-server/voice-store";
 import type { Done } from "../../todo-list/backend";
 import {
   backend,
@@ -36,10 +32,13 @@ import {
 } from "../../todo-list/backend";
 import { Change, UnconfirmedAdd } from "../../todo-list/contract";
 import {
-  isOpenTodoItem,
+  isTickedOrRemoved,
+  isTickOrRemoval,
   openTodoItemsOf,
   todoItemsOf,
 } from "../../todo-list/todo-items-from-ledger";
+import { ownerSpoke } from "../../voice-server/voice-server-feed";
+import { withStore } from "../../voice-server/voice-store";
 import { actFailedReport, sendReport } from "../outputs/report";
 
 // What Life does outside itself on the owner's clear request: each change to his items in the actions backend (Apple
@@ -240,7 +239,8 @@ export async function attempt(
 
 /**
  * The items ledger lines `lines` (just written) left closed, their matters' steps ended in the log by code the same
- * minute (`endStepsOnRecords`): dropped when removed without being ticked. A failure is logged, never thrown: the
+ * minute (`endStepsOnRecords`): dropped when removed without being ticked. An item only `lost` (purged, or moved to a
+ * shared list) ends nothing: that is no act of his. A failure is logged, never thrown: the
  * ledger line stands; fold-close closes the matter once its last actionable step ends.
  */
 export function endStepsOfTodoLines(lines: readonly LedgerEntry[]) {
@@ -249,11 +249,14 @@ export function endStepsOfTodoLines(lines: readonly LedgerEntry[]) {
     endStepsOnRecords(
       lines.flatMap((l) => {
         const it = items.get(l.target);
-        return it && !isOpenTodoItem(it)
+        return it && isTickedOrRemoved(it)
           ? [
               {
                 at: it.closedAt ?? l.at,
                 dropped: Boolean(it.fields.deleted && !it.fields.completed),
+                // The tick or removal itself: it proves a matter over that the item's own line raised.
+                ...(isTickOrRemoval(l) &&
+                  l.id !== it.key && { proofRef: l.id }),
                 ref: it.key,
               },
             ]
@@ -301,7 +304,8 @@ const MATTER_CHANGE = {
 /**
  * Changes the to-do items `keys` (their ledger keys, as a matter's steps name them) on his word `said` about their
  * matter: ticks them (`done`), removes them from his list (`remove`: his Drop, won't be done), or unticks the ticked
- * ones still on it (`undone`: his Reopen), puts removed ones back into their list (`restore`: his Undo of a Drop), one `changeTodoItem` each, in turn, `onChanged` after each. Refused,
+ * ones still on it (`undone`: his Reopen), puts removed ones back into their list (`restore`: his Undo of a Drop), one `changeTodoItem` each, in turn, `onChanged` after each. One his lists no longer
+ * have (`lost`) is left out: nothing there to change, and his word stands without it. Refused,
  * changing none, when one is an item of another list app than this install's; a change the list app refused throws its
  * error, the ones before it standing. None to change: nothing asked of the list app, even one turned off.
  */
@@ -314,9 +318,9 @@ export async function changeMatterTodoItems(
   const items = [...todoItemsOf(await readLedger()).values()].filter(
     (it) =>
       keys.includes(it.key) &&
-      (kind !== "undone" ||
-        (it.fields.completed && !it.fields.deleted && !it.fields.lost)) &&
-      (kind !== "restore" || (it.fields.deleted && !it.fields.lost))
+      !it.fields.lost &&
+      (kind !== "undone" || (it.fields.completed && !it.fields.deleted)) &&
+      (kind !== "restore" || it.fields.deleted)
   );
   if (items.length === 0) {
     return [];
@@ -341,8 +345,10 @@ export async function changeMatterTodoItems(
       "connector"
     );
     if (change.result === "failed") {
-      // His own tap or word on a matter, with no agent to own the failure: he hears of it.
-      await sendReport(`action/${change.id}`, actFailedReport(change));
+      // His own tap or word on a matter, with no agent to own the failure: he hears of it. A deletion reports all it left at once (`deletion-door.ts`).
+      if (kind !== "deleted") {
+        await sendReport(`action/${change.id}`, actFailedReport(change));
+      }
       throw new Error(`Not done: ${title}: ${change.error}`);
     }
     changed.push(change);
@@ -406,17 +412,18 @@ export function autoAddOffOf(
   return undone ? "he undid one of its to-do items" : undefined;
 }
 
+/** The flood guard on automatic to-dos; below it, his words and the agent's judgment decide. */
+export const AUTO_ADDS_A_DAY = 20;
+
 /**
  * Why the auto-add permission (his yes, decision 2 of the 21 Oct review) may not add a to-do item from this observation, or
  * nothing when it may. All of it derived from the ledger: it is off until his words in a Claude session turn it on
  * (`setAutoAdd`, the latest such line standing), and off again once a to-do item it added was removed after that (his undo),
- * it adds at most his `autoAddDaily` a day (his local day; 0 pauses it), only from his current importance-3 to-do or promise in a voice server
+ * it adds at most `AUTO_ADDS_A_DAY` (his local day), only from his current importance-3 to-do or promise in a voice server
  * turn the store credits to him now (`mine`); a shared list is the backend's `shared`, checked last (it reads his lists).
  */
 export function autoAddRefusal(g: {
   actions: readonly LedgerEntry[];
-  /** His `autoAddDaily`; absent, its default. */
-  daily?: number;
   mine: boolean;
   now: string;
   o: Pick<Observation, "importance" | "source" | "type">;
@@ -436,15 +443,11 @@ export function autoAddRefusal(g: {
   if (kindOf(g.o.source.channel) !== "voice" || !g.mine) {
     return "only from a turn the voice server credits to his voice";
   }
-  const daily = g.daily ?? PREFERENCE_DEFAULTS.autoAddDaily;
-  if (daily === 0) {
-    return "his daily auto-adds are paused (`autoAddDaily` 0)";
-  }
   const today = localDate(g.now);
   return made.filter(
     (a) => a.result !== "duplicate" && localDate(a.at) === today
-  ).length >= daily
-    ? `already ${daily} today`
+  ).length >= AUTO_ADDS_A_DAY
+    ? `already ${AUTO_ADDS_A_DAY} today`
     : undefined;
 }
 
@@ -506,7 +509,6 @@ export function autoAddTodoItem(
     }
     const no = autoAddRefusal({
       actions,
-      daily: readPreferences().autoAddDaily,
       // A chat or mail ref is no turn: never his voice.
       mine: await withStore((s) => ownerSpoke(s, o.source.ref)),
       now: clock().toISOString(),

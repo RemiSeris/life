@@ -89,7 +89,7 @@ const VOICE_PATH =
 const SERVER_OR_PROMPTS =
   /^(?:apps\/(?:server|voice-server|push-relay|web-relay)\/|packages\/|prompts\/|patches\/|package\.json$|bun\.lock$|tsconfig\.json$|bunfig\.toml$)/u;
 const WIRE_SERVER_PATH =
-  /^apps\/server\/src\/(?:wire|host\/http|host\/settings)\//u;
+  /^apps\/server\/src\/(?:(?:wire|host\/http|host\/settings)\/|host\/setup\/settings-view\.ts$|host\/health\/owner-changes\.ts$)/u;
 const SCRIPT_PATH = /^(?:scripts\/|tools\/|\.githooks\/)/u;
 const GATE_TEST_TIMEOUT_MS = "30000";
 const JUNIT_SUITE =
@@ -280,7 +280,6 @@ const addGatesForPath = (selected: Set<string>, file: string): void => {
     addAll(selected, DESIGN_GATE_TESTS);
     if (SWIFT_DIR.test(file)) {
       selected.add("./scripts/gates/phone-views-render.test.ts");
-      selected.add("./scripts/gates/swift-enums.test.ts");
     }
   }
   if (isDesignFile(file) || DESIGN_SYSTEM_PATH.test(file)) {

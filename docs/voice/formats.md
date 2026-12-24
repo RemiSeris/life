@@ -106,7 +106,7 @@ A pack is uploaded once with `PUT /backup/packs/{sourceId}/{packName}` (at most 
 checked). `GET /backup/{sourceId}` streams each pack and source snapshot through SHA-256 in the store.
 Only files matching their receipts count as held. A verified retry replaces a damaged file atomically. The snapshot holds the receipts
 that say how to read the packs; the server keeps one per UTC date, the last 7. Packs hold everything the Pendant
-heard, dictation to the Mac included: they are stored and never sent to MAI, `apps/voice-identity` or a model, and
+heard: they are stored and never sent to MAI, `apps/voice-identity` or a model, and
 no server code but `backup.ts` knows these keys. Speech audio of transcribed jobs is separate: a job's audio is under
 `blocks/`, or `jobs/<sha256>.ogg` for jobs from before blocks.
 
@@ -176,6 +176,7 @@ consumed either way, so a failing switch does not retry at every launch.
 The old app's recordings were imported once, before the rebuild: each became a conversation marked `imported` with
 its audio in `library/imported/<id>.m4a`, kept in backups. The cutover sent them as conversations of source
 `import:<old id>`, and the old pipeline sent their jobs' audio to the server's audio store; the import itself is gone.
+A call heard on the computer is a conversation of source `computer:<uuid>` (`docs/voice/processing.md`, "A computer's calls").
 After a backup round, once per build (owner's approval, 19 Dec 2026), the phone asks
 `GET /imported-recordings/{oldId}/audio` what the server holds of each recording: its jobs whose stored audio still
 hashes to theirs. A file and its rows go only when, for every row naming it, those jobs' stretches cover every run,

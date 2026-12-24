@@ -1,0 +1,260 @@
+import { isDeepStrictEqual } from "node:util";
+
+import type { z } from "zod";
+
+import { clock } from "../../core/clock";
+import { newId } from "../../core/hash";
+import { appendJsonl } from "../../core/jsonl";
+import { notDone } from "../../core/refused";
+import { deletionsNow } from "../corrections/corrections";
+import { isGone } from "../corrections/deletions";
+import {
+  INSTRUCTIONS,
+  InstructionRequest,
+  instructionHistoryOf,
+  instructionsNow,
+  isLiveOf,
+  OwnerInstruction,
+  predecessorsOf,
+  readInstructions,
+  readOnMattersNow,
+  withInstructionLock,
+} from "./instructions";
+import { applyRuleToOpenMatters } from "./rule-matches";
+
+// The one way an instruction of his comes in, whatever the door (the connector's and the main session's
+// `apply_owner_instruction`, `bun life instructions`): the line kept, then what it does to the open work at once. Its own file:
+// `instructions.ts` importing the rule's readers would close an import cycle. What it does to matters is passed in
+// (`matterOpsOf`): matters sit above the ledger.
+
+type Request = z.output<typeof InstructionRequest>;
+const STALE =
+  "This preference changed. Refresh Preferences and check the current wording.";
+
+const restoredSourceOf: (
+  request: Request,
+  live: OwnerInstruction[]
+) => OwnerInstruction = (
+  request: Request,
+  live: OwnerInstruction[]
+): OwnerInstruction => {
+  const { restore, replaces, alsoReplaces, effect } = request;
+  if (restore === undefined || replaces === undefined) {
+    throw notDone(STALE);
+  }
+  const all = readInstructions();
+  const d = deletionsNow();
+  const saved = all.find((i) => i.id === restore);
+  if (
+    saved === undefined ||
+    isGone(restore, d) ||
+    live.some((i) => i.id === restore) ||
+    alsoReplaces !== undefined ||
+    instructionHistoryOf(all, d)(restore).restoreTarget !== replaces
+  ) {
+    throw notDone(STALE);
+  }
+  const source = readOnMattersNow(saved, d);
+  if (
+    source.text !== request.text ||
+    source.scope !== request.scope ||
+    source.effect?.kind !== effect ||
+    source.effect?.about !==
+      (effect === undefined ? undefined : (request.about ?? request.scope))
+  ) {
+    throw notDone("Restore the saved preference before editing it.");
+  }
+  // One he ended early ran until what it replaced said: its reading is of that expiry, not of the moment he ended it.
+  const before =
+    saved.until === saved.at
+      ? all.find((i) => i.id === saved.replaces)
+      : undefined;
+  if (before === undefined) {
+    return source;
+  }
+  const { until: _, ...line } = source;
+  return {
+    ...line,
+    ...(before.until !== undefined && { until: before.until }),
+  };
+};
+
+const revisionSourceOf: (
+  request: Request,
+  now: Date
+) => OwnerInstruction | undefined = (
+  request: Request,
+  now: Date
+): OwnerInstruction | undefined => {
+  const { replaces, alsoReplaces, restore, effect } = request;
+  if (
+    replaces === undefined &&
+    alsoReplaces === undefined &&
+    restore === undefined
+  ) {
+    return undefined;
+  }
+  if (replaces === undefined) {
+    throw notDone("Name the preference to change in replaces.");
+  }
+  const targets = predecessorsOf(request);
+  if (new Set(targets).size !== targets.length) {
+    throw notDone("Name each preference once.");
+  }
+  const live = instructionsNow(now);
+  if (restore !== undefined) {
+    return restoredSourceOf(request, live);
+  }
+  const previous = live.find((i) => i.id === replaces);
+  if (previous === undefined) {
+    throw notDone(STALE);
+  }
+  if (alsoReplaces !== undefined) {
+    for (const id of targets) {
+      const old = live.find((i) => i.id === id);
+      if (old === undefined) {
+        throw notDone(STALE);
+      }
+      if (
+        effect !== undefined ||
+        old.effect !== undefined ||
+        old.until !== previous.until
+      ) {
+        throw notDone(
+          "Only combine written preferences with the same expiry. Change controls separately."
+        );
+      }
+    }
+  }
+  return previous;
+};
+
+/** A `batch` line's moments when it names none: one bundle a day, at 9:00 where he is. */
+export const DAILY_BATCH = ["09:00"];
+
+type RevisedControl = (
+  r: Request,
+  source?: OwnerInstruction
+) => OwnerInstruction["effect"];
+
+const alertSpecOf = (r: Request, source?: OwnerInstruction) => {
+  if (r.effect !== "alert") {
+    return undefined;
+  }
+  const supplied = r.restore === undefined ? r.alert : undefined;
+  const spec = supplied ?? source?.effect?.spec;
+  if (!spec && r.until !== "now") {
+    throw notDone("An alert needs a matching filter. Ask Life to set it up.");
+  }
+  return spec;
+};
+
+const controlTimingOf = (r: Request, source?: OwnerInstruction) => {
+  // Its timing is the request's when it names any, else (an edit that restates the effect, or a restore) the line it
+  // replaces, like an alert's spec; a `batch` with none (Settings' "Group into one" tap) is one daily bundle.
+  const named =
+    r.restore === undefined && (r.times !== undefined || r.home !== undefined);
+  const timing = named
+    ? r
+    : source?.effect?.kind === r.effect
+      ? source?.effect
+      : undefined;
+  const times =
+    r.effect === "batch"
+      ? (timing?.times ?? DAILY_BATCH)
+      : r.effect === "later"
+        ? timing?.times
+        : undefined;
+  const home = r.effect === "later" ? timing?.home : undefined;
+  return { home, times };
+};
+
+const revisedControlOf: RevisedControl = (
+  r: Request,
+  source?: OwnerInstruction
+): OwnerInstruction["effect"] => {
+  if (r.effect === undefined) {
+    return source?.effect;
+  }
+  if (r.effect === "none") {
+    return undefined;
+  }
+  const spec = alertSpecOf(r, source);
+  const { home, times } = controlTimingOf(r, source);
+  return {
+    about: r.about ?? r.scope,
+    kind: r.effect,
+    ...(spec && { spec }),
+    ...(times && { times }),
+    ...(home && { home }),
+  };
+};
+
+/** What an instruction does to matters: a rule's (`RuleMatterOps`). */
+export type InstructionMatterOps = Parameters<typeof applyRuleToOpenMatters>[1];
+
+/**
+ * Keeps his instruction `r` (`appendOwnerInstruction`), then, while it holds, applies it: words with no code effect go
+ * to the model that judges which open matters they tell Life to drop (`applyRuleToOpenMatters`), and those close. No
+ * model runs for a code effect; a line already ended (End: `until` now) changes nothing more. Returns the line and the
+ * matters it closed.
+ */
+export async function applyInstruction(
+  r: z.input<typeof InstructionRequest>,
+  apply: InstructionMatterOps
+) {
+  const line = appendOwnerInstruction(r);
+  if (!isLiveOf(line, new Set(), clock())) {
+    return { closed: [], line };
+  }
+  const closed = await applyRuleToOpenMatters(line, apply, true);
+  return { closed, line };
+}
+
+/** Validate and append against one snapshot. Omitting the end preserves it on edits. */
+export function appendOwnerInstruction(r: z.input<typeof InstructionRequest>) {
+  const request = InstructionRequest.parse(r);
+  return withInstructionLock(() => {
+    const { until, restore, scope, text, via, said, replaces, alsoReplaces } =
+      request;
+    const now = clock();
+    const at = now.toISOString();
+    const source = revisionSourceOf(request, now);
+    const effect = revisedControlOf(request, source);
+    const end = until ?? (restore === undefined ? source?.until : undefined);
+    const expires =
+      end === undefined || end === "never"
+        ? undefined
+        : end === "now"
+          ? at
+          : end;
+    // A reading is of the whole line: dropped when its words, control or expiry change without a new one. Ending it
+    // now changes none of what it meant.
+    const isReadingKept =
+      source?.text === text &&
+      source.scope === scope &&
+      (end === "now" ||
+        isDeepStrictEqual(
+          [source.effect, Date.parse(source.until ?? "")],
+          [effect, Date.parse(expires ?? "")]
+        ));
+    const understood =
+      request.understood ?? (isReadingKept ? source.understood : undefined);
+    const line: OwnerInstruction = {
+      at,
+      id: newId("ins"),
+      schemaVersion: 2,
+      scope,
+      text,
+      said,
+      ...(understood !== undefined && { understood }),
+      ...(via && { via }),
+      ...(replaces && { replaces }),
+      ...(alsoReplaces && { alsoReplaces }),
+      ...(effect && { effect }),
+      ...(expires !== undefined && { until: expires }),
+    };
+    appendJsonl(INSTRUCTIONS, OwnerInstruction, [line]);
+    return line;
+  });
+}

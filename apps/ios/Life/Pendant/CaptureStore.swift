@@ -36,7 +36,15 @@ final class CaptureStore {
     }
     /// `status` as screens show it (`CaptureStatus.forScreen`): unchanged while a sync only adds pages, so the Pendant
     /// screen redraws when something it shows changes, not once per page.
-    private(set) var shown = CaptureStatus()
+    private(set) var shown = CaptureStatus() {
+        didSet {
+            let isNow = if case .recording = shown.recording { true } else { false }
+            if isRecording != isNow { isRecording = isNow }
+        }
+    }
+    /// Whether the Pendant is recording, on its own: `shown` changes about once a second while it records, and
+    /// `RootView` reading it there redrew the whole app each time.
+    private(set) var isRecording = false
     private(set) var availability = Availability.starting
     /// When `status.connection` last changed, so a long scan or reconnect can be told from a short one.
     private(set) var connectionSince = Date.now
@@ -47,7 +55,7 @@ final class CaptureStore {
     private(set) var lastCaughtUp: Date?
     /// Where a tapped notification leads: `RootView` opens it and clears this.
     var routeToOpen: NotificationRoute?
-    /// How many pushes of Life's cards came while the app was in front: `RootView` reads the inbox again on each.
+    /// How many pushes of Life's cards came while the app was in front: `RootView` reads the thread again on each.
     private(set) var cardPushes = 0
     /// Free space on the archive's volume, refreshed when a sync settles and when the app comes forward, at most once a
     /// minute (`refreshPhoneFreeSpace`).
@@ -457,11 +465,11 @@ final class CaptureStore {
         let coordinator = DrainCoordinator(
             transport: transport, sink: store, configuration: CaptureConfiguration(ackPolicy: .acknowledge),
             event: appEvent,
-            onLiveAudioPage: { [heyLifeShadow, heyLifeLiveWords] page in
-                heyLifeShadow.observe(page)
+            onLiveAudioPage: { [heyLifeDetector, heyLifeLiveWords] page in
+                heyLifeDetector.observe(page)
                 heyLifeLiveWords.observe(
                     packets: page.packets, deviceTimeMillis: page.deviceTimeMillis, receivedAt: page.receivedAt,
-                    pageIndex: page.pageIndex)
+                    pageIndex: page.pageIndex, boot: page.boot, uptimeMillis: page.uptimeMillis)
             })
         self.transport = transport
         self.sourceStore = store
@@ -495,9 +503,7 @@ final class CaptureStore {
     /// What carries his live words stopped: the pendant's link dropped (`pendantDropped`), or the Omi's live audio
     /// ended on a link still up (`liveLost`). A "Hey Life" ask still listening then ends (`HeyLifeAsks.interrupted`).
     @ObservationIgnored var onLiveWordsLost: ((HeyLifeEnd) -> Void)?
-    @ObservationIgnored let heyLifeShadow = HeyLifeShadowDetector()
-    /// Smart Turn, which ends a "Hey Life" ask early (`HeyLifeSpeechEnd`): built, and its model loaded, with the app.
-    @ObservationIgnored let smartTurn = SmartTurnRunner()
+    @ObservationIgnored let heyLifeDetector = HeyLifeDetector()
     @ObservationIgnored let heyLifeLiveWords = HeyLifeLiveWords(enabled: false)
     @ObservationIgnored private var serverClient: (@Sendable () -> ServerClient?)?
 
@@ -517,7 +523,7 @@ final class CaptureStore {
         if let lost = new.liveWordsLost(after: old) { onLiveWordsLost?(lost) }
         resetLiveWordsIfNeeded(old: old, new: new)
         if new.connection != old.connection || new.isOmiLive != old.isOmiLive {
-            heyLifeShadow.setConnection(
+            heyLifeDetector.setConnection(
                 new.connection, kind: new.deviceKind, isOmiLive: new.isOmiLive, client: serverClient?())
         }
         if new.backlog != old.backlog {
@@ -528,12 +534,18 @@ final class CaptureStore {
         if new.recording != old.recording, let sourceStore {
             Task { recordingChanges = (try? await sourceStore.recordingChanges(deviceID: Self.deviceID)) ?? [] }
         }
-        if persistKnownDevice, isPairing || hasKnownPendant, !omiUpdate.holdsPairing,
+        if isPairing || hasKnownPendant, !omiUpdate.holdsPairing,
             case .ready(let id) = new.connection,
             old.connection != new.connection || old.deviceKind != new.deviceKind || !hasKnownPendant
         {
-            UserDefaults.standard.set(id.uuidString, forKey: Self.knownDeviceKey)
-            UserDefaults.standard.set(new.deviceKind?.rawValue, forKey: Self.knownKindKey)
+            if persistKnownDevice {
+                UserDefaults.standard.set(id.uuidString, forKey: Self.knownDeviceKey)
+                UserDefaults.standard.set(new.deviceKind?.rawValue, forKey: Self.knownKindKey)
+            } else {
+                #if DEBUG
+                    Self.fakePairedKind = new.deviceKind
+                #endif
+            }
             if !hasKnownPendant { hasKnownPendant = true }
         }
         // In steps, like the status screens read: a Pendant recording catches up every page or two.

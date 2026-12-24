@@ -4,8 +4,8 @@ import SwiftUI
 import UIKit
 
 // A chat page's message of words and what rides on it (§10.4): a group sender's name over a run, the message it
-// replies to, its links in indigo, and its foot (the time, "Edited", his ticks). Plain values in; the chat page maps
-// `ChatMessage` onto them.
+// replies to, its links in indigo, and the caption under it ("Edited", how far it went). Plain values in; the chat page
+// maps `ChatMessage` onto them.
 
 /// The message one replies to, as its quote shows it: who wrote it and one line of it ("Deleted" once gone). A tap jumps
 /// to it.
@@ -15,27 +15,16 @@ struct MessageQuote {
     var jump: () -> Void = {}
 }
 
-/// One message of words in its network's bubble: the photo or video it captions (inside the bubble, as the network
-/// draws it), the quote it replies to, then its words with their links in `ai`, and at their last line's foot the time,
-/// "Edited" (a tap lists the versions) and, on his, how far it went: one tick sent, two delivered, two in `ai` read. Every
-/// bubble has its foot, as each network's app draws it.
-
 extension TextBubble where Media == EmptyView {
     init(
-        text: String, look: ChatLook, isMine: Bool = false, isLastOfRun: Bool = true, quote: MessageQuote? = nil,
-        time: String, delivery: ChatMessage.Delivery? = nil, isEdited: Bool = false,
-        openVersions: @escaping () -> Void = {}
+        text: String, look: ChatLook, isMine: Bool = false, isFirstOfRun: Bool = true, isLastOfRun: Bool = true,
+        quote: MessageQuote? = nil
     ) {
         self.init(
-            text: text, look: look, isMine: isMine, isLastOfRun: isLastOfRun, quote: quote, time: time,
-            delivery: delivery, isEdited: isEdited, openVersions: openVersions
+            text: text, look: look, isMine: isMine, isFirstOfRun: isFirstOfRun, isLastOfRun: isLastOfRun, quote: quote
         ) { EmptyView() }
     }
 }
-
-/// How far his message went, at its foot: one tick sent, two delivered, two in `ai` once read.
-
-/// A group sender's name over the first bubble of their run, in their colour (`ChatRuns.Place.senderTone`).
 
 extension View {
     /// A message he deleted for himself, drawn while "Show hidden messages" is on: dimmed, under "Hidden in Life".
@@ -98,14 +87,11 @@ struct RightwardPan: UIGestureRecognizerRepresentable {
     }
 }
 
-/// "3 new" on a chat page while he reads above its newest messages (23 Nov pick): a glass capsule over the page's foot,
-/// its tap going down to the newest. The page's one overlay.
-
 /// One entry of a lifted message's menu: what it says, its mark, and what it does.
 struct MessageFocusAct: Identifiable {
     let title: String
-    /// A quiet second line ("Only in Life").
-    var subtitle: String?
+    /// One of the acts he uses most: a tile at the menu's top.
+    var isTile = false
     /// Its mark, where Life draws one that fits; the column stays either way.
     var mark: Glyph.Mark?
     var isDestructive = false
@@ -120,15 +106,10 @@ struct FocusedMessage {
     let id: MessageRef
     let frame: CGRect
     let isMine: Bool
-    /// The menu's header: "Today 21:04".
-    let time: String
+    /// When it was sent, and on his how far it went: "Today 21:04 · Read".
+    let when: String
     let acts: [MessageFocusAct]
     let bubble: AnyView
     /// Over the bubble: the reaction bar, where its chat takes reactions.
     var bar = AnyView(EmptyView())
 }
-
-/// A long-pressed message (owner's ruling, 9 Dec): the page dims and blurs, the bubble lifts in place, the reaction bar's
-/// slot floats just above it (D plugs its `ReactionBar` in), and the glass menu sits just under it with the time as its
-/// header, the pair rising together when the bubble sits too low for the menu. A tap anywhere else, or VoiceOver's
-/// escape, puts it back.

@@ -8,7 +8,7 @@ import { LIFE_STATE_DIR } from "../../core/paths";
 import type { Spend } from "../../memory/runs/spends";
 import { dayNow } from "../../memory/time/zone-store";
 import { expectWire } from "../../test-data/connector/wire-fixture";
-import { readModelSpending } from "./spending-read";
+import { readModelSpending, readPaidThisMonth } from "./spending-read";
 
 // `read_model_spending` on made-up day files of a month long past, today and the month's agents and matters mocked: the
 // phone's fixture (`read_model_spending`).
@@ -21,12 +21,20 @@ afterAll(() => {
 });
 const sum = { billedUsd: 0, calls: 1, equivalentUsd: 0, tokens: 0 };
 
+/** The agent service's turns, as its store holds them. */
+const mockTurns = async (value: readonly Record<string, unknown>[]) => {
+  const agentService =
+    await import("../../agent-service-reads/agent-service-read");
+  return spyOn(agentService, "readAgentServiceStore").mockReturnValue({
+    state: "ok",
+    value,
+  } as never);
+};
+
 it("read_model_spending: a past month's days as held, billed and equivalent apart by provider and kind, today live, unsettled Voice work counted, the top matters by tokens and id, a pi turn billed apart", async () => {
   const book = await import("../../memory/matters/matters");
   const who = await import("../../memory/people/read-people");
-  const agentService =
-    await import("../../agent-service-reads/agent-service-read");
-  const spending = await import("./spending");
+  const spending = await import("../health/spending");
   writeJson(join(DIR, "2020-02-01.json"), {
     byKind: [
       { ...sum, billedUsd: 0.25, kind: "night", tokens: 1000 },
@@ -89,36 +97,33 @@ it("read_model_spending: a past month's days as held, billed and equivalent apar
     ],
     unsettled: 0,
   });
-  const read = spyOn(agentService, "readAgentServiceStore").mockReturnValue({
-    state: "ok",
-    value: [
-      {
-        agent_id: "agt_000000000001",
-        assignment_id: "asg_000000000001",
-        matter_id: "matter_000000000001",
-        // Priced on its own day: a day the price table holds (the agent service read is mocked).
-        ended_at: "2026-11-10T10:00:00.000Z",
-        model: "claude:opus",
-        runtime: "claude",
-        tokens_cached: 0,
-        tokens_in: 400_000,
-        tokens_out: 100_000,
-      },
-      {
-        agent_id: "agt_000000000001",
-        assignment_id: "asg_000000000001",
-        matter_id: "matter_000000000001",
-        // A turn on pi: billed by OpenRouter, apart from the plans' equivalent.
-        cost_usd: 0.01,
-        ended_at: "2026-11-10T11:00:00.000Z",
-        model: "pi:flash",
-        runtime: "pi",
-        tokens_cached: 0,
-        tokens_in: 900,
-        tokens_out: 100,
-      },
-    ],
-  } as never);
+  const read = await mockTurns([
+    {
+      agent_id: "agt_000000000001",
+      assignment_id: "asg_000000000001",
+      matter_id: "matter_000000000001",
+      // Priced on its own day: a day the price table holds (the agent service read is mocked).
+      ended_at: "2026-11-10T10:00:00.000Z",
+      model: "claude:opus",
+      runtime: "claude",
+      tokens_cached: 0,
+      tokens_in: 400_000,
+      tokens_out: 100_000,
+    },
+    {
+      agent_id: "agt_000000000001",
+      assignment_id: "asg_000000000001",
+      matter_id: "matter_000000000001",
+      // A turn on pi: billed by OpenRouter, apart from the plans' equivalent.
+      cost_usd: 0.01,
+      ended_at: "2026-11-10T11:00:00.000Z",
+      model: "pi:openrouter/deepseek/deepseek-v4.1-flash-1214",
+      runtime: "pi",
+      tokens_cached: 0,
+      tokens_in: 900,
+      tokens_out: 100,
+    },
+  ]);
   const matters = spyOn(book, "readMatterBook").mockResolvedValue([
     {
       id: "matter_000000000001",
@@ -141,6 +146,16 @@ it("read_model_spending: a past month's days as held, billed and equivalent apar
       ["voice", 0.1],
     ]);
     expect(answer.today.amount).toBe(0.05);
+    // Life's window, on the month's last day: real charges by kind, speech an estimate apart and
+    // still settling. The 27 days with no file are read live, 0.05 each.
+    const paid = await readPaidThisMonth("2020-02-29");
+    expect(paid.memoryUsd).toBeCloseTo(0.25 + 27 * 0.05);
+    expect(paid.webSearchUsd).toBeCloseTo(0.003);
+    expect(paid.speechUsd).toBeCloseTo(0.1);
+    expect(paid.agentsUsd).toBe(0);
+    expect(paid.paidTodayUsd).toBeCloseTo(0.05);
+    expect(paid.paidUsd).toBeCloseTo(0.253 + 27 * 0.05);
+    expect(paid.isSpeechFloor).toBe(true);
     expect(answer.topMatters).toEqual([
       {
         estimatedListPriceCost: {
@@ -161,6 +176,16 @@ it("read_model_spending: a past month's days as held, billed and equivalent apar
     ]);
     // A day written with Voice work unsettled: the month says so (a floor).
     expect(answer.unsettled).toBe(1);
+    // OpenRouter: what it charged for memory, and the agents' turns on it apart; no credit known, a past month has no end to guess.
+    expect(answer.openRouter).toMatchObject({
+      agents: { meteredUsageCost: { amount: 0.01 }, tokens: 1000 },
+      memoryAndVoice: {
+        hasCompleteCostData: true,
+        meteredUsageCost: { amount: 0.25 },
+      },
+    });
+    expect(answer.openRouter).not.toHaveProperty("creditLeft");
+    expect(answer.openRouter?.memoryAndVoice).not.toHaveProperty("monthEnd");
     expectWire("read_model_spending", answer, true);
     // The current month: every day from the 1st to today, each read live while the night has not rolled it up.
     const now = await readModelSpending();
@@ -197,7 +222,7 @@ describe("mixed billing bases", () => {
   it.each([true, false])(
     "unknown provider keeps its charge and unpriced usage, meteredUsageCost first %s",
     async (first) => {
-      const spending = await import("./spending");
+      const spending = await import("../health/spending");
       const rows = mixedRows(first);
       expect(spending.spendingOf(rows).byProvider).toMatchObject([
         {
@@ -234,4 +259,93 @@ describe("mixed billing bases", () => {
       }
     }
   );
+});
+
+describe("OpenRouter's credit and month end", () => {
+  // Made-up days: $1 of memory a day, a dearer day so far today, one agent turn on it whose charge T3 didn't report.
+  const readAt = async (
+    today: string,
+    credits: number | null,
+    since = "2020-06-01"
+  ) => {
+    const spending = await import("../health/spending");
+    const zones = await import("../../memory/time/zone-store");
+    const llm = await import("../../models/llm");
+    const integrations = await import("../integrations/integrations");
+    const spies = [
+      spyOn(zones, "dayNow").mockReturnValue(today),
+      spyOn(llm, "readEngine").mockReturnValue("openrouter"),
+      spyOn(integrations, "readEngineCheckFor").mockResolvedValue({
+        credits,
+        host: "openrouter",
+        installed: true,
+        keys: [],
+        online: true,
+        signedIn: true,
+      }),
+      spyOn(spending, "readDaySpends").mockImplementation((day) =>
+        Promise.resolve({
+          spends:
+            day < since
+              ? []
+              : [
+                  {
+                    at: `${day}T10:00:00.000Z`,
+                    basis: "meteredUsageCost",
+                    calls: 1,
+                    hasCompleteCostData: true,
+                    kind: "night",
+                    provider: "openrouter",
+                    usd: day === today ? 3 : 1,
+                  },
+                ],
+          unsettled: 0,
+        })
+      ),
+      await mockTurns([
+        {
+          agent_id: "agt_000000000001",
+          assignment_id: "asg_000000000001",
+          cost_usd: null,
+          delegated_usd: 9,
+          ended_at: "2026-11-10T10:00:00.000Z",
+          matter_id: null,
+          model: "pi:openrouter/deepseek/deepseek-v4.1-flash-1214",
+          runtime: "pi",
+          tokens_cached: 0,
+          tokens_in: 1_000_000,
+          tokens_out: 0,
+        },
+      ]),
+    ];
+    try {
+      return (await readModelSpending()).openRouter;
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  };
+
+  it("from the 5th, the month end is the closed days' average over the month; the agents' estimate stays apart", async () => {
+    const on = await readAt("2020-06-05", 12.5);
+    expect(on?.creditLeft).toEqual({ amount: 12.5, currency: "USD" });
+    expect(on?.memoryAndVoice.meteredUsageCost.amount).toBe(7);
+    expect(on?.memoryAndVoice.monthEnd?.amount).toBe(30);
+    expect(on?.agents).not.toHaveProperty("meteredUsageCost");
+    expect(on?.agents.estimatedListPriceCost.amount).toBeGreaterThan(0);
+    expect(on?.agents.estimatedListPriceCost.amount).toBeLessThan(9);
+  });
+
+  it("installed mid-month, the days before it neither thin the average nor are paid for, and the four closed days count from it", async () => {
+    // From the 16th: 4 closed days at $1, then 15 days from the 16th to the 30th at that pace.
+    const on = await readAt("2020-06-20", null, "2020-06-16");
+    expect(on?.memoryAndVoice.monthEnd?.amount).toBe(15);
+    const early = await readAt("2020-06-19", null, "2020-06-16");
+    expect(early?.memoryAndVoice).not.toHaveProperty("monthEnd");
+  });
+
+  it("before the 5th there is no month end, and an unknown credit is absent, never $0", async () => {
+    const on = await readAt("2020-06-04", null);
+    expect(on?.memoryAndVoice).not.toHaveProperty("monthEnd");
+    expect(on).not.toHaveProperty("creditLeft");
+  });
 });

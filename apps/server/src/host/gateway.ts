@@ -5,12 +5,13 @@ import { errorOf } from "../core/log-line";
 import { isOn } from "../core/outputs";
 import { LIFE_CODE_DIR } from "../core/paths";
 import { checks } from "../todo-list/backend";
+import { forgetLeftSignIns } from "./bridges/sign-in-browser";
+import { supervisedJob } from "./health/job-status";
 import { serve } from "./http/server";
 import type { ServeOptions, ServedGateway } from "./http/server";
-import { forgetSignInFiles } from "./owner-requests/sign-in-by-his-word";
 import { readRunning, untilNewCode } from "./processes/running-code";
-import { runStartupAdmission } from "./status/startup-admission";
-import { supervisedJob } from "./watcher/job-status";
+import { forgetSignInFiles } from "./site-sign-in/sign-in-by-his-word";
+import { runStartupAdmission } from "./updates/startup-admission";
 
 // `bun life gateway` (kept running by the app): Life's path in for the phone, Claude, ChatGPT and the app — the connector, the Mac link, the voice server's
 // routes and the status reads the app makes on loopback (`serve`) — on a process of its own, so a batch step in the
@@ -79,6 +80,8 @@ export async function gateway(
   await hold("gateway");
   // A worker's files saved from a signed-in site live no longer than its browser, which died with the last gateway.
   await forgetSignInFiles();
+  // The browser profile, cookies included, of a messaging sign-in that a stopped Life left.
+  void forgetLeftSignIns();
   await startGateway.perform(onEvent);
   await untilNewCode(running, LIFE_CODE_DIR);
   onEvent({ at: clock().toISOString(), kind: "restarting" });

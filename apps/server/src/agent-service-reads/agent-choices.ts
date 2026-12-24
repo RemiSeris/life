@@ -62,8 +62,57 @@ export const AccountUsage = z.object({
     .optional(),
 });
 
+const isoTime = z.iso.datetime({ offset: true });
+
+/**
+ * One account's plan usage as T3 last read it: its windows, the resets it holds saved, and whether T3 may read it. Named
+ * parts only, so T3's credential fingerprint, emails and error text stop at the parser (`accountPlanUsagesOf`).
+ */
+export const AccountPlanUsage = z.object({
+  checkedAt: isoTime,
+  driver: z.string(),
+  instanceId: InstanceId,
+  /** Absent when it may be an email. */
+  label: z.string().optional(),
+  needsUsageAccess: z.literal(true).optional(),
+  savedResets: z
+    .object({
+      count: z.number().int().nonnegative(),
+      nextCreditId: z.string().optional(),
+      nextExpiresAt: isoTime.optional(),
+      options: z
+        .array(
+          z.object({
+            count: z.number().int().nonnegative(),
+            creditId: z.string(),
+            description: z.string(),
+            expiresAt: isoTime.optional(),
+            label: z.string(),
+          })
+        )
+        .optional(),
+    })
+    .optional(),
+  /** Why T3 has no reading: the plan has none, or the last read failed (the windows are then the last good ones). */
+  unavailable: z.enum(["unsupported", "probeFailed"]).optional(),
+  windows: z.array(
+    z.object({
+      id: z.string(),
+      kind: z.enum(["session", "weekly", "monthly", "other"]),
+      label: z.string(),
+      modelIds: z.array(z.string()).optional(),
+      resetsAt: isoTime.optional(),
+      usedPercent: z.number().min(0).max(100),
+      windowDurationMins: z.number().int().nonnegative().optional(),
+    })
+  ),
+});
+export type AccountPlanUsage = z.infer<typeof AccountPlanUsage>;
+
 export const AgentChoices = z.object({
   accounts: z.array(AccountUsage).optional(),
+  /** Every signed-in account T3 reads the plan of, one that can't run agents now included. */
+  planUsages: z.array(AccountPlanUsage).optional(),
   reservePercent: z.number().min(0).max(100).optional(),
   backup: ModelSelection.nullable().optional(),
   at: z.iso.datetime(),
@@ -104,6 +153,22 @@ export function subscriptionReserveOf(
     : undefined;
 }
 
+/** The program T3's own instance `instanceId` runs, when T3's catalog gives it no name; none for any other instance. */
+export const builtInProgramNameOf = (
+  instanceId: string | undefined
+): string | undefined => {
+  if (instanceId === "codex") {
+    return "Codex";
+  }
+  if (instanceId === "claudeAgent") {
+    return "Claude";
+  }
+  if (instanceId === "pi") {
+    return "Pi";
+  }
+  return undefined;
+};
+
 /** Resolve secondary accounts by their T3 driver. Never derive a provider from a custom account label. */
 export function providerFamilyOf(
   instanceId: string,
@@ -119,7 +184,31 @@ export function providerFamilyOf(
       : "AI provider";
 }
 
-/** The words for selection `s` among `choices`: the instance's and model's names, its ids when T3 lists it no more. */
+/** Display label for an instance id from `choices`, falling back to known driver names. */
+export const accountLabelOf = (
+  choices: AgentChoices | undefined,
+  instanceId: string | undefined
+): string => {
+  const known =
+    choices?.instances.find((instance) => instance.instanceId === instanceId)
+      ?.label ??
+    choices?.planUsages?.find((account) => account.instanceId === instanceId)
+      ?.label;
+  // A custom account label may be an email: what a person reads never carries one.
+  if (known !== undefined && known !== "" && !known.includes("@")) {
+    return known;
+  }
+  const program = builtInProgramNameOf(instanceId);
+  if (program !== undefined) {
+    return program;
+  }
+  return instanceId !== undefined && !instanceId.includes("@")
+    ? instanceId
+    : "Your account";
+};
+
+/** The words for selection `s` among `choices`: its account's (`accountLabelOf`) and its model's name, its id when T3
+ * doesn't list it. */
 export function selectionLabelOf(
   s: { instanceId: string; model?: string | null },
   choices: AgentChoices | undefined
@@ -128,7 +217,7 @@ export function selectionLabelOf(
     (i) => i.instanceId === s.instanceId
   );
   const model = instance?.models.find((m) => m.id === s.model);
-  return [instance?.label ?? s.instanceId, model?.name ?? s.model]
+  return [accountLabelOf(choices, s.instanceId), model?.name ?? s.model]
     .filter(Boolean)
     .join(" · ");
 }
@@ -227,8 +316,8 @@ export function withReasoningOf<
 }
 
 /**
- * His defaults (his words of 19 Dec 2026), in order, for what he set none of: Claude on Opus 5.5 at medium effort, Codex
- * on GPT-6.3-Astra at medium, Pi on DeepSeek V4.1 (1214). Each names T3's driver, so every account of that provider
+ * His defaults (his words of 19 and 23 Dec 2026), in order, for what he set none of: Claude on Sonnet 5.6 at medium effort
+ * (on Opus 5.5 while an account doesn't list it), Codex on GPT-6.3-Astra at medium, Pi on DeepSeek V4.1 (1214). Each names T3's driver, so every account of that provider
  * ("Codex 2" too) has it, and counts only while T3's catalog lists that model and those options on the instance
  * (`builtInOf`); Life adds none T3 doesn't offer.
  */
@@ -238,6 +327,11 @@ const BUILT_IN_SELECTIONS: readonly {
   modelId: string;
   options?: SelectionOption[];
 }[] = [
+  {
+    driver: "claudeAgent",
+    modelId: "claude-sonnet-5-6",
+    options: [{ id: "effort", value: "medium" }],
+  },
   {
     driver: "claudeAgent",
     modelId: "claude-opus-5-5",

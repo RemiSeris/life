@@ -2,13 +2,27 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { LIFE_CODE_DIR } from "@life/server/src/core/paths";
+import type { Tier } from "@life/server/src/models/model-call";
+import { TIERS } from "@life/server/src/models/model-call";
+import { z } from "zod";
 
 import context from "../../apps/server/src/test-data/agent-prompt-context.json" with { type: "json" };
 import stageData from "../../apps/server/src/test-data/model-stage-fixtures.json" with { type: "json" };
 import { readSessionMessage, SESSION_STAGES } from "./session-messages";
 
 export interface StageCase {
-  checks?: { path: string; equals?: unknown; includes?: string }[];
+  checks?: {
+    path: string;
+    equals?: unknown;
+    /** A pattern the text must not hold, letter case aside. */
+    excludes?: string;
+    includes?: string;
+    /** Several right wordings: the text holds at least one. */
+    includesOneOf?: string[];
+    /** A value it must not be; left out passes. */
+    not?: string;
+    oneOf?: unknown[];
+  }[];
   id: string;
   input?: unknown;
   ownLife?: boolean;
@@ -27,10 +41,19 @@ export interface StageFixture {
   frozen: Record<string, string>;
   previousText?: string;
   suite: string;
+  /** The tier its cases run on when it is the step's own; `main` otherwise. */
+  tier?: Tier;
 }
 
 /** The one stage, suite and case inventory, shared by replay and live evaluation. */
-export const STAGES = stageData as Record<string, StageFixture>;
+export const STAGES: Record<string, StageFixture> = Object.fromEntries(
+  Object.entries<Omit<StageFixture, "tier"> & { tier?: string }>(stageData).map(
+    ([stage, { tier, ...fixture }]) => [
+      stage,
+      { ...fixture, tier: z.enum(TIERS).optional().parse(tier) },
+    ]
+  )
+);
 
 const MD_END = /\.md$/;
 const SLOT = /\{\{(\w+)\}\}/g;
@@ -68,6 +91,10 @@ const readAgentStageSystem = async (
         { ownAddresses: [], owner: readOwnerName() }
       ) ?? ""
     );
+  }
+  if (stage === "host-access") {
+    const { briefText } = await import("@life/server/src/models/prompt-parts");
+    return briefText("host-access.v1", [], { host: "macOS" });
   }
   if (stage === "spending-stop-waiting") {
     const { spendingStopWaitingMessage } =

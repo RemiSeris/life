@@ -8,6 +8,9 @@ import {
   MARK_SCALE,
   markFilesOf,
   markPlacementOf,
+  PHONE_SYMBOL,
+  pictureSourceHashOf,
+  PICTURES_DRAWN_FROM,
   PLACEMENTS,
 } from "./life-l";
 
@@ -16,7 +19,7 @@ const GLYPH_PATH = /path: String = """\n(?<d>[^"]+?)\n\s*"""/u;
 /** A Swift multi-line string's line joins (`\\` then the next line's indent). */
 const SWIFT_LINE_JOIN = / \\\n\s*/gu;
 const FIRST_Y = /^M[\d.]+ (?<y>[\d.]+)/u;
-/** The SVG and Android drawings: all of the generated files but the phone's Swift. */
+/** The SVG and Android drawings: all of the generated files but the phone's Swift and its symbol, whose placement is in their numbers. */
 const DRAWINGS = 5;
 /** The outline's box centre, in its units. */
 const CENTRE = { x: 252, y: 312.5 };
@@ -24,7 +27,7 @@ const OUTLINE_HEIGHT = 625;
 const DECIMALS = 1;
 
 describe("the L mark", () => {
-  test("every drawn L is fresh: `bun scripts/gen/life-l.ts` after the outline, a placement or MARK_SCALE changes", async () => {
+  test("every drawn L is fresh: `bun scripts/gen/draw-life-l.ts` after the outline, a placement or MARK_SCALE changes", async () => {
     const files = Object.entries(markFilesOf());
     const committed = await Promise.all(
       files.map(([path]) => Bun.file(join(ROOT, path)).text())
@@ -32,9 +35,14 @@ describe("the L mark", () => {
     expect(committed).toStrictEqual(files.map(([, text]) => text));
   });
 
+  test("every picture of the L is fresh: `bun scripts/gen/draw-life-l.ts` redraws the launch screen, trays, web and install icons", async () => {
+    const drawnFrom = await Bun.file(join(ROOT, PICTURES_DRAWN_FROM)).text();
+    expect(drawnFrom.trim()).toBe(await pictureSourceHashOf());
+  });
+
   test("every SVG and Android L keeps the outline itself: only its placement is generated", () => {
     const drawings = Object.entries(markFilesOf()).filter(
-      ([path]) => !path.endsWith(".swift")
+      ([path]) => !path.endsWith(".swift") && path !== PHONE_SYMBOL
     );
     expect(drawings).toHaveLength(DRAWINGS);
     for (const [path, text] of drawings) {

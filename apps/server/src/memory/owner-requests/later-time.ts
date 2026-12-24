@@ -1,8 +1,8 @@
 import { clock, daysBefore } from "../../core/clock";
 import type { StoredDraft } from "../asks/draft";
 import { HOME_LATER_FOR } from "../intake/arrival-home";
-import type { CodeEffect } from "../ledger/instructions";
-import { decidingOf } from "../ledger/instructions";
+import type { CodeEffect } from "../matters/instructions";
+import { decidingOf } from "../matters/instructions";
 import { dayStart, wall, zoneNow } from "../time/zone-store";
 import { requestInstructionsOf } from "./owner-request-problems";
 import type { RequestForOwner } from "./requests-for-owner";
@@ -32,12 +32,12 @@ export type LaterOn = Pick<RequestForOwner, "deadline"> & {
   project?: string | null;
 };
 
-/** Check `c` as his Later reads it: its persisted return time, matter (a new matter's is its ref), its draft, its request's agent's project. */
+/** Check `c` as his Later reads it: its persisted return time, matter, its draft, its request's agent's project. */
 export const laterOnOf = (c: RequestForOwner): LaterOn => ({
   askAgainAt: c.askAgainAt,
   deadline: c.deadline,
   draft: c.draft,
-  matter: c.matter ?? (c.group === "new matter" ? { id: c.ref } : null),
+  matter: c.matter,
   project:
     c.kind === "agent question"
       ? readSubmittedRequestById(c.ref)?.project

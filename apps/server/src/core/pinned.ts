@@ -52,15 +52,12 @@ export const UV_MANAGED_PYTHON_ENV = {
   UV_PYTHON_PREFERENCE: "only-managed",
 } as const;
 
-/** gog (his Google accounts, Calendar, Contacts, Gmail send, Tasks; `core/gog.ts`), from its release: a folder holding the `gog` program. */
+/** gog (his Google accounts, Calendar, Contacts, Gmail send, Tasks; `core/gog.ts`), MIT: the Mac app builds it from its source at this release's commit (`scripts/packaging/bundled-tools.ts`). */
 export const GOG_VERSION = "0.48.0";
-export const gogRelease = (arch: "amd64" | "arm64"): Pin => ({
-  sha256:
-    arch === "arm64"
-      ? "a8c6142fcb9f41f0eff02ffef78298cbe4981061f149c2b3a42d5a13bad931bd"
-      : "423d8ac93530e13cd7cb599de2655db3262ddc763181996771d74188ffcefc5a",
-  url: `https://github.com/steipete/gogcli/releases/download/v${GOG_VERSION}/gogcli_${GOG_VERSION}_darwin_${arch}.tar.gz`,
-});
+export const GOG_SOURCE = {
+  commit: "f939ed37151af5b789ac08b98339fe8ddf880b09",
+  url: "https://github.com/steipete/gogcli",
+};
 
 /** imessage-cli (MIT, beeper/platform-imessage), iMessage automation's tool (`sources/imessage/imessage-app.ts`), from its release: downloaded once when he turns the automation on; the archive holds `imessage-cli`. */
 export const IMESSAGE_CLI_VERSION = "0.26.6";
@@ -74,6 +71,63 @@ export const GIT_VERSION = "2.56.1";
 export const GIT_SOURCE: Pin = {
   sha256: "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f",
   url: `https://cdn.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz`,
+};
+
+/** Synapse, the bridges' homeserver (AGPL v3): PyPI has no macOS build of it, so `scripts/packaging/bundled-tools.ts` builds this source's wheel into Life.app, which `homeserverInstallStepsOf` installs. */
+export const SYNAPSE_VERSION = "1.164.1";
+export const SYNAPSE_SOURCE: Pin = {
+  sha256: "79f8591768221ab649bedd0ec700e27f76409efe226a1889619ce4fe2831c5fa",
+  url: `https://files.pythonhosted.org/packages/4d/1b/019ea6394bcbb1f3faea2c71b1b06d9f0a129b971c8f6b87fb1a642c72d8/matrix_synapse-${SYNAPSE_VERSION}.tar.gz`,
+};
+
+const RUST = "https://static.rust-lang.org/dist/2026-11-27";
+const RUST_FOR = "1.100.1-aarch64-apple-darwin.tar.xz";
+/** What builds Synapse's wheel, on Apple silicon: Rust's compiler, its standard library and cargo, one folder once unpacked over each other. A build Mac needs no Rust of its own. */
+export const RUST_PARTS: Pin[] = [
+  {
+    sha256: "48a4996564c1abca4cc127fb6c4a074fa3f30a5a4e28541352410507dd994201",
+    url: `${RUST}/rustc-${RUST_FOR}`,
+  },
+  {
+    sha256: "8095a1b29a4ea8cc9233515a47aacc7708c2ff79a5b9b914242ce4dff1627b84",
+    url: `${RUST}/rust-std-${RUST_FOR}`,
+  },
+  {
+    sha256: "cac3f5071773bce283547d7077c6503762d416f30eaf6cfdb0fca7664bd1887f",
+    url: `${RUST}/cargo-${RUST_FOR}`,
+  },
+];
+
+/** maturin, the build tool Synapse's source names, from its release; the archive holds `maturin`. */
+export const MATURIN: Pin = {
+  sha256: "ea063dc09343cac432e343693459190342cd2e4bd8c4ddb404fa8cf3225295d9",
+  url: "https://github.com/PyO3/maturin/releases/download/v1.17.0/maturin-aarch64-apple-darwin.tar.gz",
+};
+
+/** Synapse on Windows: the same source with Life's patch (`scripts/packaging/windows-synapse.ts`), so its version says so. */
+export const SYNAPSE_WINDOWS_VERSION = `${SYNAPSE_VERSION}+life.1`;
+
+const RUST_FOR_WINDOWS = "1.100.1-x86_64-pc-windows-msvc.tar.xz";
+/** `RUST_PARTS` for Windows (x64). */
+export const RUST_WINDOWS_PARTS: Pin[] = [
+  {
+    sha256: "89d7f3846c892f5c025dfbb8b9a0291895cf51c80441b9e9e4a1139b7218ea6c",
+    url: `${RUST}/rustc-${RUST_FOR_WINDOWS}`,
+  },
+  {
+    sha256: "d0c5ef973943cc926f5d57716ffbaec82f94f30557da4607a668ba9b09b922a6",
+    url: `${RUST}/rust-std-${RUST_FOR_WINDOWS}`,
+  },
+  {
+    sha256: "2b11b1e1838b7a4725d3a1c9a8ada9224725a288a7aefaa2f63a172f2428fc1c",
+    url: `${RUST}/cargo-${RUST_FOR_WINDOWS}`,
+  },
+];
+
+/** `MATURIN` for Windows (x64); the archive holds `maturin.exe`. */
+export const MATURIN_WINDOWS: Pin = {
+  sha256: "a64caafd9e0426b406ac341cc00fc0d65b90dca2953eec7e613d912ee0bcdce9",
+  url: "https://github.com/PyO3/maturin/releases/download/v1.17.0/maturin-x86_64-pc-windows-msvc.zip",
 };
 
 /** restic on Windows (x64), from its release: a zip holding `restic.exe`. */

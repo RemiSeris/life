@@ -29,17 +29,16 @@ import {
   changeRulesOf,
   settingDefinitionOf,
 } from "../../wire/settings/setting-definitions";
+import { connectorAddressOf } from "../connector/connector-http";
+import { OWNER_CHANGES } from "../health/owner-changes";
+import { effectiveVoiceTranscriberOf } from "../platform/computer";
 import { hostPlatform } from "../platform/host-platform";
 import * as neverSleep from "../platform/never-sleep";
 import * as unlockMac from "../platform/unlock-mac";
+import * as voice from "../processes/voice";
 import { reconcileVoiceSwitches } from "../processes/voice-switches";
-import { effectiveVoiceTranscriberOf } from "../setup/computer";
-import { OWNER_CHANGES } from "./owner-changes";
-import {
-  changeSetting,
-  connectorAddressOf,
-  readSettingsView,
-} from "./settings-gate";
+import { readSettingsView } from "../setup/settings-view";
+import { changeSetting } from "./settings-gate";
 
 const BEFORE: Settings = readSettings();
 const DAY = /^\d{4}-\d{2}-\d{2}$/u;
@@ -71,39 +70,39 @@ test("his monthly amount is set through the gate, every other part kept; zero, a
 
 test("a preference is set over its default, the owner change saying what it was and from where; `null` puts the default back without writing it", async (): Promise<void> => {
   await changeSetting(
-    [{ key: "preferences.askWithinDays", value: 5 }],
-    "ask me a week out",
+    [{ key: "preferences.calendarReminderMinutes", value: 5 }],
+    "remind me five minutes before",
     "spoken"
   );
-  expect(readPreferences().askWithinDays).toBe(5);
+  expect(readPreferences().calendarReminderMinutes).toBe(5);
   expect(lastChange()).toMatchObject({
-    allowedBy: "ask me a week out",
+    allowedBy: "remind me five minutes before",
     from: "spoken",
-    ref: "preferences.askWithinDays",
-    what: "preferences.askWithinDays set to 5 (was 3)",
+    ref: "preferences.calendarReminderMinutes",
+    what: "preferences.calendarReminderMinutes set to 5 (was 30)",
   });
-  await set("preferences.autoAddDaily", 0);
+  await set("preferences.cardDeadlineMarginHours", 0);
   expect(readSettings().preferences).toStrictEqual({
-    askWithinDays: 5,
-    autoAddDaily: 0,
+    calendarReminderMinutes: 5,
+    cardDeadlineMarginHours: 0,
   });
   await changeSetting(
     [
-      { key: "preferences.askWithinDays", value: null },
-      { key: "preferences.autoAddDaily", value: null },
+      { key: "preferences.calendarReminderMinutes", value: null },
+      { key: "preferences.cardDeadlineMarginHours", value: null },
     ],
     "test",
     "tap"
   );
   expect(rowsOf(OWNER_CHANGES, OwnerChange).at(-2)?.what).toBe(
-    "preferences.askWithinDays reset to default 3 (was 5)"
+    "preferences.calendarReminderMinutes reset to default 30 (was 5)"
   );
   // Defaults are never frozen into his file: no key left, no `preferences`.
   expect(readSettings()).toStrictEqual(BEFORE);
   expect(readPreferences()).toStrictEqual(PREFERENCE_DEFAULTS);
-  await expect(set("preferences.askWithinDays", 31)).rejects.toThrow(
-    "Not done"
-  );
+  await expect(
+    set("preferences.calendarReminderMinutes", 1441)
+  ).rejects.toThrow("Not done");
 });
 
 test("a `confirm` setting needs his yes; a `leaves` one is typed only, and needs his yes when it widens what leaves but not when it narrows", async (): Promise<void> => {
@@ -629,6 +628,59 @@ test("settings-engine-voice-stopped: changing engine succeeds while voice is set
   }
 });
 
+test("settings-backup-restarts-voice: pausing the backup and taking it up again each start the voice server again, which makes its own copy; setup's save doesn't", async (): Promise<void> => {
+  const started = spyOn(voice, "voiceStart").mockResolvedValue({
+    server: "restarted",
+  });
+  const jobs = spyOn(voice, "hasVoiceJobs").mockReturnValue(true);
+  const before = readSettings();
+  try {
+    writeSettings(SETTINGS, {
+      ...before,
+      backup: { repository: "/Volumes/Made up" },
+    });
+    const save = (value: boolean) =>
+      changeSetting([{ key: "backup", value }], "test", "tap", { by: "tap" });
+    await save(false);
+    expect(isBackupOn(readSettings())).toBe(false);
+    expect(started).toHaveBeenCalledTimes(1);
+    await save(true);
+    expect(isBackupOn(readSettings())).toBe(true);
+    expect(started).toHaveBeenCalledTimes(2);
+    await changeSetting([{ key: "backup", value: false }], "test", "setup", {
+      by: "tap",
+    });
+    expect(started).toHaveBeenCalledTimes(2);
+
+    // One that fails is said, after his change is saved and recorded.
+    const recorded = rowsOf(OWNER_CHANGES, OwnerChange).length;
+    started.mockRejectedValueOnce(new Error("launchctl: made up"));
+    await expect(save(true)).rejects.toThrow("Turn it off and on again");
+    expect(isBackupOn(readSettings())).toBe(true);
+    expect(rowsOf(OWNER_CHANGES, OwnerChange)).toHaveLength(recorded + 1);
+  } finally {
+    started.mockRestore();
+    jobs.mockRestore();
+    writeSettings(SETTINGS, before);
+  }
+});
+
+test("settings-pair-is-one: when the second key of a pair is refused, neither is saved", async (): Promise<void> => {
+  const before = readSettings();
+  await expect(
+    changeSetting(
+      [
+        { key: "openAtLogin", value: before.openAtLogin === false },
+        { key: "budget.monthlyUsd", value: "a lot" },
+      ],
+      "test",
+      "tap",
+      { by: "tap" }
+    )
+  ).rejects.toThrow();
+  expect(readSettings()).toEqual(before);
+});
+
 test("structured-settings-editors: mail and every composite value exposes editable schema fields", async (): Promise<void> => {
   const view = await readSettingsView({}, async () => new Map());
   for (const key of [
@@ -669,7 +721,7 @@ test("settings-host-words: Windows projects computer words while macOS keeps Mac
     "Your computer"
   );
   expect(JSON.stringify(windows)).not.toContain("your Mac");
-  expect(mac.macStepWords?.button).toContain("your Mac");
+  expect(mac.macStepWords?.button).toContain("your computer");
   expect(windows.macStepWords?.button).toContain("your computer");
   expect(windows.macSteps?.find((s) => s.id === "pair")?.canOpen).toBe(true);
   expect(
@@ -761,6 +813,14 @@ test("settings-switches-preserve-config: pause/resume retains every configured s
   expect(isConnectorOn(SettingsSchema.parse({}))).toBe(true);
   setSettings({ backup: null });
   await expect(set("backup", true)).rejects.toThrow("Backup is set up");
+  // Going without a backup he never set up is his choice, kept; it still can't be turned on here, and Undo forgets it.
+  await set("backup", false);
+  expect(readSettings().backup).toStrictEqual({ off: true });
+  expect(isBackupOn(readSettings())).toBe(false);
+  await expect(set("backup", true)).rejects.toThrow("Backup is set up");
+  await set("backup", null);
+  expect(readSettings().backup).toBeUndefined();
+  expect(() => SettingsSchema.parse({ backup: {} })).toThrow("repository");
 });
 
 test("list and calendar access are checked independently on both hosts, only on a targeted read", async () => {
@@ -1045,23 +1105,43 @@ test("readSettingsView caches hostPower probes briefly, keeps unlock fresh, and 
     await readSettingsView({ section: "host" }, noSteps, false);
     await readSettingsView({ section: "host" }, noSteps, false);
     expect(probe).toHaveBeenCalledTimes(1);
-    expect(unlockProbe).toHaveBeenCalledTimes(2);
+    // A checkout on Linux, where the hosted suite runs, has nothing to unlock.
+    const reads = hostPlatform.unlocksFromPhone ? 1 : 0;
+    expect(unlockProbe).toHaveBeenCalledTimes(2 * reads);
 
     await changeSetting(
-      [{ key: "preferences.askWithinDays", value: 5 }],
-      "set ask days",
+      [{ key: "preferences.calendarReminderMinutes", value: 5 }],
+      "set the reminder",
       "typed"
     );
     await readSettingsView({ section: "host" }, noSteps, false);
     expect(probe).toHaveBeenCalledTimes(2);
-    expect(unlockProbe).toHaveBeenCalledTimes(3);
+    expect(unlockProbe).toHaveBeenCalledTimes(3 * reads);
   } finally {
     await changeSetting(
-      [{ key: "preferences.askWithinDays", value: null }],
-      "reset ask days",
+      [{ key: "preferences.calendarReminderMinutes", value: null }],
+      "reset the reminder",
       "typed"
     );
     probe.mockRestore();
     unlockProbe.mockRestore();
+  }
+});
+
+test("unlock-paused-switch: it can't be turned on, and still turns off", async () => {
+  const was = readSettings();
+  const set = (value: boolean | null) =>
+    changeSetting([{ key: "host.unlockFromPhone", value }], "his tap", "tap", {
+      by: "tap",
+    });
+  try {
+    writeSettings(SETTINGS, { ...was, host: { unlockFromPhone: true } });
+    await expect(set(true)).rejects.toThrow(unlockMac.UNLOCK_PAUSED);
+    await set(false);
+    expect(readSettings().host?.unlockFromPhone).not.toBe(true);
+    await expect(set(true)).rejects.toThrow(unlockMac.UNLOCK_PAUSED);
+    expect(readSettings().host?.unlockFromPhone).not.toBe(true);
+  } finally {
+    writeSettings(SETTINGS, was);
   }
 });

@@ -4,22 +4,20 @@ import { rmSync } from "node:fs";
 
 import type { AgentChoices } from "../../agent-service-reads/agent-choices";
 import * as catalog from "../../agent-service-reads/agent-choices";
+import { accountLabelOf } from "../../agent-service-reads/agent-choices";
 import { HOUR } from "../../core/clock";
 import { MEMORY_QUOTA_STATE } from "../../core/paths";
 import { setSettings } from "../../core/settings";
-import {
-  accountLabelOf,
-  readAIAccountsOverview,
-} from "../../host/settings/ai-accounts-overview";
-import {
-  changeSetting,
-  readSettingsView,
-} from "../../host/settings/settings-gate";
+import { readAIAccountsOverview } from "../../host/settings/ai-accounts-overview";
+import { changeSetting } from "../../host/settings/settings-gate";
+import { readSettingsView } from "../../host/setup/settings-view";
 import { PROVIDERS, quota, readLatestMemoryQuota } from "../../models/llm";
+import { expectWire } from "../../test-data/connector/wire-fixture";
 import {
   encodeStoredFailure,
   presentThreadFailure,
 } from "../../wire/main-session-wire";
+import { programLabelOf } from "../runtimes/runtime-for";
 import { fakeRuntime } from "../test-support/fake-runtime";
 import { advance, seeding, setup } from "../test-support/test-agent-service";
 import { followRuntimeSettings } from "./agent-changes";
@@ -453,9 +451,11 @@ test("case-8-weekly-unknown-and-expired-reset: weekly limit, unknown reset, and 
     now: NOW,
   });
   expect(unknownMemoryReset.memory).toEqual({
+    engine: "codex",
     isPausedReserve: true,
     provider: "Codex",
     status: "88% used, paused over reserve",
+    usage: { usedPercent: 88 },
   });
 
   const unknownAgentReset = presentThreadFailure(
@@ -513,6 +513,94 @@ test("case-9-combined-setup-and-no-emails: OpenRouter memory + Claude agents bot
   }
 });
 
+test("two accounts of one provider keep their own usage, memory's stays apart, and a window past its reset is unknown", () => {
+  setSettings({
+    agentService: {
+      defaultSelection: { instanceId: "claude_2", model: "claude-opus-5-5" },
+    },
+    engine: "claude",
+  });
+  const usage = (
+    instanceId: string,
+    usedPercent: number,
+    resetsAt: string
+  ) => ({
+    checkedAt: "2026-12-21T22:20:00Z",
+    driver: "claudeAgent",
+    instanceId,
+    windows: [
+      {
+        id: "week",
+        kind: "weekly" as const,
+        label: "Week",
+        resetsAt,
+        usedPercent,
+      },
+    ],
+  });
+  const overview = readAIAccountsOverview({
+    catalog: baseCatalog({
+      planUsages: [
+        usage("claudeAgent", 90, "2026-12-21T22:00:00Z"),
+        usage("claude_2", 10, "2026-12-25T00:00:00Z"),
+      ],
+    }),
+    now: NOW,
+  });
+  expect(overview.accounts?.map((a) => [a.instanceId, a.windows[0]])).toEqual([
+    [
+      "claudeAgent",
+      {
+        id: "week",
+        kind: "weekly",
+        label: "Week",
+        resetsAt: "2026-12-21T22:00:00Z",
+      },
+    ],
+    [
+      "claude_2",
+      {
+        id: "week",
+        kind: "weekly",
+        label: "Week",
+        resetsAt: "2026-12-25T00:00:00Z",
+        usedPercent: 10,
+      },
+    ],
+  ]);
+  expect(overview.agents.instanceId).toBe("claude_2");
+  // The phone's fixture, with every part an account may carry.
+  expectWire(
+    "read_settings_ai_accounts",
+    readAIAccountsOverview({
+      catalog: baseCatalog({
+        planUsages: [
+          {
+            ...usage("claudeAgent", 90, "2026-12-21T22:00:00Z"),
+            needsUsageAccess: true,
+            unavailable: "probeFailed",
+          },
+          {
+            ...usage("claude_2", 10, "2026-12-25T00:00:00Z"),
+            savedResets: {
+              count: 1,
+              nextCreditId: "credit-1",
+              nextExpiresAt: "2026-12-30T00:00:00Z",
+            },
+          },
+        ],
+      }),
+      now: NOW,
+    })
+  );
+  // Memory's login has no reading: unknown, never the agents' account's.
+  expect(overview.memory).toEqual({
+    engine: "claude",
+    provider: "Claude",
+    status: "Remaining allowance unknown",
+  });
+});
+
 test("case-9b-email-shaped-account-label: a custom account label that is an email never reaches the shared read", () => {
   const choices = baseCatalog({
     instances: [
@@ -525,6 +613,9 @@ test("case-9b-email-shaped-account-label: a custom account label that is an emai
     ],
   });
   expect(accountLabelOf(choices, "codex_2")).toBe("codex_2");
+  expect(
+    catalog.selectionLabelOf({ instanceId: "codex_2", model: "m" }, choices)
+  ).toBe("codex_2 · m");
   expect(accountLabelOf(undefined, "x@example.test")).toBe("Your account");
 });
 
@@ -600,4 +691,20 @@ test("D4: independent memory-ok / agent-down and inverse memory-paused / agent-r
   } finally {
     claudeQuotaSpy.mockRestore();
   }
+});
+
+test("with no catalog, an instance reads as the same program on his settings and in an agent's refusal", () => {
+  for (const [instanceId, label] of [
+    ["codex", "Codex"],
+    ["claudeAgent", "Claude"],
+    ["pi", "Pi"],
+    ["codex_2", "codex_2"],
+  ] as const) {
+    expect(accountLabelOf(undefined, instanceId)).toBe(label);
+    expect(programLabelOf(instanceId)).toBe(label);
+    expect(catalog.selectionLabelOf({ instanceId }, undefined)).toBe(label);
+  }
+  // Only a stored agent may still carry the id from before T3's instances.
+  expect(programLabelOf("claude")).toBe("Claude");
+  expect(accountLabelOf(undefined, "claude")).toBe("claude");
 });

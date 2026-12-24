@@ -27,7 +27,7 @@ import type { Config } from "../services";
 import { loadConfig, services } from "../services";
 import { logChange } from "../store/change-log";
 import { markDirty, pendantSources } from "../store/sources";
-import { PARSER_VERSION } from "../transcribe/mai";
+import { PARSER_VERSION } from "../transcribe/provider-transcript";
 import type { Heard } from "../transcribe/speech-service";
 import { rebuildTurns } from "../transcribe/turns";
 
@@ -283,69 +283,60 @@ export function fakeMai() {
 // /embed-ranges, `cut` says what each range holds (null: unusable), and `ranges` records every call.
 // /transcribe answers `heard` (500 while `failing`, a 200 cut off mid-body while `cutOff`), after
 // `meanwhile` settles; `blocks` counts its calls.
-const LOCAL_CODES = new Set(["en", "fr", "de", "es", "it", "pt"]);
-
-const inferDictateLanguage = (
-  override: string | undefined,
-  heard: Heard
-): string | undefined => {
-  if (override !== undefined) {
-    return override;
-  }
-  if (heard.turns.length === 0) {
-    return "und";
-  }
-  const unsupported = heard.turns.find(
-    (t) => typeof t.language === "string" && !LOCAL_CODES.has(t.language)
-  );
-  if (typeof unsupported?.language === "string") {
-    return unsupported.language;
-  }
-  const firstJudged = heard.turns.find((t) => typeof t.language === "string");
-  return typeof firstJudged?.language === "string"
-    ? firstJudged.language
-    : undefined;
-};
-
-const handleDictate = (
+// One language per turn: the service judges each phrase, and sound left without words (its own contract test has both).
+const handleDictate = async (
   fake: {
+    audio: Uint8Array[];
     blocks: number;
     dictates: number;
-    dictateLanguage: string | undefined;
     failing: boolean;
     heard: Heard;
     meanwhile: () => void;
+    phrases: ReturnType<typeof spokenPhrase>[] | null;
     previews: boolean[];
+    /** Each /dictate's `X-Resumable`. */
+    resumables: boolean[];
     priorities: string[];
   },
   req: Request
-): Response => {
+): Promise<Response> => {
+  fake.audio.push(new Uint8Array(await req.arrayBuffer()));
   fake.blocks += 1;
   fake.dictates += 1;
   const isPreview = req.headers.get("X-Preview") === "1";
   fake.previews.push(isPreview);
+  fake.resumables.push(req.headers.get("X-Resumable") === "1");
   fake.priorities.push(req.headers.get("X-Priority") ?? "ordinary");
   fake.meanwhile();
   if (fake.failing) {
     return new Response("RuntimeError", { status: 500 });
   }
-  const inferredLang = isPreview
-    ? undefined
-    : inferDictateLanguage(fake.dictateLanguage, fake.heard);
   return Response.json({
     durationSeconds: fake.heard.durationSeconds,
-    language: inferredLang,
     models: fake.heard.models,
+    phrases: isPreview
+      ? []
+      : (fake.phrases ??
+        (fake.heard.turns.length > 0
+          ? fake.heard.turns.flatMap((t) =>
+              t.language === null ? [] : [spokenPhrase(t.language)]
+            )
+          : [spokenPhrase("und")])),
     words: fake.heard.words,
   });
 };
 
 export function fakeSpeechService() {
   const fake: {
+    /** What each /dictate was given. */
+    audio: Uint8Array[];
     blocks: number;
     dictates: number;
-    dictateLanguage: string | undefined;
+    /** What /dictate says of a final's phrases, instead of what `heard`'s turns give. */
+    phrases: ReturnType<typeof spokenPhrase>[] | null;
     previews: boolean[];
+    /** Each /dictate's `X-Resumable`. */
+    resumables: boolean[];
     busy: boolean;
     cutOff: boolean;
     failing: boolean;
@@ -359,11 +350,15 @@ export function fakeSpeechService() {
     priorities: string[];
     rangePriorities: string[];
     ranges: [number, number][][];
+    /** The calls to load its models (`/warm`), answered as `/transcribe` is. */
+    warms: number;
   } = {
+    audio: [],
     blocks: 0,
     dictates: 0,
-    dictateLanguage: undefined,
+    phrases: null,
     previews: [],
+    resumables: [],
     busy: false,
     cut: ([from, to]) => ({
       durationSeconds: to - from,
@@ -376,6 +371,7 @@ export function fakeSpeechService() {
     priorities: [],
     rangePriorities: [],
     ranges: [],
+    warms: 0,
   };
   const server = Bun.serve({
     fetch: async (req) => {
@@ -387,6 +383,13 @@ export function fakeSpeechService() {
       }
       if (new URL(req.url).pathname === "/dictate") {
         return handleDictate(fake, req);
+      }
+      if (new URL(req.url).pathname === "/warm") {
+        fake.warms += 1;
+        await fake.meanwhile();
+        return fake.failing
+          ? new Response("RuntimeError", { status: 500 })
+          : Response.json({ ok: true });
       }
       if (new URL(req.url).pathname === "/transcribe") {
         fake.blocks += 1;
@@ -458,6 +461,13 @@ export const spokenTurn = (
   speaker: language === "th" ? "1" : "0",
   start,
 });
+/** A dictated phrase the language check is sure of, unless `scores` says otherwise. */
+export const spokenPhrase = (
+  language: string,
+  scores: Record<string, number> = { [language]: 0.98 },
+  worded = true
+) => ({ language, scores, worded });
+
 export const spokenWord = (start: number, text: string) => ({
   end: start + 0.3,
   start,
@@ -625,16 +635,3 @@ export async function roll(
   logChange(db, "conversation", id);
   await rolling.drain();
 }
-
-// The Mac helper's hello: its engines, the calls it still runs, and its ordered proof (now, and the last event it sent).
-export const macHello = (
-  engines: string[],
-  { lastSeq = 0, running = [] as string[] } = {}
-) =>
-  JSON.stringify({
-    at: clock().toISOString(),
-    engines,
-    lastSeq,
-    running,
-    type: "hello",
-  });

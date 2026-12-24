@@ -107,7 +107,7 @@ public enum SiteSignIn {
         }
     }
 
-    /// Visual emphasis for saved-login and manual-submit pills on a sign-in card (`life-design`).
+    /// Visual emphasis for saved-login and manual-submit pills on a sign-in card (`life-ui-ux-design`).
     public enum ChoiceEmphasis: Equatable, Sendable {
         case primary
         case secondary
@@ -241,7 +241,7 @@ public enum SiteSignIn {
     }
 }
 
-/// Settings → Vault 1Password connection status and connect payload (`GET /vault/1password`,
+/// Settings → Privacy → Saved logins 1Password connection status and connect payload (`GET /vault/1password`,
 /// `POST /vault/1password/connect`, `POST /vault/1password/disconnect`). Never in `read_settings`.
 public enum VaultOnePassword {
     public struct Status: Decodable, Sendable, Equatable {

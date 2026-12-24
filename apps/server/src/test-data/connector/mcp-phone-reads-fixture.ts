@@ -1,7 +1,7 @@
 import "../only-in-tests";
 import { partyOf } from "../../memory/identity/party";
-import type { RequestInputs } from "../../memory/owner-requests/owner-request-context";
-import { nameGroupsOf } from "../../memory/owner-requests/owner-request-sentences";
+import type { RequestInputs } from "../../memory/needs-owner/owner-request-context";
+import { nameGroupsOf } from "../../memory/needs-owner/owner-request-sentences";
 import { networkIdentityOf } from "../../memory/people/network-identity";
 import { nameRow } from "../owner-requests-test-inputs";
 
@@ -104,7 +104,7 @@ export const kitOnWhatsapp = new Map([
     },
   ],
 ]);
-/** One check of every kind: a request with a draft to a guessed person, an ending, a new matter, a guessed person, a Contacts card, a name, a voice, a same person. */
+/** One check of every kind: a request with a draft to a guessed person, an ending, a guessed person, a Contacts card, a name, a voice, a same person. */
 export const madeUpBase: Omit<RequestInputs, "nameGroups"> = {
   atOrganizations: [
     {
@@ -163,7 +163,7 @@ export const madeUpBase: Omit<RequestInputs, "nameGroups"> = {
       subject: "obs_000000000005",
       title: "Kit is waiting for the quote.",
     },
-    // A draft in bubbles, each with its translation: the inbox gives every bubble and no `text`.
+    // A draft in bubbles, each with its translation: the open requests give every bubble and no `text`.
     {
       asker: "Orbit",
       at: "2026-10-13T09:30:00.000Z",
@@ -541,7 +541,7 @@ export const madeUpBase: Omit<RequestInputs, "nameGroups"> = {
     ],
   ]),
 };
-export const madeUpInbox: RequestInputs = {
+export const madeUpRequests: RequestInputs = {
   ...madeUpBase,
   nameGroups: nameGroupsOf({
     ...madeUpBase,

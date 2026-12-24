@@ -9,11 +9,12 @@ Logs are in `LIFE_STATE_DIR/log/YYYY-MM-DD.jsonl`; their `email.sent` lines are 
 **State, not rebuildable: keep it.** `settings.json` (the engine, `bun life settings set engine`), `memory/nightly.json`, `memory/backup.json` (the schedule's tries), `memory/backfill.json` (the backfill range and how far it read), `memory/matter-deliveries.json` (delivery marks: when Life showed him each open matter, and what; one writer, `recordMatterDelivered`, under its `.lock`; when missing, open matters baseline as delivered at `now` so a wipe never pushes en masse), `watch/cursor.json` (where the watcher is in the voice server's feed), `watch/unsent-appointment-pushes.json` (appointments whose push failed, retried for a day: one writer, `deliverAddedPushes`), `watch/seen-requests-for-owner.json` (the cards already pushed, and `unsentRemovals`, the removals retried for a day: one writer, `host/owner-requests/owner-request-push.ts`), `chat-marks.json` and `chat-read-through.json` (his chat marks and where Life read each chat through: one writer, `changeLocalChatState`), `portal-joins.json` (the portal joins gate: one writer, `recordPortalJoinProof`, by hand), `style-wants.jsonl` (style wants: single-line appends by any reader, rewritten only by `host/watcher/style-refresh.ts`, all under `oneAtATimeAcross`). `imessage-automation.json` (which iMessage acts the live test proved, on which build: only the test and his off write it, `core/imessage-automation.ts`). `draft-files/` (a typed card's files, one copy per hash, `host/owner-requests/draft-files.ts`: a copy no card names is swept after an hour).
 
 **Rebuildable and never exported (`KEPT_OUT`, `host/backups/export.ts`).** Memory's derived stores are one list,
-`DERIVED_STORES` (`memory/store/derived-stores.ts`), each rebuilt by `bun life memory rebuild-derived [--only <name>]`
+`DERIVED_STORES` (`memory/derived-stores.ts`), each rebuilt by `bun life memory rebuild-derived [--only <name>]`
 (`docs/operations.md`); `scripts/gates/derived-stores.test.ts` fails on a store under `memory/` listed in neither it
 nor the state above, and on one this file does not name:
 
 - `chat-filter-readings.json`: what a model made of each chat against his chat filters (`host/messaging/chat-filters.ts`); gone, every chat is listed and read again.
+- `first-message.json`: what Life would say first today, or its silence, with the digests of what the call was shown (`host/life-thread/first-message.ts`); gone, the next pass asks again.
 - `memory/index.sqlite` (and its `-wal`/`-shm`): the unified cursor-maintained memory & search index, a projection
   (`memory/store/projection.ts`, `memory/index/memory-store.ts`, `memory/search/index-writer.ts`) holding raw mirrors,
   `unit_quotes`, `ledger_lines`, `owner_request_lines`/`owner_request_cards`/`owner_request_refs` and projected search tables;
@@ -39,9 +40,11 @@ Host's own rebuildable state, also never exported: `chat-files/`, a chat file's 
 (`host/http/chat-files-routes.ts`), least recently served evicted past 2 GB, made again on the next ask;
 `chat-changes.sqlite` and `chat-changes.stamp` (`chat-sync`'s facts for the held `chat.changed` poll): delete them and
 its next pass starts fresh, his app rereading once.
+`message-translations.sqlite` and `message-translations.stamp` (received messages in his language, `host/messaging/message-translations.ts`):
+delete them and a chat's messages are translated again when he opens it, at a model call each time.
 `chat-leases.json` (the chats his phone has open now, 60 s leases, `host/messaging/chat-leases.ts`): deleted, his
 phone's next read takes them again.
-`visuals/` (`visuals/asks/<id>.json` and `visuals/matters/<id>.json`, host-local backfilled request & matter visuals, `core/paths.ts`): deleted, `watch` startup regenerates open requests and matters missing a visual.
+`visuals/` (`visuals/asks/<id>.json`, `visuals/matters/<id>.json`, `visuals/people/<id>.json` and `visuals/portraits/<id>.json`, host-local request & matter visuals, the tops of people's pages and their portraits, `core/paths.ts`): deleted, `watch` regenerates them: a request as it is written and at startup, a matter at startup and after arrivals; a person's (the person now, `writePersonNowPages`, and the portrait, `writePersonPortraits`, on Claude alone) at startup and every 5 minutes.
 
 A derived store reset preserves Life-local columns and gates new judgments until caught up; display reads keep stored output available, never create/reset an off source, and never fail a night on refolding.
 

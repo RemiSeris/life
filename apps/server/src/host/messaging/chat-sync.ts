@@ -4,10 +4,15 @@ import { dirname, join } from "node:path";
 
 import { clock, MIN, realTime } from "../../core/clock";
 import { isSameStamp, readFileStamp } from "../../core/file-stamp";
-import { foldersOf, onFileChange } from "../../core/file-trigger";
+import { fileAt, foldersOf, onFileChange } from "../../core/file-trigger";
 import { log } from "../../core/log";
 import { errorOf } from "../../core/log-line";
-import { CHAT_CHANGES, CHAT_CHANGES_WRITTEN } from "../../core/paths";
+import {
+  CHAT_CHANGES,
+  CHAT_CHANGES_WRITTEN,
+  MESSAGE_TRANSLATIONS_WRITTEN,
+} from "../../core/paths";
+import type { SourceName } from "../../core/source-name";
 import { openWritable } from "../../core/sqlite";
 import { deletionsNow } from "../../memory/corrections/corrections";
 import { messageRefOf } from "../../memory/corrections/deletions";
@@ -15,7 +20,11 @@ import { FRESHEN_MS } from "../../memory/owner-requests/draft-send-parts";
 import { chatRefOf } from "../../memory/refs/refs";
 import type { IndexedSource } from "../../memory/search/chat-search-index";
 import { indexChatsOnce } from "../../memory/search/chat-search-index";
+import { FILES } from "../../memory/store/memory-paths";
+import { filesReadSince } from "../../memory/units/gather";
+import { readFiles } from "../../memory/units/read-files";
 import { enabledSources, SOURCES } from "../../memory/units/sources";
+import type { SourceEvent } from "../../records/source";
 import {
   CHATS_CHANGED,
   COPY_NOW_DIR,
@@ -29,22 +38,23 @@ import {
 } from "../../sources/matrix/matrix-service";
 import type { Descriptor } from "../../sources/shared/contract";
 import type { ReadThrough } from "../../wire/chat-message";
+import {
+  isPortalJoinGateOpen,
+  PORTAL_JOINS,
+  readPortalJoins,
+} from "../bridges/portal-joins";
+import { supervisedJob } from "../health/job-status";
 import { readNetworkIntegrationReads } from "../integrations/integrations";
-import { supervisedJob } from "../watcher/job-status";
 import type { ChatChangedFact } from "./chat-changes";
 import { CHANGES_FILE_ID, CHAT_CHANGES_SCHEMA } from "./chat-changes";
 import { drainChanged } from "./chat-fold";
 import { readChatLeases } from "./chat-leases";
 import { chatOf } from "./chat-marks";
+import { readLandedChats } from "./message-translations";
 import type { NetworkReach } from "./network-reach";
 import { networkReachesOf, recordNetworkReaches } from "./network-reach";
-import {
-  isPortalJoinGateOpen,
-  PORTAL_JOINS,
-  readPortalJoins,
-} from "./portal-joins";
 
-// `chat-sync` (`bun life chat-sync`, supervised on the Mac only): the one writer of `chat-changes.sqlite`, the
+// `chat-sync` (`bun life chat-sync`, supervised on both systems, on Windows once a messaging server is there): the one writer of `chat-changes.sqlite`, the
 // `chat.changed` facts his app's held poll reads. Its producers, each on its own trigger so none waits on another:
 // - Matrix `/sync` as him: typing and receipts of the bridged rooms he joined, and a copy ask for a room whose timeline
 //   moved (the archive alone copies: this never calls a store's `copy()`). Rooms become chats through each source's
@@ -52,14 +62,22 @@ import {
 //   homeserver, only behind the portal joins gate.
 // - Each source's `changed`, on the archive's stamps; an in-place store's (`inPlaceFiles`) read by stat, its `changed`
 //   and `inPlace` fingerprints diffed against the stored ones.
+// - What Life read off files (`memory/files.jsonl`): a voice note heard, so its chat's open page shows its words.
+// - The messages translated for him (`message-translations.ts`): the chats whose translations landed.
 // - Network reach on a 30 s timer; the search index's build on its own, sliced, never awaited by the `/sync` loop.
 // After each commit it rewrites `CHAT_CHANGES_WRITTEN`, the stamp the held poll waits on.
 
 /** Everything `chat-sync` reads, calls and writes, injectable for tests. */
 export interface ChatSyncDeps {
+  /** The chats holding any of the files `refs` name, among the messages whose files Life reads on its own. */
+  chatsOfFiles: (
+    refs: ReadonlySet<string>
+  ) => { chat: string; source: SourceName }[];
   copyNowDir: string;
   /** Whether someone types in iMessage chat `chat` (`readImessageTyping`): undefined when it can't be read. */
   imessageTyping: (chat: string) => Promise<boolean | undefined>;
+  /** What Life read off files, by ref (`readFiles`). */
+  files: () => ReadonlyMap<string, { madeBy?: unknown }>;
   /** The search index's one slice (`indexChatsOnce`). */
   index: () => { isDone: boolean };
   /** The rooms he is invited to now, read at the homeserver, never from a `/sync` answer (`readInvitedRooms`). */
@@ -75,10 +93,12 @@ export interface ChatSyncDeps {
   path: string;
   portalJoins: string;
   reaches: () => Promise<Map<string, NetworkReach>>;
-  sources: () => IndexedSource[];
+  sources: () => (IndexedSource & { name: SourceName })[];
   stamp: string;
   /** One `/sync` from `since`; none while he has no homeserver account. */
   sync: (since: string | undefined) => Promise<SyncAnswer | undefined>;
+  /** The chats whose messages' translations moved past `after`, and where that news ends (`readLandedChats`). */
+  translations: (after: number) => { chats: string[]; to: number };
 }
 
 const {
@@ -97,13 +117,39 @@ export const account = () => {
 };
 
 /** The messaging sources he turned on. */
-const messagingSources = (): IndexedSource[] =>
+const messagingSources = () =>
   enabledSources().flatMap((d) =>
     d.messaging ? [{ messaging: d.messaging, name: d.name }] : []
   );
 
+/**
+ * A file's ref names no chat on most networks, so its source's recent messages are read for it: a few files a day.
+ * An older file is read only by hand; its page has its words when next opened.
+ */
+export const chatsOfFilesIn = (
+  sources: readonly Pick<Descriptor, "messaging" | "name">[],
+  refs: ReadonlySet<string>,
+  readOf: (s: { name: SourceName }) => Pick<SourceEvent, "chat" | "files">[]
+): { chat: string; source: SourceName }[] =>
+  sources.flatMap((s) => {
+    if (!(s.messaging && [...refs].some((r) => r.startsWith(`${s.name}:`)))) {
+      return [];
+    }
+    const keyOf = s.messaging.readChatKeyOf();
+    const chats = readOf(s)
+      .filter((e) => (e.files ?? []).some((f) => refs.has(f.ref)))
+      .map((e) => keyOf(e.chat));
+    return [...new Set(chats)].map((chat) => ({ chat, source: s.name }));
+  });
+
 export const chatSyncDepsNow = (): ChatSyncDeps => ({
+  chatsOfFiles: (refs) =>
+    chatsOfFilesIn(enabledSources(), refs, ({ name }) => {
+      const d = SOURCES.find((x) => x.name === name);
+      return d && "read" in d ? (d.read?.(filesReadSince()) ?? []) : [];
+    }),
   copyNowDir: COPY_NOW_DIR,
+  files: readFiles,
   imessageTyping: (chat) =>
     typingSource()?.messaging?.readTyping?.(chat) ?? Promise.resolve(false),
   index: () => indexChatsOnce(messagingSources(), deletionsNow()),
@@ -128,6 +174,7 @@ export const chatSyncDepsNow = (): ChatSyncDeps => ({
     const at = account();
     return at ? readMatrixSync(since, at) : Promise.resolve(undefined);
   },
+  translations: (after) => readLandedChats(after),
 });
 
 /** The `cursors` row of the `/sync` position. */
@@ -246,12 +293,12 @@ const readThroughFactOf = (source: string, t: ReadThrough | undefined) => ({
   theirs: t?.theirs ? messageRefOf(source, t.theirs) : null,
 });
 
-/** One ephemeral event of a claimed room as a fact: who types (never him), or its read points now; none for another. */
-function ephemeralFactOf(
+/** One event of a claimed room as a fact: who types (never him), or on a receipt or a send status its read points now; none for another. */
+function factOf(
   deps: Pick<ChatSyncDeps, "namesOf" | "owner">,
   room: string,
   claim: { chat: string; source: IndexedSource },
-  e: { content?: unknown; type: string }
+  e: { content?: unknown; type?: string }
 ): Omit<ChatChangedFact, "at"> | undefined {
   const source = claim.source.name;
   const chat = chatRefOf(source, claim.chat);
@@ -262,7 +309,7 @@ function ephemeralFactOf(
     const typing = users.length > 0 ? deps.namesOf(room, users) : [];
     return { changes: ["typing"], chat, source, typing };
   }
-  if (e.type === "m.receipt") {
+  if (e.type === "m.receipt" || e.type === matrixService.SEND_STATUS) {
     const through = claim.source.messaging
       .readThrough([claim.chat])
       .get(claim.chat);
@@ -297,9 +344,10 @@ export function applySyncAnswer(
       if ((r.timeline?.events?.length ?? 0) > 0) {
         asks.add(claim.source.name);
       }
-      return (r.ephemeral?.events ?? []).flatMap(
-        (e) => ephemeralFactOf(deps, room, claim, e) ?? []
-      );
+      return [
+        ...(r.ephemeral?.events ?? []),
+        ...(r.timeline?.events ?? []),
+      ].flatMap((e) => factOf(deps, room, claim, e) ?? []);
     }
   );
   recordChatChanges(db, deps, facts, (): void => {
@@ -356,7 +404,10 @@ export async function imessageTypingPass(
     until > now && ref.startsWith(IMESSAGE_CHAT) ? [ref] : []
   );
   const facts: Omit<ChatChangedFact, "at">[] = [];
-  const fact = (ref: string, isTyping: boolean) => ({
+  const fact = (
+    ref: string,
+    isTyping: boolean
+  ): Omit<ChatChangedFact, "at"> => ({
     changes: ["typing"],
     chat: ref,
     source: TYPING_SOURCE_NAME,
@@ -473,7 +524,7 @@ export function changedPass(
     const facts = [...chats].map((chat) => {
       const [newest] = s.messaging.page(chat, {}, 1);
       return {
-        changes: ["message"],
+        changes: ["message" as const],
         chat: chatRefOf(s.name, chat),
         source: s.name,
         ...(newest
@@ -548,6 +599,66 @@ export function inPlacePass(
     }
   });
   return arrived;
+}
+
+/** The files Life read by code, voice notes' words among them, by ref (a photo's description shows on no chat page). */
+const refsHeard = (files: ReturnType<ChatSyncDeps["files"]>): Set<string> =>
+  new Set(
+    [...files].flatMap(([ref, e]) => (e.madeBy !== undefined ? [] : [ref]))
+  );
+
+/**
+ * The chats holding a file read since `seen` (a voice note heard) moved: a `message` fact each, so their open pages show
+ * the words; never a `reread`, which empties the phone's files. Returns the files read so far.
+ */
+export function filesPass(
+  db: Database,
+  deps: Pick<ChatSyncDeps, "chatsOfFiles" | "files" | "now" | "stamp">,
+  seen: ReadonlySet<string>
+): Set<string> {
+  const heard = refsHeard(deps.files());
+  const landed = heard.difference(seen);
+  if (landed.size > 0) {
+    recordChatChanges(
+      db,
+      deps,
+      deps.chatsOfFiles(landed).map(({ chat, source }) => ({
+        changes: ["message"],
+        chat: chatRefOf(source, chat),
+        source,
+      }))
+    );
+  }
+  return heard;
+}
+
+/** The `cursors` row of the translations told. */
+const TRANSLATIONS = "message-translations";
+/**
+ * The chats whose messages' translations landed (or won't come for now): an `edit` fact each, as a message a page holds
+ * already now draws otherwise; never `message`, which is news and re-reads only what is new.
+ */
+export function translationsPass(
+  db: Database,
+  deps: Pick<ChatSyncDeps, "now" | "stamp" | "translations">
+): void {
+  const after = Number(cursorOf(db, TRANSLATIONS) ?? 0);
+  const { chats, to } = deps.translations(after);
+  if (to === after) {
+    return;
+  }
+  recordChatChanges(
+    db,
+    deps,
+    chats.map((chat) => ({
+      changes: ["edit"],
+      chat,
+      source: chatOf(chat).source,
+    })),
+    () => {
+      setCursor(db, TRANSLATIONS, String(to));
+    }
+  );
 }
 
 /** Each messaging source's network reach now; a source whose reach moved gets one `networkReach` fact. */
@@ -659,6 +770,23 @@ export function startChatSync(deps: ChatSyncDeps = chatSyncDepsNow()) {
       indexSoon();
     },
   }).run;
+  let heard = refsHeard(deps.files());
+  const filesRead = supervisedJob({
+    every: MIN,
+    name: "chat-sync.files",
+    persistRuns: false,
+    run: (): void => {
+      heard = filesPass(db, deps, heard);
+    },
+  }).run;
+  const translated = supervisedJob({
+    every: MIN,
+    name: "chat-sync.translations",
+    persistRuns: false,
+    run: (): void => {
+      translationsPass(db, deps);
+    },
+  }).run;
   const stops = [
     ...foldersOf([MESSAGES_ARRIVED, CHATS_CHANGED]).map((f) =>
       onFileChange({
@@ -671,6 +799,24 @@ export function startChatSync(deps: ChatSyncDeps = chatSyncDepsNow()) {
         },
       })
     ),
+    onFileChange({
+      debounceMs: 50,
+      fallbackMs: MIN,
+      job: "chat-sync.files",
+      ...fileAt(FILES),
+      run: async (): Promise<void> => {
+        await filesRead();
+      },
+    }),
+    onFileChange({
+      debounceMs: 50,
+      fallbackMs: MIN,
+      job: "chat-sync.translations",
+      ...fileAt(MESSAGE_TRANSLATIONS_WRITTEN),
+      run: async (): Promise<void> => {
+        await translated();
+      },
+    }),
     // ponytail: the in-place stores are those on at start; a source turned on later is read at the next restart.
     ...deps.sources().flatMap((s) =>
       s.messaging.inPlace

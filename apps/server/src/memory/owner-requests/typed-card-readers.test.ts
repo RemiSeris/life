@@ -5,7 +5,7 @@ import { join } from "node:path";
 // Who reads his typed cards (chats-tab spec §5.1, "Who reads typed cards: none by default"): `agentQuestionsNow` leaves
 // them out unless a caller passes `includeOwnerComposedMessages: true`, and only the readers of what is true of a chat or a record may.
 // A new keeper is a request in review: add it here with why. Every other reader (Ask Life's prompt, read_life_conversation, his
-// inbox, the push, agents' polls and matters) stays on the default, so his composer never reaches them.
+// open requests, the push, agents' polls and matters) stays on the default, so his composer never reaches them.
 
 const SRC = join(import.meta.dir, "../..");
 
@@ -17,23 +17,22 @@ const KEEPERS: Record<string, string> = {
   "host/owner-requests/draft-files.ts": "the sweep keeps a typed card's files",
   "host/messaging/chat-changes.ts": "the chat page's draft (his own Not sent)",
   "host/messaging/chat-fold.ts": "the chat list's draft (his own Not sent)",
+  "host/status/activity-page.ts":
+    "Activity's words for his own send: its recipient's name and \"your message\"",
   "host/watcher/style-refresh.ts":
     "his sent typed card refreshes its chat's style",
   "memory/owner-requests/submitted-requests.ts":
     "the sent drafts no style learns from (his typed words do)",
-  "memory/owner-requests/answer-submitted-request.ts":
-    "his answer and its send",
-  "memory/owner-requests/answered-himself.ts":
+  "memory/needs-owner/answer-submitted-request.ts": "his answer and its send",
+  "memory/needs-owner/answered-himself.ts":
     "his own message withdraws his open card",
   "memory/owner-requests/owner-request-actions.ts":
     "the action log's acts, his typed sends too",
-  "memory/owner-requests/submit-owner-request.ts":
+  "memory/needs-owner/submit-owner-request.ts":
     "the contest, the Send withdrawal, a deletion's withdrawals",
-  "memory/owner-requests/hand-edit.ts": "his hand edit of a card",
-  "memory/corrections/delete-from-memory.ts":
-    "a deleted message reaches every card",
-  "memory/corrections/deletion-targets.ts":
-    "his deletion names any card by its id",
+  "memory/needs-owner/hand-edit.ts": "his hand edit of a card",
+  "memory/delete-from-memory.ts": "a deleted message reaches every card",
+  "memory/deletion-targets.ts": "his deletion names any card by its id",
   "test-data/card-version.ts":
     "a test's card version, as his app reads any card",
 };
@@ -52,7 +51,7 @@ it("typed-card-readers: only designated readers include owner-composed messages"
   expect(callers).toEqual(Object.keys(KEEPERS).sort());
   for (const reader of [
     "agent-service/main-session/main-session-prompt.ts",
-    "host/owner-requests/life-thread.ts",
+    "host/life-thread/life-thread.ts",
     "host/owner-requests/owner-request-push.ts",
   ]) {
     expect(callers).not.toContain(reader);

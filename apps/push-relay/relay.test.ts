@@ -122,6 +122,74 @@ test("push-relay-unstamped-caller: a request Fly did not stamp with a caller's a
   expect(sent).toHaveLength(0);
 });
 
+/**
+ * What a computer on each public version sends, written out by hand: the relay is deployed for all of them at once, so a
+ * line goes only when no install runs that version. On 23 Dec 2026 it stopped taking `heyLife.activity`.
+ */
+const PUBLIC_PUSHES = {
+  "0.9.0": [
+    ...[
+      "requestForOwner.new",
+      "calendar.added",
+      "exactAlert.matched",
+      "thread.heard",
+      "thread.answered",
+      "thread.failed",
+    ].flatMap((kind) => [
+      { kind, pushId: PUSH_ID },
+      ...["passive", "active", "time-sensitive"].map((level) => ({
+        kind,
+        level,
+        pushId: PUSH_ID,
+      })),
+    ]),
+    { kind: "voice.waiting" },
+    { kind: "voice.ready" },
+    { kind: "requestsForOwner.removed", removed: [PUSH_ID] },
+  ],
+  "0.15.0": [
+    { listening: {} },
+    { transcribing: {} },
+    { answering: { entry: 12 } },
+    { answering: { entry: 12, step: "Checking your calendar" } },
+    { answered: { entry: 12 } },
+    { answered: { entry: 12, firstLine: "Lunch is at noon." } },
+    { entryEnded: { canContinue: true, entry: 12, line: "It was stopped." } },
+  ].flatMap((phase) =>
+    // The words are missing until Life has them, and the stale date once nothing may still change.
+    [
+      { event: "start", staleAt: 1_798_000_000 },
+      { event: "update", staleAt: 1_798_000_000 },
+      { event: "update" },
+      { event: "end" },
+    ].map((push) => ({
+      ...push,
+      kind: "heyLife.activity",
+      state: {
+        ...(push.event === "start" ? {} : { asked: "When is lunch" }),
+        id: "0b8f6a52-5d0e-4c1a-9e1f-1c3a2b4d5e6f",
+        joinsUntil: 819_000_015.5,
+        phase,
+        wakes: [{ end: 819_000_002.25, start: 819_000_000 }],
+      },
+    }))
+  ),
+  "0.17.0": [{ kind: "hostUpdate.available" }],
+};
+
+test("push-relay-public-versions: every push a public version sends is still taken", async () => {
+  const { fetch, sent } = relayOf();
+  const push = pushTo(fetch);
+  const pushes = Object.values(PUBLIC_PUSHES).flat();
+  const refused = await Promise.all(
+    pushes.map(async (old) =>
+      (await push({ push: old, token: TOKEN })).status === 200 ? [] : [old]
+    )
+  );
+  expect(refused.flat()).toEqual([]);
+  expect(sent).toHaveLength(pushes.length);
+});
+
 test("every kind is forwarded as it came, and APNs' answer and id come back as they are", async () => {
   const pushes: Push[] = [
     { kind: "requestForOwner.new", level: "time-sensitive", pushId: PUSH_ID },
@@ -162,7 +230,17 @@ test("the relay's own pusher sends to APNs production, for the app's own topic",
     format: "pem",
     type: "pkcs8",
   });
+  const account = {
+    client_email: "sender@made-up.example",
+    private_key: generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+    }).privateKey.export({ format: "pem", type: "pkcs8" }),
+    project_id: "made-up",
+  };
   const env: Record<string, string> = {
+    FCM_SERVICE_ACCOUNT: Buffer.from(JSON.stringify(account)).toString(
+      "base64"
+    ),
     APNS_KEY_ID: keyId,
     APNS_PRIVATE_KEY: privateKeyPem,
     APNS_TEAM_ID: teamId,
@@ -199,6 +277,7 @@ test("the relay's own pusher sends to APNs production, for the app's own topic",
         title: "Life needs your answer",
       },
       category: "life.requestForOwner",
+      "content-available": 1,
       "mutable-content": 1,
       sound: "default",
       "thread-id": "life-requests-for-owner",
@@ -211,6 +290,9 @@ test("the relay's own pusher sends to APNs production, for the app's own topic",
   // Nor without its topic, the app's bundle id (fly.toml's `APNS_TOPIC`).
   const { APNS_TOPIC: _, ...keysOnly } = env;
   expect(() => pushRelayOf(keysOnly)).toThrow("APNS_TOPIC");
+  // Nor without Google's: an Android phone would get nothing, and nobody would know.
+  const { FCM_SERVICE_ACCOUNT: __, ...appleOnly } = env;
+  expect(() => pushRelayOf(appleOnly)).toThrow("FCM_SERVICE_ACCOUNT");
   expect(() => pushRelayOf(env)).not.toThrow();
 });
 
@@ -291,48 +373,108 @@ test("push-relay-wire-examples-parse: the WIRE.md body example is exactly {token
   }
 });
 
-test("push-relay-ids-only: a Hey Life activity state is forwarded, and one of the wrong shape is refused", async () => {
+const GOOGLE = `${"c".repeat(22)}:APA91b${"x-_".repeat(40)}`;
+
+const ACTIVITY_STATE = {
+  agentCount: 1,
+  agents: [
+    {
+      doing: "Comparing three quotes",
+      done: 3,
+      isSilent: false,
+      provider: "claudeAgent",
+      title: "Bike repair",
+      total: 5,
+    },
+  ],
+  agentsLead: false,
+  at: 819_000_012,
+  id: "0b8f6a52-5d0e-4c1a-9e1f-1c3a2b4d5e6f",
+  lead: {
+    asked: {
+      state: {
+        asked: "What is on tomorrow",
+        phase: { answering: { entry: 4127, step: "Reading the calendar" } },
+      },
+    },
+  },
+};
+const HEARD_STATE = {
+  id: ACTIVITY_STATE.id,
+  joinsUntil: 819_000_030,
+  phase: { listening: {} },
+  wakes: [{ end: 819_000_010, start: 819_000_000 }],
+};
+const ACTIVITY = {
+  event: "update",
+  kind: "liveActivity",
+  priority: 10,
+  staleAt: 1_798_000_000,
+  state: ACTIVITY_STATE,
+};
+
+test("push-relay-ids-only: a Live Activity state is forwarded, and one of the wrong shape is refused", async () => {
   const { fetch, sent } = relayOf();
   const push = pushTo(fetch);
-  const state = {
-    asked: "What is on tomorrow",
-    id: "0b8f6a52-5d0e-4c1a-9e1f-1c3a2b4d5e6f",
-    joinsUntil: 819_000_030,
-    phase: { answering: { entry: 4127, step: "Reading the calendar" } },
-    wakes: [{ end: 819_000_010, start: 819_000_000 }],
-  };
-  const good = {
-    event: "update",
-    kind: "heyLife.activity",
-    staleAt: 1_798_000_000,
-    state,
-  };
-  expect((await push({ push: good, token: TOKEN })).status).toBe(200);
-  expect(sent).toHaveLength(1);
-  const refused = await Promise.all(
-    [
-      { ...good, event: "pause" },
-      { ...good, extra: 1 },
-      { ...good, state: { ...state, asked: "x".repeat(301) } },
-      { ...good, state: { ...state, name: "Kit" } },
-      { ...good, state: { ...state, phase: { thinking: {} } } },
-      // A phone-known end is the phone's alone: the Mac never pushes one.
-      { ...good, state: { ...state, phase: { ended: { _0: "noNews" } } } },
-      { ...good, state: { ...state, wakes: [] } },
-    ].map(async (bad) => (await push({ push: bad, token: TOKEN })).status)
-  );
-  expect(refused).toEqual([400, 400, 400, 400, 400, 400, 400]);
-  expect(sent).toHaveLength(1);
+  const withLead = (lead: unknown) => ({
+    ...ACTIVITY,
+    state: { ...ACTIVITY_STATE, lead },
+  });
+  const typed = (state: unknown) => withLead({ asked: { state } });
+  const heard = (state: unknown) => withLead({ heyLife: { state } });
+  const statuses = (pushes: unknown[]) =>
+    Promise.all(
+      pushes.map(async (p) => (await push({ push: p, token: TOKEN })).status)
+    );
+  expect(await statuses([ACTIVITY, heard(HEARD_STATE)])).toEqual([200, 200]);
+  const refused = [
+    { ...ACTIVITY, event: "pause" },
+    { ...ACTIVITY, extra: 1 },
+    { ...ACTIVITY, priority: 1 },
+    { ...ACTIVITY, state: { ...ACTIVITY_STATE, name: "Kit" } },
+    {
+      ...ACTIVITY,
+      state: {
+        ...ACTIVITY_STATE,
+        agents: [{ doing: "x".repeat(81), isSilent: false }],
+      },
+    },
+    typed({ asked: "x".repeat(301), phase: { answering: { entry: 1 } } }),
+    // What only a phone knows is never pushed: its own waiting, and a Hey Life end of its own.
+    typed({ phase: { sending: {} } }),
+    typed({ phase: { waiting: { count: 1 } } }),
+    withLead({ send: { state: { phase: { sending: {} } } } }),
+    heard({ ...HEARD_STATE, phase: { ended: { _0: "noNews" } } }),
+    // Only an ask by voice is heard before Life takes it.
+    typed({ phase: { listening: {} } }),
+    heard({ ...HEARD_STATE, wakes: [] }),
+  ];
+  expect(await statuses(refused)).toEqual(refused.map(() => 400));
+  expect(sent).toHaveLength(2);
 });
 
-test("a Hey Life activity is the relay's alone: the ids-only push Life sends never carries one", () => {
-  const state = {
-    id: "0b8f6a52-5d0e-4c1a-9e1f-1c3a2b4d5e6f",
-    joinsUntil: 819_000_030,
-    phase: { answered: { entry: 4127, firstLine: "Noon." } },
-    wakes: [{ end: 819_000_010, start: 819_000_000 }],
-  };
-  const activity = { event: "end", kind: "heyLife.activity", state };
-  expect(RelayPush.safeParse(activity).success).toBe(true);
-  expect(Push.safeParse(activity).success).toBe(false);
+test("push-relay-google-ids-only: a push to an Android phone never carries a Live Activity's words, nor wakes it to sync", async () => {
+  const { fetch, sent } = relayOf();
+  const push = pushTo(fetch);
+  const card = { kind: "requestForOwner.new", pushId: PUSH_ID } as const;
+  const oldActivity = PUBLIC_PUSHES["0.15.0"][0];
+  for (const [refused, token] of [
+    [ACTIVITY, GOOGLE],
+    [oldActivity, GOOGLE],
+    [{ kind: "voice.ready" }, GOOGLE],
+    [card, "c:short"],
+    [card, `${GOOGLE} `],
+  ]) {
+    expect((await push({ push: refused, token })).status).toBe(400);
+  }
+  expect(sent).toHaveLength(0);
+  expect((await push({ push: card, token: GOOGLE })).status).toBe(200);
+  expect(sent).toEqual([{ push: card, token: GOOGLE }]);
+  // Never one of Apple's by mistake.
+  expect(PUSH_TOKEN.test(GOOGLE)).toBe(false);
+});
+
+test("a Live Activity is the relay's alone: the ids-only push Life sends never carries one", () => {
+  expect(RelayPush.safeParse(ACTIVITY).success).toBe(true);
+  expect(Push.safeParse(ACTIVITY).success).toBe(false);
 });

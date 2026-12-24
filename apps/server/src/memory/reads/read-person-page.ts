@@ -4,9 +4,9 @@ import { newestDays, within } from "../../core/lists";
 import { readOwnerName } from "../../models/prompt-parts";
 import type { Episode } from "../../records/episode";
 import { SubjectRef } from "../../records/fields";
-import { conversationsWith } from "../../sources/voice-server/voice-server-conversations";
-import { withStore } from "../../sources/voice-server/voice-store";
-import { speakers } from "../../sources/voice-server/voice-turns";
+import { conversationsWith } from "../../voice-server/voice-server-conversations";
+import { withStore } from "../../voice-server/voice-store";
+import { speakers } from "../../voice-server/voice-turns";
 import {
   isBeingMade,
   styleForChat,
@@ -24,7 +24,7 @@ import { directoryPartiesOf, OWNER } from "../identity/read-truth";
 import { slugOf } from "../identity/slugs";
 import { nameKey } from "../identity/unit-names";
 import { withoutHiddenEpisodes } from "../index/hidden-source-reads";
-import { requestsWithoutMatterByPartyOf } from "../owner-requests/owner-request-model";
+import { requestsWithoutMatterByPartyOf } from "../needs-owner/owner-request-model";
 import { readSituationNow } from "../pages/situation-reads";
 import { levelsWith, pagedNow } from "../people/closeness";
 import { conversationSummaryPart } from "../people/conversation-summaries";

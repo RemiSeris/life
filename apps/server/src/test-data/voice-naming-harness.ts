@@ -4,11 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { MIN } from "../core/clock";
-import { shownClipsOf } from "../memory/owner-requests/voice-owner-requests";
+import { shownClipsOf } from "../memory/needs-owner/voice-owner-requests";
 import { readConversationSummaryWork } from "../memory/people/conversation-summaries";
 import type { NamingInput } from "../memory/people/naming-evidence";
 import { readPeople } from "../memory/people/read-people";
 import type { People } from "../memory/people/read-people";
+import type { Hiding } from "../memory/people/voice-naming";
 import {
   readVoiceNamingWork,
   voiceNaming,
@@ -16,14 +17,15 @@ import {
 import type { Step } from "../memory/runs/run";
 import { stamp } from "../models/llm";
 import type { SourceEvent } from "../records/source";
-import { apply } from "../sources/voice-server/voice-server-feed";
-import { openStore } from "../sources/voice-server/voice-store";
+import { apply } from "../voice-server/voice-server-feed";
+import { openStore } from "../voice-server/voice-store";
 import {
   conversation,
   pageFixture,
   turnFixture,
   voiceServer,
 } from "./store-fixtures";
+import { voiceDbOf } from "./voice-store-test-db";
 
 export const VOICE_NAMING_V1_LINE = /^\[1\] \S+ V1: remark 1/;
 export const VOICE_NAMING_ME_LINE = /^\[0\] \S+ me: /;
@@ -124,7 +126,7 @@ export async function createVoiceNamingHarness() {
     const open = () => openStore(store);
     const s = open();
     // These are new arrivals to a caught-up feed, not a historical replay.
-    s.db.run("update feed_state set refolding = 0 where id = 1");
+    voiceDbOf(s).run("update feed_state set refolding = 0 where id = 1");
     apply(
       s,
       pageFixture({
@@ -143,7 +145,7 @@ export async function createVoiceNamingHarness() {
       }),
       SEEN
     );
-    s.db.close();
+    s.close();
     return { job, open, where };
   };
 
@@ -206,14 +208,14 @@ export async function createVoiceNamingHarness() {
   const namingWorkOf = (
     found: Parameters<typeof readVoiceNamingWork>[0],
     s: Scene,
-    o: { again?: boolean; chats?: SourceEvent[]; hiding?: boolean } = {}
+    o: { again?: boolean; chats?: SourceEvent[]; hiding?: Hiding } = {}
   ) =>
     readVoiceNamingWork(found, people, { shownClipsOf, ...o }, s.where, s.open);
 
   const workOf = async (
     s: Scene,
     chats?: SourceEvent[],
-    o?: { again?: boolean; hiding?: boolean }
+    o?: { again?: boolean; hiding?: Hiding }
   ) => {
     const found = await readConversationSummaryWork(
       VOICE_NAMING_NOW,

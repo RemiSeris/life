@@ -20,20 +20,20 @@ import {
 } from "../../memory/corrections/deletions";
 import { hiddenSourcesLineOf } from "../../memory/corrections/hidden-sources";
 import { readObservationsForRefs } from "../../memory/index/memory-reads";
-import { instructionsNow } from "../../memory/ledger/instructions";
+import { instructionsNow } from "../../memory/matters/instructions";
 import { renderMatterDocument } from "../../memory/matters/matter-document";
 import {
   readMatterById,
   readMergedInto,
 } from "../../memory/matters/matter-index-reads";
-import { oneMatter } from "../../memory/matters/matter-list";
+import { oneMatter } from "../../memory/needs-owner/matter-list";
 import { isPending } from "../../memory/owner-requests/draft-contest";
 import type { SubmittedRequestForOwner } from "../../memory/owner-requests/submitted-request-events";
 import {
   askerStateOf,
+  isDiscardedOf,
   isDroppedOf,
   isHiddenByDeletion,
-  isTakenOverOf,
   STEP_DELETED,
 } from "../../memory/owner-requests/submitted-request-state";
 import { agentQuestionsNow } from "../../memory/owner-requests/submitted-requests";
@@ -251,7 +251,7 @@ const cardOutcomeOf = (d: SubmittedRequestForOwner) => {
   if (d.answer !== undefined) {
     const outcome =
       (isDroppedOf(d) && "dropped") ||
-      (isTakenOverOf(d) && "taken over") ||
+      (isDiscardedOf(d) && "discarded") ||
       "answered";
     return { at: d.answer.at, by: "owner", options: d.answer.options, outcome };
   }

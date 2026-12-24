@@ -18,9 +18,9 @@ import { expectWire } from "../../test-data/connector/wire-fixture";
 import { tick } from "../agent-service-cycle";
 import { settleAgentTurn } from "../agent-turns/settle-agent-turn";
 import { register } from "../assignments/assignment-writes";
-import { readForwardedOwnerAsk } from "../assignments/forwarded-ask";
 import type { AgentService } from "../store/agent-service-writes";
 import { openAgentServiceStore } from "../store/agent-service-writes";
+import { readForwardedOwnerAsk } from "../store/forwarded-ask-reads";
 import { fakeRuntime } from "../test-support/fake-runtime";
 import { seeding } from "../test-support/test-agent-service";
 import { ticking } from "../test-support/test-ticker";
@@ -172,8 +172,11 @@ test("start-words-brief-not-goal: a start on a matter reports its stages, passes
   expect(
     openAssignmentOfMatter(agentService.db, "matter_00000000c001")?.said
   ).toBe("Test: watch matter 1");
+  // The receipt names its work, so what the owner adds later reaches it (`forward_owner_ask_to_agent` `to`).
   expect(result).toMatchObject({
     action: "start",
+    assignment: openAssignmentOfMatter(agentService.db, "matter_00000000c001")
+      ?.id,
     failed: null,
     nothingRunning: false,
     state: "started",

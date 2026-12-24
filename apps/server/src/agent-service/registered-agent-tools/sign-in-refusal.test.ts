@@ -7,17 +7,17 @@ import { LIFE_ASKER, OWNER_ASKER } from "../../core/life-names";
 import { setSettings } from "../../core/settings";
 import type { Caller } from "../../host/connector/tool-call";
 import { submitRequestAtConnector } from "../../host/http/tools/submit-request-for-owner";
-import { readOpenRequestForOwner } from "../../host/owner-requests/inbox";
+import { readOpenRequestForOwner } from "../../host/open-requests/open-requests";
 import {
   answerRequestForOwner,
   LATER,
-} from "../../memory/owner-requests/answer-owner-request";
-import { answerSubmittedRequest } from "../../memory/owner-requests/answer-submitted-request";
-import { withdrawAnswer } from "../../memory/owner-requests/owner-request-after-answer";
+} from "../../memory/needs-owner/answer-owner-request";
+import { answerSubmittedRequest } from "../../memory/needs-owner/answer-submitted-request";
 import {
   SIGN_IN_IS_A_WORKERS,
   submitOwnerRequest,
-} from "../../memory/owner-requests/submit-owner-request";
+} from "../../memory/needs-owner/submit-owner-request";
+import { withdrawAnswer } from "../../memory/owner-requests/owner-request-after-answer";
 import {
   endAssignment,
   openAssignment,
@@ -55,6 +55,7 @@ const signInCard = (url: string, account = "work", kit = "test_kit"): Card => ({
     { id: "skip", label: "Use receipt" },
   ],
   question: "Sign in to get the invoice?",
+  push: "none",
   recommended: "sign-in",
   subject: `obs_${kit}`,
   title: "November invoice",

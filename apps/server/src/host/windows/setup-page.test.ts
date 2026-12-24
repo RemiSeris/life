@@ -1,11 +1,12 @@
 import { afterAll, expect, test } from "bun:test";
 
-import type { Browser } from "playwright-core";
+import type { Browser, Page, Route } from "playwright-core";
 import { chromium } from "playwright-core";
 
 import { isObject } from "../../core/settings";
+import { newSetupPage } from "../../test-data/setup-page-browser";
+import { setupPageUrlOf } from "../platform/children";
 import { createSetupReporter } from "../setup/setup-reporting";
-import { setupPageUrlOf } from "./children";
 import { serveSetup } from "./setup-server";
 import { trayStepOf } from "./supervise";
 
@@ -88,11 +89,43 @@ const setup = serveSetup(
 );
 const browser: Browser | null = await chromium
   .launch({ channel: "chrome", headless: true })
-  .catch(() => null);
+  .catch((error: unknown) => {
+    // Hosted CI has Chrome: a page nobody opened there would pass unseen.
+    if (process.env.GITHUB_ACTIONS === "true") {
+      throw error;
+    }
+    return null;
+  });
 afterAll(async () => {
   await browser?.close();
   setup.close();
-});
+}, 30_000);
+
+/** Saves the page in light and dark when `LIFE_CAPTURE_SETUP_DIR` names a folder outside the repo. */
+const captureOf = async (page: Page, name: string): Promise<void> => {
+  const dir = process.env.LIFE_CAPTURE_SETUP_DIR;
+  if (dir === undefined || dir === "") {
+    return;
+  }
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    await page.waitForTimeout(400);
+    await page.screenshot({
+      fullPage: true,
+      path: `${dir}/${name}-${colorScheme}.png`,
+    });
+  }
+};
+
+/** Setup's own AI step on a computer already set up, as a reload finds it: opened from outside it is AI accounts. */
+const stayOnAiStep = async (page: Page): Promise<void> => {
+  await page.locator("h2.q", { hasText: "AI accounts" }).waitFor();
+  await page.evaluate(() => {
+    sessionStorage.setItem("step", "ai");
+    sessionStorage.setItem("explicitStep", "ai");
+  });
+  await page.reload();
+};
 
 test.skipIf(browser === null)(
   "the first step draws its mark and its answer with no page error",
@@ -100,7 +133,7 @@ test.skipIf(browser === null)(
     if (browser === null) {
       return;
     }
-    const page = await browser.newPage();
+    const page = await newSetupPage(browser);
     const errors: string[] = [];
     page.on("pageerror", (error) => {
       errors.push(error.stack ?? error.message);
@@ -120,9 +153,10 @@ test.skipIf(!browser)(
     if (!browser) {
       return;
     }
-    const page = await browser.newPage();
+    const page = await newSetupPage(browser);
     let starts = 0;
     let finishes = 0;
+    let isReloaded = false;
     try {
       await page.route("**/app", (route) =>
         route.fulfill({ json: { started: true } })
@@ -153,7 +187,11 @@ test.skipIf(!browser)(
           return reply({ phase: "starting", flowId: "one" });
         }
         if (ask?.op === "sign-in-state") {
-          return reply({ phase: "waiting", flowId: "one", pasteBack: "code" });
+          return reply(
+            isReloaded
+              ? { phase: "waiting", flowId: "one", pasteBack: "code" }
+              : { phase: "starting", flowId: "one" }
+          );
         }
         if (
           ask?.op === "finish-sign-in" &&
@@ -168,6 +206,7 @@ test.skipIf(!browser)(
       await page.goto(setupPageUrlOf(setup.url, "agents"));
       await page.getByRole("button", { name: "Sign in", exact: true }).click();
       await page.getByText("Preparing to sign in.").waitFor();
+      isReloaded = true;
       await page.reload();
       const paste = page.locator("#agent-paste");
       await paste.waitFor({ timeout: 4000 });
@@ -192,12 +231,12 @@ test.skipIf(!browser)(
 );
 
 test.skipIf(!browser)(
-  "Pair an app and Agent accounts reopen a finished tab while unrelated checks stall",
+  "Pair an app and AI accounts reopen a finished tab while unrelated checks stall",
   async () => {
     if (!browser) {
       return;
     }
-    const page = await browser.newPage();
+    const page = await newSetupPage(browser);
     const computer = Promise.withResolvers<void>();
     let pairs = 0;
     let stall = false;
@@ -272,12 +311,12 @@ test.skipIf(!browser)(
 );
 
 test.skipIf(!browser)(
-  "Google decline, retry, Cancel, and Back on the arrow all leave setup usable",
+  "Google decline and Cancel keep it ticked for another try, Skip still leaves",
   async () => {
     if (!browser) {
       return;
     }
-    const page = await browser.newPage();
+    const page = await newSetupPage(browser);
     let attempts = 0;
     let connected = false;
     const finish = Promise.withResolvers<void>();
@@ -327,14 +366,17 @@ test.skipIf(!browser)(
       const tick = page.locator('[data-src="google"]');
       await tick.click();
       await page.locator("#go").click();
-      await page.getByText("Sign-in declined").waitFor();
-      expect(await tick.getAttribute("aria-checked")).toBe("false");
-      expect(await page.locator("#go").innerText()).toBe("Skip for now");
-      await tick.click();
+      await page.getByText("Sign-in wasn’t finished.").waitFor();
+      expect(await tick.getAttribute("aria-checked")).toBe("true");
+      expect(await page.locator("#go").innerText()).toBe("Connect Google");
+      expect(await page.locator("#email").inputValue()).toBe(
+        "reader@example.com"
+      );
       await page.locator("#go").click();
       await page.locator("#cancel").click();
-      expect(await tick.getAttribute("aria-checked")).toBe("false");
-      await page.locator("#go").click();
+      await page.getByText("Sign-in stopped.").waitFor();
+      expect(await tick.getAttribute("aria-checked")).toBe("true");
+      await page.locator("[data-skip-sources]").click();
       await tick.waitFor({ state: "detached" });
       connected = true;
       await page.goto(sources);
@@ -344,8 +386,9 @@ test.skipIf(!browser)(
       await page.locator("#extra-google").fill("second@example.com");
       await page.locator("[data-add-google]").click();
       await page.locator("#cancel").waitFor();
-      await page.locator("#back path").dispatchEvent("click");
-      await tick.waitFor({ state: "detached" });
+      expect(await page.locator("#back").isVisible()).toBe(false);
+      await page.locator("#cancel").click();
+      await page.getByText("Sign-in stopped.").waitFor();
       finish.resolve();
       await page.goto(sources);
       await page
@@ -362,14 +405,841 @@ test.skipIf(!browser)(
   18_000
 );
 
+for (const [how, email, reply] of [
+  ["refused", "reader@example.com", "error: Sign-in declined\nexit: 1"],
+  ["without an address", "", undefined],
+  ["cancelled", "reader@example.com", undefined],
+] as const) {
+  test.skipIf(!browser)(
+    `Google ${how} stays ticked while the other ticked source is saved`,
+    async () => {
+      if (!browser) {
+        return;
+      }
+      const page = await newSetupPage(browser);
+      const never = Promise.withResolvers<void>();
+      let saved: string[] = ["voice"];
+      let asks = 0;
+      try {
+        page.setDefaultTimeout(4000);
+        await page.route("**/app", (route) =>
+          route.fulfill({ json: { started: true, owner: { email } } })
+        );
+        await page.route("**/settings", (route) =>
+          route.fulfill({ json: { sources: saved } })
+        );
+        await page.route("**/integrations", (route) =>
+          route.fulfill({
+            json: [
+              { group: "sources", id: "google", name: "Google", state: "off" },
+              {
+                group: "sources",
+                id: "source:git",
+                name: "Git",
+                state: saved.includes("git") ? "working" : "off",
+              },
+            ],
+          })
+        );
+        await page.route("**/run", async (route) => {
+          const args = runBodyOf(route.request().postDataJSON())?.args ?? [];
+          if (args[0] === "connect-google") {
+            asks++;
+            if (reply === undefined) {
+              await never.promise;
+            }
+            await route.fulfill({ body: reply ?? "exit: 1" }).catch(() => {
+              // The page dropped this request when he cancelled.
+            });
+            return;
+          }
+          if (args[0] === "settings" && args[2] === "sources") {
+            const sources: unknown = JSON.parse(args[3] ?? "[]");
+            saved = Array.isArray(sources) ? sources.map(String) : [];
+          }
+          await route.fulfill({ body: "{}\nexit: 0" });
+        });
+        await page.goto(setupPageUrlOf(setup.url, "sources"));
+        const google = page.locator('[data-src="google"]');
+        await google.click();
+        await page.locator('[data-src="source:git"]').click();
+        await page.locator("#go", { hasText: "Connect 2" }).click();
+        if (how === "cancelled") {
+          await page.locator("#cancel").click();
+        }
+        await page.locator('[data-src="source:git"] .ok').waitFor();
+        expect(saved).toEqual(["voice", "git"]);
+        expect(await google.getAttribute("aria-checked")).toBe("true");
+        expect(await google.locator(".why").count()).toBe(1);
+        expect(await page.locator("#go").innerText()).toBe("Connect Google");
+        expect(asks).toBe(email === "" ? 0 : 1);
+        await captureOf(page, `windows-7-google-${how.split(" ")[0]}`);
+        await page.locator("[data-skip-sources]").click();
+        await google.waitFor({ state: "detached" });
+      } finally {
+        never.resolve();
+        await page.close();
+      }
+    },
+    15_000
+  );
+}
+
+/** Setup's page over a made-up Life that can stop answering: refused outright, or a hang on his accounts alone. */
+const openOverLife = async (browserNow: Browser, step: string, app: object) => {
+  const page = await newSetupPage(browserNow);
+  const life = { down: false };
+  const hung = Promise.withResolvers<void>();
+  page.setDefaultTimeout(8000);
+  const answers = (json: unknown) => (route: Route) =>
+    life.down ? route.abort() : route.fulfill({ json });
+  await page.route("**/app", answers(app));
+  await page.route("**/settings", answers({}));
+  await page.route("**/integrations", answers([]));
+  await page.route("**/run", async (route) => {
+    const args = runBodyOf(route.request().postDataJSON())?.args ?? [];
+    if (args[0] === "agent-service") {
+      if (life.down) {
+        await hung.promise;
+      }
+      await route
+        .fulfill({
+          body: `${JSON.stringify([
+            {
+              canSignIn: true,
+              enabled: true,
+              instanceId: "claudeAgent",
+              label: "Claude",
+            },
+          ])}\nexit: 0`,
+        })
+        .catch(() => {
+          // The page closed first.
+        });
+      return;
+    }
+    await (life.down
+      ? route.abort()
+      : route.fulfill({ body: '{"line":"Sample PC"}\nexit: 0' }));
+  });
+  await page.goto(step === "" ? setup.url : setupPageUrlOf(setup.url, step));
+  return { hung, life, page };
+};
+
+/** Whether each of `selectors` can be pressed now, once the page says Life is (or is no longer) answering. */
+const pressableOf = async (
+  page: Page,
+  isLost: boolean,
+  selectors: string[]
+) => {
+  await page
+    .locator("#status")
+    .waitFor({ state: isLost ? "visible" : "hidden" });
+  return await Promise.all(
+    selectors.map((selector) => page.locator(selector).first().isEnabled())
+  );
+};
+
+/** Sources with Google and Git off, over a helper whose Google sign-in and settings write wait on the test. */
+const openSources = async (browserNow: Browser) => {
+  const page = await newSetupPage(browserNow);
+  const google: Route[] = [];
+  const writes: Route[] = [];
+  const seen = { apps: 0, saved: ["voice"] };
+  page.setDefaultTimeout(8000);
+  await page.route("**/app", (route) => {
+    seen.apps += 1;
+    return route.fulfill({
+      json: { owner: { email: "reader@example.com" }, started: true },
+    });
+  });
+  await page.route("**/settings", (route) =>
+    route.fulfill({ json: { sources: seen.saved } })
+  );
+  await page.route("**/integrations", (route) =>
+    route.fulfill({
+      json: [
+        { group: "sources", id: "google", name: "Google", state: "off" },
+        {
+          group: "sources",
+          id: "source:git",
+          name: "Git",
+          state: seen.saved.includes("git") ? "working" : "off",
+        },
+        {
+          howFarBack: {
+            choices: [{ from: "2026-12-01", hours: 1, label: "3 weeks" }],
+          },
+          id: "ai",
+          state: "working",
+        },
+      ],
+    })
+  );
+  await page.route("**/run", async (route) => {
+    const args = runBodyOf(route.request().postDataJSON())?.args ?? [];
+    if (args[0] === "connect-google") {
+      google.push(route);
+    } else if (args[0] === "settings" && args[2] === "sources") {
+      writes.push(route);
+    } else {
+      await route.fulfill({ body: "{}\nexit: 0" });
+    }
+  });
+  await page.goto(setupPageUrlOf(setup.url, "sources"));
+  await page.locator('[data-src="google"]').click();
+  return { google, page, seen, writes };
+};
+
+/** Waits for `count` more reads of `/integrations`, each drawn before the next one starts. */
+const integrationReads = async (page: Page, count: number): Promise<void> => {
+  for (let read = 0; read < count; read += 1) {
+    await page.waitForResponse("**/integrations", { timeout: 20_000 });
+  }
+};
+
+/** Messaging comes after Sources: its own answer moves on. */
+const passMessaging = async (page: Page): Promise<void> => {
+  await page.locator("h2.q", { hasText: "Any messaging apps?" }).waitFor();
+  await page.locator("#go:enabled").click();
+};
+
+/** Waits until `isDone` holds. */
+const until = async (isDone: () => boolean): Promise<void> => {
+  while (!isDone()) {
+    await Bun.sleep(20);
+  }
+};
+
 test.skipIf(!browser)(
-  "WhatsApp linking and imports are independent of Google and leave Back available",
+  "Cancel of Google keeps the foot busy until the other source is saved",
   async () => {
     if (!browser) {
       return;
     }
-    const page = await browser.newPage();
-    let state = "idle";
+    const { google, page, seen, writes } = await openSources(browser);
+    try {
+      await page.locator('[data-src="source:git"]').click();
+      await page.locator("#go:enabled", { hasText: "Connect 2" }).click();
+      await until(() => google.length === 1);
+      await page.locator("#cancel").click();
+      await until(() => writes.length === 1);
+      await page.getByText("Sign-in stopped.").waitFor();
+      const skip = page.locator("[data-skip-sources]");
+      expect(await skip.isEnabled()).toBe(false);
+      expect(await page.locator("#go").isEnabled()).toBe(false);
+      expect(await page.locator("#go").textContent()).toContain("Connecting…");
+      expect(await page.locator("#cancel").isVisible()).toBe(false);
+      expect(await page.locator("#back").isVisible()).toBe(false);
+      await captureOf(page, "windows-f2-saving-after-cancel");
+
+      seen.saved = ["voice", "git"];
+      await writes[0]?.fulfill({ body: "exit: 0" });
+      await page
+        .locator("#go:enabled", { hasText: "Connect Google" })
+        .waitFor();
+      await skip.click();
+      await page.locator('[data-src="google"]').waitFor({ state: "detached" });
+      expect(await page.locator("#body").textContent()).not.toContain(
+        "couldn't save"
+      );
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "A source save that is refused or hangs says why, and only on its own step",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const { page, seen, writes } = await openSources(browser);
+    try {
+      // The save's own minute, cut short.
+      await page.evaluate(() => {
+        const timeout = AbortSignal.timeout.bind(AbortSignal);
+        AbortSignal.timeout = (ms) => timeout(ms === 60_000 ? 1000 : ms);
+      });
+      await page.locator('[data-src="google"]').click();
+      await page.locator('[data-src="source:git"]').click();
+      const connect = page.locator("#go:enabled", { hasText: "Connect 1" });
+      await connect.click();
+      await until(() => writes.length === 1);
+      await writes[0]?.fulfill({ body: "error: Disk full\nexit: 1" });
+      const refused = page.getByText("Life couldn't save that: Disk full");
+      await refused.waitFor();
+      await connect.waitFor();
+      await captureOf(page, "windows-g3-refused-save");
+
+      await connect.click();
+      await until(() => writes.length === 2);
+      expect(await refused.count()).toBe(0);
+      const late = page.getByText("Life took too long to save that.");
+      await late.waitFor();
+      await connect.waitFor();
+      expect(await page.locator("#back").isVisible()).toBe(false);
+      await captureOf(page, "windows-g2-hung-save");
+
+      // It landed after all: the next step, which draws its own refused save, starts clean.
+      seen.saved = ["voice", "git"];
+      await page.locator("#go:enabled", { hasText: "Continue" }).click();
+      await passMessaging(page);
+      await page.getByText("Your pick is your OK").waitFor();
+      expect(await late.count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "Google tried again drops the last reason while it signs in",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const { google, page } = await openSources(browser);
+    try {
+      const connect = page.locator("#go:enabled", {
+        hasText: "Connect Google",
+      });
+      await connect.click();
+      await until(() => google.length === 1);
+      await google[0]?.fulfill({ body: "error: Sign-in declined\nexit: 1" });
+      await page.getByText("Sign-in wasn’t finished.").waitFor();
+      await connect.click();
+      await until(() => google.length === 2);
+      expect(await page.getByText("Sign-in wasn’t finished.").count()).toBe(0);
+      await captureOf(page, "windows-f3-google-again");
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "A running answer keeps its clock and spinner through the polls",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const { google, page, seen } = await openSources(browser);
+    try {
+      await page.locator("#go:enabled").click();
+      await until(() => google.length === 1);
+      const spinner = await page.locator("#go .spin").elementHandle();
+      const reads = seen.apps;
+      await until(() => seen.apps >= reads + 2);
+      expect(await spinner.evaluate((el) => el.isConnected)).toBe(true);
+      expect(await page.locator("#go .clock").textContent()).not.toBe("");
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+for (const [id, name] of [
+  ["claude", "Claude"],
+  ["codex", "ChatGPT (Codex)"],
+  ["openrouter", "DeepSeek Flash"],
+] as const) {
+  test.skipIf(!browser)(
+    `${name} not signed in can wait: setup goes on, and the finished page says why memory is not ready`,
+    async () => {
+      if (!browser) {
+        return;
+      }
+      const page = await newSetupPage(browser);
+      let engine = "";
+      let state = "waiting_on_user";
+      const waiting = "Sample account needs its sign-in.";
+      try {
+        page.setDefaultTimeout(8000);
+        await page.route("**/app", (route) =>
+          route.fulfill({ json: { started: true } })
+        );
+        await page.route("**/settings", (route) =>
+          route.fulfill({ json: { engine } })
+        );
+        await page.route("**/integrations", (route) =>
+          route.fulfill({
+            json: [
+              {
+                id: "ai",
+                requirements:
+                  id === "openrouter"
+                    ? [{ done: state === "working", kind: "credits" }]
+                    : [],
+                state,
+                why: waiting,
+              },
+            ],
+          })
+        );
+        await page.route("**/run", async (route) => {
+          const args = runBodyOf(route.request().postDataJSON())?.args ?? [];
+          if (args[0] === "ai") {
+            engine = args[1] ?? "";
+          }
+          await route.fulfill({
+            body:
+              args[0] === "sign-in" && args[2] !== "install"
+                ? "exit: 1"
+                : "{}\nexit: 0",
+          });
+        });
+        await page.goto(setupPageUrlOf(setup.url, "ai"));
+        await stayOnAiStep(page);
+        await page.locator(`[data-ai="${id}"]`).click();
+        if (id === "openrouter") {
+          await page.locator("#go", { hasText: "Continue with" }).click();
+        }
+        const line = page.locator(".steps li.bad .why");
+        await line.waitFor();
+        const why = await line.evaluate(
+          (el) => el.firstChild?.textContent ?? ""
+        );
+        expect(why).not.toBe("");
+        const later = page.getByRole("button", {
+          name: `Set up ${name} later`,
+        });
+        await later.waitFor();
+        const said = (await page.locator("#body").textContent()) ?? "";
+        expect(said).toContain(`Memory needs ${name}.`);
+        expect(said.split(why).length - 1).toBe(1);
+        await captureOf(page, `windows-f1-${id}-later`);
+        await later.click();
+        await page.locator("h2.q", { hasText: "Now your iPhone" }).waitFor();
+        await page.locator("[data-pair-later]:visible").first().click();
+        await page.locator("h2.q", { hasText: "Almost ready" }).waitFor();
+        await page
+          .locator(".kv", { hasText: "Memory" })
+          .getByText(waiting)
+          .waitFor();
+        // A link and a button side by side hold their words on one line.
+        const [show, pair] = await Promise.all(
+          ["Show Life", "Pair now"].map((words) =>
+            page.getByText(words, { exact: true }).evaluate((el) => {
+              const range = document.createRange();
+              range.selectNodeContents(el);
+              return range.getBoundingClientRect().top;
+            })
+          )
+        );
+        expect(Math.abs((show ?? 0) - (pair ?? 99))).toBeLessThan(1);
+        await captureOf(page, `windows-f4-${id}-finished`);
+        // Paid or signed in since: the same page says so by itself.
+        state = "working";
+        const ready = page
+          .locator(".kv", { hasText: "Memory" })
+          .getByText(/^✓ /u);
+        await ready.waitFor();
+        await captureOf(page, `windows-g1-${id}-ready`);
+        state = "waiting_on_user";
+        // Opened again, the page knows it from the server alone.
+        await page.reload();
+        await page
+          .locator(".kv", { hasText: "Memory" })
+          .getByText(waiting)
+          .waitFor();
+        expect(await page.locator("#go").isEnabled()).toBe(true);
+      } finally {
+        await page.close();
+      }
+    },
+    25_000
+  );
+}
+
+test.skipIf(!browser)(
+  "The finished page reads the agent accounts again, but never in a hidden tab",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    let reads = 0;
+    let states = 0;
+    const page = await openOver(
+      browser,
+      "",
+      { app: { phonePaired: true, started: true } },
+      (args) => {
+        reads += args[0] === "agent-service" ? 1 : 0;
+        return Promise.resolve(
+          args[0] === "agent-service" ? "[]\nexit: 0" : undefined
+        );
+      }
+    );
+    page.on("request", (request) => {
+      states += request.url().endsWith("/app") ? 1 : 0;
+    });
+    const until = async (isDone: () => boolean) => {
+      while (!isDone()) {
+        await page.waitForTimeout(100);
+      }
+    };
+    const hide = async (isHidden: boolean) => {
+      await page.evaluate((value) => {
+        Object.defineProperty(document, "hidden", {
+          configurable: true,
+          value,
+        });
+      }, isHidden);
+    };
+    try {
+      await page.locator("#go", { hasText: "Done" }).waitFor();
+      await until(() => reads >= 2);
+      await hide(true);
+      // A poll already running may still ask once.
+      let seen = states;
+      await until(() => states > seen);
+      const before = reads;
+      seen = states;
+      await until(() => states > seen + 1);
+      expect(reads).toBe(before);
+      await hide(false);
+      await until(() => reads > before);
+    } finally {
+      await page.close();
+    }
+  },
+  40_000
+);
+
+test.skipIf(!browser)(
+  "Life stops answering on the finished page: Done still closes it",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const { hung, life, page } = await openOverLife(browser, "", {
+      phonePaired: true,
+      started: true,
+    });
+    try {
+      await page.locator("#go", { hasText: "Done" }).waitFor();
+      life.down = true;
+      expect(await pressableOf(page, true, ["#go"])).toEqual([true]);
+    } finally {
+      hung.resolve();
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "A read that fails after a newer one worked never brings the lost banner back",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const { life, page } = await openOverLife(browser, "", { started: false });
+    const held: Route[] = [];
+    let isHolding = false;
+    try {
+      await page.route("**/app", async (route) => {
+        if (isHolding) {
+          held.push(route);
+        } else {
+          await route.fallback();
+        }
+      });
+      await page.getByText("Sample PC").waitFor();
+      life.down = true;
+      await pressableOf(page, true, ["#go"]);
+      isHolding = true;
+      await until(() => held.length === 1);
+      isHolding = false;
+      life.down = false;
+      await page.locator("[data-retry-connection]").click();
+      expect(await pressableOf(page, false, ["#go"])).toEqual([true]);
+      // Frozen, so no later poll can hide a banner this old answer brought back.
+      isHolding = true;
+      await held[0]?.abort();
+      await page.waitForTimeout(500);
+      expect(await page.locator("#status").isVisible()).toBe(false);
+      expect(await page.locator("#go").isEnabled()).toBe(true);
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "Windows AI cards say what a tap does, and a failed setup is never in use and says why once",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const page = await newSetupPage(browser);
+    const picked = Promise.withResolvers<void>();
+    let engine = "claude";
+    let fails = true;
+    try {
+      page.setDefaultTimeout(8000);
+      await page.route("**/app", (route) =>
+        route.fulfill({ json: { started: true } })
+      );
+      await page.route("**/settings", (route) =>
+        route.fulfill({ json: { engine } })
+      );
+      await page.route("**/integrations", (route) =>
+        route.fulfill({
+          json: [{ id: "ai", state: "working" }],
+        })
+      );
+      await page.route("**/run", async (route) => {
+        const args = runBodyOf(route.request().postDataJSON())?.args ?? [];
+        if (args[0] === "ai") {
+          engine = args[1] ?? "";
+        }
+        if (args[0] === "sign-in") {
+          await picked.promise;
+        }
+        await route.fulfill({
+          body: args[0] === "sign-in" && fails ? "exit: 1" : "{}\nexit: 0",
+        });
+      });
+      await page.goto(setupPageUrlOf(setup.url, "ai"));
+      await stayOnAiStep(page);
+      const stateOf = (id: string) =>
+        page.locator(`[data-ai="${id}"] .state`).textContent();
+      await page.locator('[data-ai="claude"]', { hasText: "In use" }).waitFor();
+      expect(await stateOf("codex")).toBe("Set up");
+      expect(await stateOf("openrouter")).toBe("Set up");
+      expect(await page.locator("#body [role=radio]").count()).toBe(0);
+      await captureOf(page, "windows-2-cards");
+
+      await page.locator('[data-ai="codex"]').click();
+      await page
+        .locator('[data-ai="codex"]', { hasText: "Setting up" })
+        .waitFor();
+      await captureOf(page, "windows-2-setting-up");
+
+      picked.resolve();
+      await page.locator(".steps li.bad .why").waitFor();
+      // Claude, which works, is still the memory's AI.
+      await page
+        .locator("[data-ai-readiness]", { hasText: "✓ Claude" })
+        .waitFor();
+      expect(engine).toBe("claude");
+      expect(await page.locator("#go").textContent()).toBe("Continue");
+      expect(await page.locator("[data-ai] .state").count()).toBe(0);
+      const line = page.locator(".steps li.bad .why");
+      const why = await line.evaluate((el) => el.firstChild?.textContent ?? "");
+      expect(why).not.toBe("");
+      const said = (await page.locator("#body").textContent()) ?? "";
+      expect(said.split(why).length - 1).toBe(1);
+      await captureOf(page, "windows-2-failed");
+
+      await page.locator("[data-ai-change]").click();
+      await page.locator('[data-ai="claude"]', { hasText: "In use" }).waitFor();
+      expect(await stateOf("codex")).toBe("Set up");
+
+      // Signed in, ChatGPT takes over.
+      fails = false;
+      await page.locator('[data-ai="codex"]').click();
+      await page
+        .locator("[data-ai-readiness]", { hasText: "✓ ChatGPT" })
+        .waitFor();
+      expect(engine).toBe("codex");
+      expect(await page.locator("#go").textContent()).toBe("Continue");
+      expect(await page.getByText("Memory needs").count()).toBe(0);
+      await captureOf(page, "windows-g1-ai-step-ready");
+      await page.locator("[data-ai-change]").click();
+      await page.locator('[data-ai="claude"]').waitFor();
+      expect(await stateOf("claude")).toBe("Set up");
+      expect(await stateOf("codex")).toBe("In use");
+    } finally {
+      picked.resolve();
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "Windows backup picks no folder for him, and one found late moves no button",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const page = await newSetupPage(browser);
+    let folders: object[] = [];
+    const starts: string[][] = [];
+    try {
+      page.setDefaultTimeout(8000);
+      await page.route("**/app", (route) =>
+        route.fulfill({ json: { phonePaired: true, started: true } })
+      );
+      await page.route("**/settings", (route) => route.fulfill({ json: {} }));
+      await page.route("**/integrations", (route) =>
+        route.fulfill({ json: [] })
+      );
+      await page.route("**/run", async (route) => {
+        const args = runBodyOf(route.request().postDataJSON())?.args ?? [];
+        if (args[0] === "backup" && args[1] === "start") {
+          starts.push(args);
+          await route.fulfill({ body: "sample-key\nexit: 0" });
+          return;
+        }
+        const isFolders = args[0] === "backup" && args[1] === "folders";
+        await route.fulfill({
+          body: `${isFolders ? JSON.stringify(folders) : "{}"}\nexit: 0`,
+        });
+      });
+      await page.goto(setupPageUrlOf(setup.url, "backup"));
+      await page.locator("[data-refresh-folders]").waitFor();
+      const go = page.locator("#go");
+      const skip = page.getByRole("button", { name: "Skip for now" });
+      expect(await go.textContent()).toBe("Back up here");
+      expect(await go.isEnabled()).toBe(false);
+      const before = [await skip.boundingBox(), await go.boundingBox()];
+      await captureOf(page, "windows-5-no-folder");
+
+      folders = [
+        { name: "OneDrive", path: "C:\\Users\\demo\\OneDrive" },
+        { name: "Google Drive", path: "G:\\My Drive" },
+      ];
+      await page.locator("[data-refresh-folders]").click();
+      const cards = page.locator('[data-bk][role="radio"]');
+      await cards.first().waitFor();
+      expect([await skip.boundingBox(), await go.boundingBox()]).toEqual(
+        before
+      );
+      expect(await page.locator('[data-bk][aria-checked="true"]').count()).toBe(
+        0
+      );
+      await go.click({ force: true });
+      expect(await go.isEnabled()).toBe(false);
+      expect(starts).toEqual([]);
+      await captureOf(page, "windows-5-folder-found");
+
+      await cards.nth(1).click();
+      await captureOf(page, "windows-5-folder-picked");
+      await go.click();
+      await page.getByText("sample-key").waitFor();
+      expect(starts).toEqual([["backup", "start", "G:\\My Drive"]]);
+      expect(await skip.isVisible()).toBe(false);
+      await go.click();
+      await page.locator("h2.q", { hasText: "You’re connected" }).waitFor();
+      expect(await go.isEnabled()).toBe(true);
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "Life stops answering on Start: nothing that needs it can be pressed, and all of it comes back by itself",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const { life, page } = await openOverLife(browser, "", { started: false });
+    try {
+      const controls = ["#go", "[data-setup-report]"];
+      await page.getByText("Sample PC").waitFor();
+      expect(await pressableOf(page, false, controls)).toEqual([true, true]);
+      life.down = true;
+      expect(await pressableOf(page, true, controls)).toEqual([false, false]);
+      await page.locator("#go").click({ force: true });
+      expect(await page.locator("h2.q").innerText()).toBe("Welcome to Life");
+      await captureOf(page, "windows-6-start-lost");
+      const retry = page.locator("[data-retry-connection]");
+      expect(await retry.isEnabled()).toBe(true);
+      life.down = false;
+      await retry.click();
+      expect(await pressableOf(page, false, controls)).toEqual([true, true]);
+      await page.locator("#go").click();
+      await page.locator("#skip", { hasText: "Not now" }).click();
+      await page.locator("h2.q", { hasText: "Is this you?" }).waitFor();
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "Life stops answering while he types his name: the answer goes off and stays off, his words and focus stay",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const { life, page } = await openOverLife(browser, "", { started: false });
+    try {
+      await page.getByText("Sample PC").waitFor();
+      await page.locator("#go").click();
+      await page.locator("#skip", { hasText: "Not now" }).click();
+      const name = page.locator("#name");
+      await name.fill("Sample");
+      expect(await pressableOf(page, false, ["#go"])).toEqual([true]);
+      life.down = true;
+      expect(await pressableOf(page, true, ["#go"])).toEqual([false]);
+      await name.pressSequentially(" Person");
+      expect(await page.locator("#go").isEnabled()).toBe(false);
+      await captureOf(page, "windows-6-you-lost");
+      await name.focus();
+      life.down = false;
+      // Nothing is pressed and the field keeps his focus: the next good read alone brings the answer back.
+      expect(await pressableOf(page, false, ["#go"])).toEqual([true]);
+      expect(await name.inputValue()).toBe("Sample Person");
+      expect(await page.evaluate(() => document.activeElement?.id ?? "")).toBe(
+        "name"
+      );
+      await page.locator("#go").click();
+      await name.waitFor({ state: "detached" });
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "Life stops answering on the accounts page, whose own read hangs: seen, and back without a reload",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const { hung, life, page } = await openOverLife(browser, "agents", {
+      started: true,
+    });
+    try {
+      const controls = ["[data-agent-sign-in]", "#go"];
+      await page.locator("[data-agent-sign-in]").waitFor();
+      expect(await pressableOf(page, false, controls)).toEqual([true, true]);
+      life.down = true;
+      expect(await pressableOf(page, true, controls)).toEqual([false, false]);
+      await captureOf(page, "windows-6-accounts-lost");
+      life.down = false;
+      expect(await pressableOf(page, false, controls)).toEqual([true, true]);
+    } finally {
+      hung.resolve();
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "WhatsApp's old link and imports are independent of Google and never hold Sources",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const page = await newSetupPage(browser);
+    let state = "paused";
     const actions: string[] = [];
     try {
       page.setDefaultTimeout(4000);
@@ -384,7 +1254,7 @@ test.skipIf(!browser)(
       );
       await page.route("**/whatsapp", (route) =>
         route.fulfill({
-          json: { state, image: state === "qr" ? "<svg/>" : "" },
+          json: { state },
         })
       );
       let importFileName: string | undefined;
@@ -399,25 +1269,24 @@ test.skipIf(!browser)(
           await route.fulfill({ json: { imported: 1 } });
           return;
         }
-        state = action === "link" ? "qr" : "idle";
+        state = action === "sync" ? "connected" : "idle";
         await route.fulfill({ status: 204 });
       });
       await page.goto(setupPageUrlOf(setup.url, "sources"));
-      await page.getByText("Link WhatsApp", { exact: true }).click();
-      await page.locator("#whatsapp img").waitFor();
-      await page.getByText("Cancel linking").click();
-      await page.locator("#whatsapp img").waitFor({ state: "detached" });
+      await page.getByText("Resume", { exact: true }).click();
+      await page.getByText("Unlink", { exact: true }).click();
+      await page.getByText(/Connect WhatsApp in Messaging/).waitFor();
       await page.locator("#whatsapp-file").setInputFiles({
         name: "chat.txt",
         mimeType: "text/plain",
         buffer: Buffer.from("example"),
       });
       await page.getByText(/Chat saved/).waitFor();
-      expect(actions).toEqual(["link", "cancel", "import"]);
+      expect(actions).toEqual(["sync", "unlink", "import"]);
       expect(importFileName).toBe("chat.txt");
       expect(importBody).toBe("example");
-      await page.locator("#back").click();
-      await page.locator("#whatsapp").waitFor({ state: "detached" });
+      await page.locator("#go:enabled").click();
+      await page.locator("h2.q", { hasText: "Any messaging apps?" }).waitFor();
     } finally {
       await page.close();
     }
@@ -426,59 +1295,130 @@ test.skipIf(!browser)(
 );
 
 test.skipIf(!browser)(
-  "new setup picks a name before phone proof and existing setup confirms a change explicitly",
+  "The web address checks a name as he types, offers others, tries again and keeps his cursor",
   async () => {
     if (!browser) {
       return;
     }
-    const page = await browser.newPage();
-    let existing = false;
-    const writes: string[][] = [];
+    const page = await newSetupPage(browser);
+    let isReadable = false;
+    let isRelayUp = true;
+    let status: object = { name: "abcdef2345.hostedbyme.app" };
+    let answer: object = { waiting: "the phone's proof" };
+    const making = Promise.withResolvers<void>();
+    const asked: string[][] = [];
+    const answers: Record<string, object | undefined> = {
+      bakery: { reason: "company", status: "blocked" },
+      garden: { status: "taken", suggestions: ["garden-1", "my-garden"] },
+    };
     try {
-      page.setDefaultTimeout(3500);
+      page.setDefaultTimeout(8000);
       await page.route("**/app", (route) =>
-        route.fulfill({ json: { started: true, phonePaired: existing } })
+        route.fulfill({ json: { phonePaired: false, started: true } })
       );
       await page.route("**/settings", (route) => route.fulfill({ json: {} }));
       await page.route("**/integrations", (route) =>
         route.fulfill({ json: [] })
       );
       await page.route("**/run", async (route) => {
-        const body = runBodyOf(route.request().postDataJSON());
-        const args = body?.args ?? [];
-        let result: object = {};
-        if (args[0] === "web-address") {
-          if (args[1] === "status") {
-            result = existing
-              ? { address: "abcdefghij.hostedbyme.app", canChange: true }
-              : {};
-          } else if (args[1] === "check") {
-            result = { status: "free" };
-          } else {
-            writes.push(args);
-            result = { waiting: true };
-          }
+        const [command, op = "", name = ""] =
+          runBodyOf(route.request().postDataJSON())?.args ?? [];
+        if (command !== "web-address") {
+          await route.fulfill({ body: "{}\nexit: 0" });
+          return;
         }
-        await route.fulfill({ body: `${JSON.stringify(result)}\nexit: 0` });
+        if (op === "status") {
+          await route.fulfill({
+            body: isReadable
+              ? `${JSON.stringify(status)}\nexit: 0`
+              : "error: no answer\nexit: 1",
+          });
+          return;
+        }
+        asked.push([op, name]);
+        if (op === "check") {
+          await route.fulfill({
+            body: isRelayUp
+              ? `${JSON.stringify(answers[name] ?? { status: "free" })}\nexit: 0`
+              : "error: no answer\nexit: 1",
+          });
+          return;
+        }
+        await making.promise;
+        await route.fulfill({ body: `${JSON.stringify(answer)}\nexit: 0` });
       });
       await page.goto(setupPageUrlOf(setup.url, "address"));
-      await page.locator("#web-name").fill("garden");
-      await page.locator('[data-web="save"]').click();
-      await page.getByText("Almost ready", { exact: true }).waitFor();
-      existing = true;
+      const says = (words: string) => page.getByText(words).waitFor();
+      const field = page.locator("#web-name");
+
+      await says("Life couldn’t read the address.");
+      await captureOf(page, "windows-p2-address-failed");
+      // Life restarting for a moment: the page reads again by itself.
+      isReadable = true;
+      await says("Ready. Nothing to do.");
+      await captureOf(page, "windows-p2-address-ready");
+
+      await page.getByText("Pick my own").click();
+      await says("3 to 30 letters, numbers or hyphens.");
+      await page.keyboard.type("Gar den!");
+      expect(await field.inputValue()).toBe("gar-den");
+      await field.fill("");
+      await page.keyboard.type("garden", { delay: 20 });
+      await says("Someone has garden.");
+      expect(asked).toEqual([["check", "garden"]]);
+      expect(await page.locator("#go").isDisabled()).toBe(true);
+      // The answer redrew the page under him: he types on.
+      await page.keyboard.type("s");
+      expect(await field.inputValue()).toBe("gardens");
+      await says("gardens is free.");
+      await field.fill("garden");
+      await says("Someone has garden.");
+      await captureOf(page, "windows-p2-address-taken");
+      await field.fill("bakery");
+      await says("Not allowed: it names another company.");
+      await field.fill("-x");
+      await says("Can’t start or end with a hyphen.");
+      expect(asked.at(-1)).toEqual(["check", "bakery"]);
+
+      isRelayUp = false;
+      await field.fill("garden");
+      await says("Couldn’t reach hostedbyme.app to check.");
+      await captureOf(page, "windows-p2-address-unreachable");
+      isRelayUp = true;
+      await page.getByText("Try again").click();
+      await page.getByRole("button", { name: "my-garden" }).click();
+      await says("my-garden is free.");
+      expect(await field.inputValue()).toBe("my-garden");
+      await captureOf(page, "windows-p2-address-free");
+
+      await page.locator("#go", { hasText: "Use this name" }).click();
+      await says("Making it yours");
+      expect(await page.locator("#go").isDisabled()).toBe(true);
+      await captureOf(page, "windows-p2-address-making");
+      making.resolve();
+      await says("Waiting on your iPhone");
+      expect(asked.at(-1)).toEqual(["pick", "my-garden"]);
+
+      status = {
+        address: "https://abcdef2345.hostedbyme.app",
+        canChange: true,
+      };
+      answer = { refused: "too many requests" };
+      await page.goto("about:blank");
       await page.goto(setupPageUrlOf(setup.url, "address"));
-      await page.locator("#web-name").fill("garden");
-      await page.locator('[data-web="check"]').click();
-      await page.locator('[data-web="use"]').waitFor();
-      expect(writes).toEqual([["web-address", "pick", "garden"]]);
-      await page.locator('[data-web="use"]').click();
-      await page.getByText("You’re connected", { exact: true }).waitFor();
-      expect(writes[1]).toEqual(["web-address", "change", "garden"]);
+      await says("Current address. Nothing to do.");
+      await page.getByText("Pick my own").click();
+      await page.keyboard.type("meadow");
+      await says("meadow is free.");
+      await page.locator("#go", { hasText: "Use this name" }).click();
+      await says("Couldn’t claim that name: too many requests. Pick another.");
+      expect(asked.at(-1)).toEqual(["change", "meadow"]);
     } finally {
+      making.resolve();
       await page.close();
     }
   },
-  15_000
+  40_000
 );
 
 test.skipIf(!browser)(
@@ -496,7 +1436,7 @@ test.skipIf(!browser)(
       expect(await res.text()).toContain("<svg");
     }
 
-    const page = await browser.newPage();
+    const page = await newSetupPage(browser);
     let folderAttempt = 0;
     let codexFail = true;
     let paired = false;
@@ -613,6 +1553,9 @@ test.skipIf(!browser)(
         name: "gpt-6.3-astra · High list price",
         exact: true,
       });
+      // Trying each model takes a while: only when he asks.
+      expect(await model.count()).toBe(0);
+      await page.locator("[data-codex-models]").click();
       await model.click();
       await page
         .locator('[data-codex-model="gpt-6.3-astra"][aria-pressed="true"]')
@@ -629,6 +1572,7 @@ test.skipIf(!browser)(
         "permission to send mail"
       );
       await page.locator("[data-skip-sources]").click();
+      await passMessaging(page);
       await page.locator("h2.q", { hasText: "Almost ready" }).waitFor();
       expect(googleStarts).toEqual([]);
 
@@ -656,12 +1600,15 @@ test.skipIf(!browser)(
       await page.getByText("Life couldn’t check your cloud folders.").waitFor();
       await page.locator("[data-refresh-folders]").click();
       await page.getByText("OneDrive", { exact: true }).waitFor();
-      // Skip to You're connected and re-enter Backup in the same session so S.folder still held OneDrive before attempt 3 returns empty.
-      await page.locator("[data-skip]").click();
+      // Picked, then skipped and entered again in the same session: attempt 3 returns empty and drops the pick.
+      await page.locator("[data-bk]").click();
+      await page.locator("#go:enabled").waitFor();
+      await page.locator("#skip").click();
       await page.locator("h2.q", { hasText: "You’re connected" }).waitFor();
       await page.locator('[data-open-step="backup"]').click();
       await page.locator("[data-refresh-folders]").waitFor();
-      await page.locator("#go", { hasText: "Skip for now" }).click();
+      await page.locator("#go:disabled", { hasText: "Back up here" }).waitFor();
+      await page.locator("#skip").click();
       await page.locator("h2.q", { hasText: "You’re connected" }).waitFor();
       expect(backupStarts).toEqual([]);
     } finally {
@@ -678,7 +1625,7 @@ test.skipIf(!browser)(
     if (!browser) {
       return;
     }
-    const page = await browser.newPage();
+    const page = await newSetupPage(browser);
     let backup: { instanceId: string; model: string } | null = null;
     const writes: AgentAsk[] = [];
     try {
@@ -814,12 +1761,12 @@ test.skipIf(!browser)(
 );
 
 test.skipIf(!browser)(
-  "case-10-windows-ai-overview: Windows Agent accounts page renders the shared AI accounts overview projection",
+  "case-10-windows-ai-overview: Windows AI accounts page renders the shared AI accounts overview projection",
   async () => {
     if (!browser) {
       return;
     }
-    const page = await browser.newPage();
+    const page = await newSetupPage(browser);
     try {
       page.setDefaultTimeout(4000);
       await page.route("**/app", (route) =>
@@ -911,7 +1858,7 @@ test.skipIf(!browser)(
     if (!browser) {
       return;
     }
-    const page = await browser.newPage();
+    const page = await newSetupPage(browser);
     const initCommands: string[][] = [];
     try {
       page.setDefaultTimeout(4000);
@@ -944,6 +1891,7 @@ test.skipIf(!browser)(
 
       await page.goto(setup.url);
       await page.locator("#go", { hasText: "Start" }).click();
+      await page.locator("#skip", { hasText: "Not now" }).click();
       await page.locator("h2.q", { hasText: "Is this you?" }).waitFor();
       expect(await page.locator("#name").inputValue()).toBe("Sam Rivera");
       // Optional email/phone start folded; Always On defaults checked with honest Windows copy (no thermal claim).
@@ -989,7 +1937,7 @@ test.skipIf(!browser)(
 
       // Verify fresh `#<key>&step=pair` before init (and when `/app` fails) hides Back so users cannot walk backward into AI without YouStep.
       for (const failApp of [false, true]) {
-        const pairPage = await browser.newPage();
+        const pairPage = await newSetupPage(browser);
         try {
           pairPage.setDefaultTimeout(4000);
           await pairPage.route("**/app", (route) =>
@@ -1031,9 +1979,10 @@ test.skipIf(!browser)(
     if (!browser) {
       return;
     }
-    const page = await browser.newPage();
+    const page = await newSetupPage(browser);
     const ranCommands: string[][] = [];
     let claudeAgentReady = false;
+    let claudeMemory = "working";
     let holdClaudeSignIn = false;
     let releaseClaudeSignIn: (() => void) | undefined;
     const claudeSignInStarted = Promise.withResolvers<void>();
@@ -1080,7 +2029,7 @@ test.skipIf(!browser)(
         route.fulfill({ json: { engine: "claude" } })
       );
       await page.route("**/integrations", (route) =>
-        route.fulfill({ json: [{ id: "ai", state: "working" }] })
+        route.fulfill({ json: [{ id: "ai", state: claudeMemory }] })
       );
       await page.route("**/run", async (route) => {
         const body = runBodyOf(route.request().postDataJSON());
@@ -1151,6 +2100,7 @@ test.skipIf(!browser)(
 
       // 1. Open AI step with memory ready and agent down: independent readiness tile shows both honestly.
       await page.goto(setupPageUrlOf(setup.url, "ai"));
+      await stayOnAiStep(page);
       await page.locator("[data-ai-readiness]").waitFor();
       const readinessText =
         (await page.locator("[data-ai-readiness]").textContent()) ?? "";
@@ -1193,10 +2143,15 @@ test.skipIf(!browser)(
         .waitFor();
 
       // 4. Real reload during an active Claude sign-in surfaces provider-named interrupted notice and recovers on Try again.
-      holdClaudeSignIn = true;
+      // Claude works, so its card does nothing; once it broke, a tap sets it up again.
       await page.locator('[data-ai="claude"]').click();
+      expect(ranCommands.some((cmd) => cmd[0] === "ai")).toBe(false);
+      claudeMemory = "broken";
+      holdClaudeSignIn = true;
+      await page.locator('[data-ai="claude"]', { hasText: "Set up" }).click();
       await claudeSignInStarted.promise;
       holdClaudeSignIn = false;
+      claudeMemory = "working";
       await page.reload();
       releaseClaudeSignIn?.();
       await page.locator("[data-ai-interrupted]").waitFor();
@@ -1224,7 +2179,7 @@ test.skipIf(!browser)(
       return;
     }
     const captureDir = process.env.LIFE_CAPTURE_D5_DIR;
-    const page = await browser.newPage({
+    const page = await newSetupPage(browser, {
       viewport: { height: 760, width: 920 },
     });
     let paired = false;
@@ -1240,6 +2195,7 @@ test.skipIf(!browser)(
               askLife: {
                 configured: "Claude",
                 effective: "Claude",
+                instanceId: "claudeAgent",
                 source: "inherited_agents",
               },
               at: "2026-12-21T22:00:00Z",
@@ -1368,7 +2324,7 @@ test.skipIf(!browser)(
     if (!browser) {
       return;
     }
-    const page = await browser.newPage();
+    const page = await newSetupPage(browser);
     const captureDir = process.env.LIFE_CAPTURE_D6_DIR;
     let backupReady = false;
     let backupChecks = 0;
@@ -1559,7 +2515,7 @@ test.skipIf(!browser)(
       await page.locator("h2.q", { hasText: "You’re connected" }).waitFor();
 
       // 3. Open deferred `sources` via More settings on `You're connected` (even though Google is already working):
-      // shows Google unverified/Workspace disclosure, chains inline into `far`, Back returns to `sources`, saving `far` returns to `You're connected`.
+      // shows Google unverified/Workspace disclosure, chains inline into Messaging and `far`, Back returns through them to `sources`, saving `far` returns to `You're connected`.
       await page.getByText("More settings", { exact: true }).click();
       await page
         .locator('[data-open-step="sources"]', { hasText: "Sources" })
@@ -1581,6 +2537,7 @@ test.skipIf(!browser)(
         });
       }
       await page.locator("#go", { hasText: "Continue" }).click();
+      await passMessaging(page);
       await page
         .locator("h2.q", { hasText: "How far back should Life read?" })
         .waitFor();
@@ -1591,29 +2548,38 @@ test.skipIf(!browser)(
           path: `${captureDir}/windows-far.png`,
         });
       }
-      // Back from inline `far` returns cleanly to `sources`.
+      // Back from inline `far` returns cleanly through Messaging to `sources`.
+      await page.locator("#back").click();
+      await page.locator("h2.q", { hasText: "Any messaging apps?" }).waitFor();
       await page.locator("#back").click();
       await page
         .locator("h2.q", { hasText: "What should Life read?" })
         .waitFor();
       await page.locator("#go", { hasText: "Continue" }).click();
+      await passMessaging(page);
       await page
         .locator("h2.q", { hasText: "How far back should Life read?" })
         .waitFor();
+      // A real choice keeps its radio.
+      expect(await page.locator('[data-far][role="radio"]').count()).toBe(3);
       await page.locator("#go", { hasText: "Read the last year" }).click();
       await page.locator("h2.q", { hasText: "You’re connected" }).waitFor();
       expect(savedBackfillFrom).toBe("2025-12-21");
 
       // 4. Open deferred `backup` via More settings on `You're connected` (even while voice is still skipped):
-      // renders OneDrive folder cleanly; verified backupCheck=true removes backup action.
+      // the copy Life already keeps, and that it can't be opened now; verified backupCheck=true removes backup action.
       await page.getByText("More settings", { exact: true }).click();
       await page
         .locator('[data-open-step="backup"]', { hasText: "Backup" })
         .click();
       await page
-        .locator("h2.q", { hasText: "Where should Life keep a copy?" })
+        .locator("h2.q", { hasText: "Life already keeps a copy" })
         .waitFor();
-      await page.getByText("OneDrive", { exact: true }).waitFor();
+      await page
+        .getByText(
+          "Life can’t open it right now. Check that C:\\Users\\demo\\OneDrive\\Life is still there."
+        )
+        .waitFor();
       if (captureDir !== undefined && captureDir !== "") {
         await page.waitForTimeout(750);
         await page.screenshot({
@@ -1622,7 +2588,7 @@ test.skipIf(!browser)(
         });
       }
       backupReady = true;
-      await page.locator("[data-skip]").click();
+      await page.locator("#go", { hasText: "Continue" }).click();
       await page.locator("h2.q", { hasText: "You’re connected" }).waitFor();
     } finally {
       await page.close();
@@ -1637,7 +2603,7 @@ test.skipIf(!browser)(
     if (!browser) {
       return;
     }
-    const page = await browser.newPage();
+    const page = await newSetupPage(browser);
     let origin = "";
     let pairCalls = 0;
     let qrCalls = 0;
@@ -1740,7 +2706,7 @@ test.skipIf(!browser)(
     if (!browser) {
       return;
     }
-    const page = await browser.newPage();
+    const page = await newSetupPage(browser);
     const reportWrites: string[] = [];
     let failFirstReport = true;
     let pairAttempts = 0;
@@ -1822,7 +2788,7 @@ test.skipIf(!browser)(
         }
       });
       await page.locator(".tile.late [data-code]").click();
-      await page.getByText("relay down").waitFor();
+      await page.getByText("Could not create a pairing code.").waitFor();
       expect(await page.locator("#qr").count()).toBe(0);
       expect(await page.locator(".code").count()).toBe(0);
       await page
@@ -1833,4 +2799,996 @@ test.skipIf(!browser)(
     }
   },
   20_000
+);
+
+/** `step` over a helper whose `/app`, `/settings` and `/integrations` read `state` at each poll, and whose commands
+ * `run` answers (nothing: an empty success). */
+const openOver = async (
+  browserNow: Browser,
+  step: string,
+  state: { app: object; integrations?: object[]; settings?: object },
+  run: (args: string[], route: Route) => Promise<string | undefined>,
+  limitMs?: number
+) => {
+  const page = await newSetupPage(browserNow);
+  page.setDefaultTimeout(8000);
+  if (limitMs !== undefined) {
+    // The page's two minutes, cut short.
+    await page.addInitScript((ms) => {
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      AbortSignal.timeout = (asked) => timeout(asked === 120_000 ? ms : asked);
+    }, limitMs);
+  }
+  await page.route("**/app", (route) => route.fulfill({ json: state.app }));
+  await page.route("**/settings", (route) =>
+    route.fulfill({ json: state.settings ?? {} })
+  );
+  await page.route("**/integrations", (route) =>
+    route.fulfill({ json: state.integrations ?? [] })
+  );
+  await page.route("**/run", async (route) => {
+    const args = runBodyOf(route.request().postDataJSON())?.args ?? [];
+    const body = await run(args, route);
+    await route.fulfill({ body: body ?? "{}\nexit: 0" }).catch(() => {
+      // The page stopped waiting, or closed.
+    });
+  });
+  await page.goto(setupPageUrlOf(setup.url, step));
+  return page;
+};
+const DRIVE = { name: "Google Drive", path: "G:\\My Drive" };
+
+test.skipIf(!browser)(
+  "Backup finds a cloud folder that shows up later, and Stop waiting lets him go on",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const folders: object[] = [];
+    const making = Promise.withResolvers<undefined>();
+    const page = await openOver(
+      browser,
+      "backup",
+      { app: { phonePaired: true, started: true } },
+      (args) => {
+        if (args[1] === "folders") {
+          return Promise.resolve(`${JSON.stringify(folders)}\nexit: 0`);
+        }
+        return args[1] === "start"
+          ? making.promise
+          : Promise.resolve(undefined);
+      }
+    );
+    try {
+      await page.getByText("Life will check again automatically.").waitFor();
+      await captureOf(page, "windows-p2-backup-none");
+      folders.push(DRIVE);
+      const card = page.locator('[data-bk][role="radio"]');
+      await card.click();
+      await page.locator("#go:enabled").click();
+      await page.getByText("Creating encrypted backup…").waitFor();
+      expect(await page.locator(".opts").getAttribute("inert")).toBe("");
+      await captureOf(page, "windows-p2-backup-making");
+      await page.getByRole("button", { name: "Stop waiting" }).click();
+      await page
+        .getByText("Backup setup continues in the background")
+        .waitFor();
+      expect(await page.locator("#skip").isEnabled()).toBe(true);
+    } finally {
+      making.resolve(undefined);
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "How far back is checked again on his ask, and its ranges can't change while one is saved",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const ai: Record<string, unknown> = {
+      group: "ai",
+      id: "ai",
+      name: "Claude",
+      state: "working",
+    };
+    const state = {
+      app: { phonePaired: true, started: true },
+      integrations: [
+        ai,
+        { group: "sources", id: "google", name: "Google", state: "working" },
+      ],
+      settings: { sources: ["google"] },
+    };
+    const saving = Promise.withResolvers<undefined>();
+    const page = await openOver(browser, "sources", state, (args) =>
+      args[2] === "backfillFrom" ? saving.promise : Promise.resolve(undefined)
+    );
+    try {
+      await page.locator("#go:enabled", { hasText: "Continue" }).click();
+      await passMessaging(page);
+      const again = page.getByRole("button", { name: "Check again" });
+      await again.waitFor();
+      await captureOf(page, "windows-p2-far-reading");
+      ai.howFarBack = {
+        choices: ["2026-12-01", "2026-06-01", "2025-01-01"].map((from, i) => ({
+          from,
+          hours: 6 * (i + 1),
+          label: `Sample range ${i + 1}`,
+          pick: i === 0,
+        })),
+      };
+      await again.click();
+      await page.getByText("Sample range 2").click();
+      await page.locator("#go:enabled").click();
+      await page.locator(".opts[inert]").waitFor();
+      expect(await page.locator("#go").isDisabled()).toBe(true);
+      await captureOf(page, "windows-p2-far-saving");
+    } finally {
+      saving.resolve(undefined);
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "The recovery key comes back after a reload, until he says he saved it",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const state = {
+      app: { backupKeyUnsaved: true, phonePaired: true, started: true },
+      settings: { backup: { repository: DRIVE.path } },
+    };
+    let isRefused = true;
+    const page = await openOver(browser, "backup", state, (args) => {
+      if (args[1] === "unsaved-key") {
+        return Promise.resolve("sample-recovery-key\nexit: 0");
+      }
+      if (args[1] === "key-saved") {
+        if (isRefused) {
+          return Promise.resolve("error: disk full\nexit: 1");
+        }
+        state.app.backupKeyUnsaved = false;
+      }
+      return Promise.resolve(undefined);
+    });
+    try {
+      const key = page.getByText("sample-recovery-key");
+      await key.waitFor();
+      await page.reload();
+      await key.waitFor();
+      expect(await page.locator("#back").isVisible()).toBe(false);
+      expect(await page.locator("#skip").isVisible()).toBe(false);
+      await captureOf(page, "win-p1-backup-key");
+
+      const saved = page.locator("#go:enabled", { hasText: "I saved it" });
+      await saved.click();
+      await page.getByText("Life couldn't save that. Try again.").waitFor();
+      expect(await key.isVisible()).toBe(true);
+      isRefused = false;
+      await saved.click();
+      await page.locator("h2.q", { hasText: "You’re connected" }).waitFor();
+
+      await page.goto("about:blank");
+      await page.goto(setupPageUrlOf(setup.url, "backup"));
+      await page.getByText("Life already keeps a copy").waitFor();
+      expect(await key.count()).toBe(0);
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "A recovery key that can't be read says so, lets him leave it for later, and shows once it can",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    let isReadable = false;
+    let reads = 0;
+    const page = await openOver(
+      browser,
+      "backup",
+      {
+        app: { backupKeyUnsaved: true, phonePaired: true, started: true },
+        settings: { backup: { repository: DRIVE.path } },
+      },
+      (args) => {
+        if (args[1] !== "unsaved-key") {
+          return Promise.resolve(undefined);
+        }
+        reads += 1;
+        return Promise.resolve(
+          isReadable ? "sample-recovery-key\nexit: 0" : "exit: 1"
+        );
+      }
+    );
+    try {
+      await page
+        .getByText("Life couldn’t show your recovery key. Trying again…")
+        .waitFor();
+      expect(await page.getByText("Life already keeps a copy").count()).toBe(0);
+      expect(await page.locator("#go").isVisible()).toBe(false);
+      await captureOf(page, "windows-backup-key-unread");
+
+      await page.getByRole("button", { name: "Skip for now" }).click();
+      const closing = page.locator("h2.q", { hasText: "You’re connected" });
+      await closing.waitFor();
+      // Still asked for behind the closing screen, which stays until there is a key to show.
+      const before = reads;
+      await until(() => reads >= before + 2);
+      expect(await closing.isVisible()).toBe(true);
+      isReadable = true;
+      await page.getByText("sample-recovery-key").waitFor();
+      await page.locator("#go:enabled", { hasText: "I saved it" }).waitFor();
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "A backup that hangs lets him go on, and its key still shows when it lands late",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const state: Parameters<typeof openOver>[2] & { settings: object } = {
+      app: { phonePaired: true, started: true },
+      settings: {},
+    };
+    const page = await openOver(
+      browser,
+      "backup",
+      state,
+      async (args) => {
+        if (args[1] === "folders") {
+          return `${JSON.stringify([DRIVE])}\nexit: 0`;
+        }
+        if (args[1] === "start") {
+          await Bun.sleep(3000);
+        }
+        return args[1] === "unsaved-key"
+          ? "late-recovery-key\nexit: 0"
+          : undefined;
+      },
+      800
+    );
+    try {
+      await page.locator('[data-bk][role="radio"]').click();
+      await page.locator("#go:enabled").click();
+      await page.getByText("Stopped waiting.").waitFor();
+      const skip = page.getByRole("button", { name: "Skip for now" });
+      expect(await skip.isEnabled()).toBe(true);
+      await captureOf(page, "win-p1-backup-stopped-waiting");
+      await skip.click();
+      await page.locator("h2.q", { hasText: "You’re connected" }).waitFor();
+
+      state.app = { ...state.app, backupKeyUnsaved: true };
+      state.settings = { backup: { repository: DRIVE.path } };
+      await page.getByText("late-recovery-key").waitFor();
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "Backup opened again says a copy is kept, and starts nothing",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const ran: string[][] = [];
+    const page = await openOver(
+      browser,
+      "backup",
+      {
+        app: { phonePaired: true, started: true },
+        settings: { backup: { repository: DRIVE.path } },
+      },
+      (args) => {
+        ran.push(args);
+        return Promise.resolve(
+          args[1] === "check" ? '{"ready":true}\nexit: 0' : undefined
+        );
+      }
+    );
+    try {
+      await page.getByText("Life already keeps a copy").waitFor();
+      expect(await page.locator("#back").isVisible()).toBe(false);
+      expect(await page.locator("#skip").isVisible()).toBe(false);
+      await captureOf(page, "win-p1-backup-again");
+      await page.locator("#go:enabled", { hasText: "Continue" }).click();
+      await page.locator("h2.q", { hasText: "You’re connected" }).waitFor();
+      expect(ran.some((args) => args[1] === "start")).toBe(false);
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "Languages opened again starts from the saved ones, and a save that hangs says so",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const page = await openOver(
+      browser,
+      "langs",
+      {
+        app: {
+          owner: { languages: ["French", "German"] },
+          phonePaired: true,
+          started: true,
+        },
+      },
+      async (args) => {
+        if (args[0] === "computer") {
+          return '{"localLanguages":["English","French"],"speech":{"model":"ultra"}}\nexit: 0';
+        }
+        if (args[0] === "setup-languages") {
+          await Bun.sleep(3000);
+        }
+        return undefined;
+      },
+      800
+    );
+    try {
+      await page.locator('[data-lang="French"][aria-pressed="true"]').waitFor();
+      expect(
+        await page
+          .locator('[data-lang][aria-pressed="true"]')
+          .evaluateAll((pills) => pills.map((pill) => pill.textContent))
+      ).toEqual(["French", "German"]);
+      expect(await page.locator("#back").isVisible()).toBe(false);
+      await captureOf(page, "win-p1-languages-again");
+      await page.locator("#go:enabled").click();
+      await page.getByText("Life took too long to save that.").waitFor();
+      expect(await page.locator("#go").isEnabled()).toBe(true);
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "A broken source says why, and one still connecting can be unticked: neither holds Sources",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const git = {
+      group: "sources",
+      id: "source:git",
+      name: "Git",
+      state: "broken",
+      why: "Life can’t find Git on this PC.",
+    };
+    const notes = {
+      group: "sources",
+      id: "source:notes",
+      name: "Notes",
+      state: "connecting",
+    };
+    const writes: string[] = [];
+    const page = await openOver(
+      browser,
+      "sources",
+      {
+        app: { phonePaired: true, started: true },
+        integrations: [git, notes],
+        settings: { sources: ["git", "notes"] },
+      },
+      (args) => {
+        if (args[0] === "settings" && args[2] === "sources") {
+          writes.push(args[3] ?? "");
+          notes.state = "off";
+        }
+        return Promise.resolve(undefined);
+      }
+    );
+    try {
+      await page.getByText("Life can’t find Git on this PC.").waitFor();
+      await page
+        .locator("#go:enabled", { hasText: "Continue, finish 2 later" })
+        .waitFor();
+      await captureOf(page, "win-p1-source-broken");
+      await page.locator('[data-src="source:notes"]').click();
+      await page
+        .locator('[data-src="source:notes"][aria-checked="false"]')
+        .waitFor();
+      expect(writes).toEqual(['["git"]']);
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "An old AI failure goes once memory works, and Cancel during a save starts no sign-in",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const ai = { id: "ai", state: "off" };
+    const saved = Promise.withResolvers<void>();
+    const ran: string[] = [];
+    const page = await openOver(
+      browser,
+      "ai",
+      { app: { started: true }, integrations: [ai] },
+      async (args) => {
+        ran.push(args.join(" "));
+        if (args[0] === "ai") {
+          await saved.promise;
+        }
+        return args[0] === "sign-in" ? "error: sample\nexit: 1" : undefined;
+      }
+    );
+    try {
+      await stayOnAiStep(page);
+      await page.locator('[data-ai="claude"]').click();
+      await page.locator('[data-cancel="ai"]').click();
+      expect(await page.locator('[data-cancel="ai"]').count()).toBe(0);
+      saved.resolve();
+      await page
+        .getByText("Cancelled. Try again, or press Change account.")
+        .waitFor();
+      expect(ran.some((line) => line.startsWith("sign-in"))).toBe(false);
+      expect(await page.locator("[data-ai-change]").innerText()).toBe(
+        "Change account"
+      );
+      await captureOf(page, "win-p1-ai-cancelled");
+
+      ai.state = "working";
+      await page.locator(".steps li.bad").waitFor({ state: "detached" });
+      expect(await page.getByText("Cancelled.").count()).toBe(0);
+      expect(await page.locator("#go").textContent()).toBe("Continue");
+      await captureOf(page, "win-p1-ai-recovered");
+    } finally {
+      saved.resolve();
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "A working AI stays until the new one is signed in: a cancel or a closed page halfway saves nothing",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const settings = { engine: "claude" };
+    const asked: string[] = [];
+    let held = Promise.withResolvers<void>();
+    const openChange = async () => {
+      const page = await openOver(
+        browser,
+        "ai",
+        {
+          app: { started: true },
+          integrations: [{ id: "ai", state: "working" }],
+          settings,
+        },
+        async (args) => {
+          if (args[0] === "ai") {
+            settings.engine = args[1] ?? "";
+          }
+          if (args.join(" ") === "sign-in codex") {
+            asked.push(args.join(" "));
+            await held.promise;
+          }
+          return undefined;
+        }
+      );
+      await stayOnAiStep(page);
+      await page.locator('[data-ai="claude"]', { hasText: "In use" }).waitFor();
+      await page.locator('[data-ai="codex"]').click();
+      return page;
+    };
+
+    // Cancelled while his browser waits, even if the sign-in ends well just after.
+    const cancelled = await openChange();
+    try {
+      await until(() => asked.length === 1);
+      await cancelled.locator('[data-cancel="ai"]').click();
+      held.resolve();
+      await cancelled.getByText("Cancelled.").first().waitFor();
+      await cancelled
+        .locator("[data-ai-readiness]", { hasText: "✓ Claude" })
+        .waitFor();
+      expect(settings.engine).toBe("claude");
+      await captureOf(cancelled, "windows-ai-change-cancelled");
+    } finally {
+      held.resolve();
+      await cancelled.close();
+    }
+
+    // Closed halfway, then opened again: Claude is still the one in use.
+    held = Promise.withResolvers<void>();
+    const closed = await openChange();
+    await until(() => asked.length === 2);
+    await closed.close();
+    held.resolve();
+    // The new page's own sign-in waits, so only the closed page could have saved.
+    held = Promise.withResolvers<void>();
+    const again = await openChange();
+    try {
+      await until(() => asked.length === 3);
+      expect(settings.engine).toBe("claude");
+      // Signed in, it is saved.
+      held.resolve();
+      await until(() => settings.engine === "codex");
+    } finally {
+      held.resolve();
+      await again.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "A change to DeepSeek waits for his credits before it is saved, and needs its own first word",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const settings = { engine: "claude" };
+    const ai: { id: string; requirements: object[]; state: string } = {
+      id: "ai",
+      requirements: [],
+      state: "working",
+    };
+    const credits = Promise.withResolvers<void>();
+    const ran: string[] = [];
+    const page = await openOver(
+      browser,
+      "ai",
+      { app: { started: true }, integrations: [ai], settings },
+      async (args) => {
+        if (args[0] === "sign-in" || args[0] === "ai") {
+          ran.push(args.join(" "));
+        }
+        if (args[2] === "credits") {
+          await credits.promise;
+        }
+        if (args[0] === "ai") {
+          settings.engine = args[1] ?? "";
+          // Saved, but not read again yet: "working" is still the word of the AI before it, which has no credits.
+        }
+        return undefined;
+      }
+    );
+    try {
+      await stayOnAiStep(page);
+      // OpenRouter's own payment page stays closed.
+      await page.evaluate(() => {
+        window.open = () => null;
+      });
+      await page.locator('[data-ai="openrouter"]').click();
+      await page.locator("#go", { hasText: "Continue with DeepSeek" }).click();
+      await until(() => ran.length === 2);
+      expect(settings.engine).toBe("claude");
+      credits.resolve();
+      await until(() => settings.engine === "openrouter");
+      await integrationReads(page, 3);
+      await page.getByText("Asking…").waitFor();
+      expect(await page.locator("#go").isVisible()).toBe(false);
+      ai.requirements = [{ done: true, kind: "credits" }];
+      await page.locator("#go", { hasText: "Continue" }).waitFor();
+      expect(ran).toEqual([
+        "sign-in openrouter",
+        "sign-in openrouter credits",
+        "ai openrouter",
+      ]);
+      expect(settings.engine).toBe("openrouter");
+    } finally {
+      credits.resolve();
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "A Cancel that lands just as the sign-in ends well still saves nothing",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const settings = { engine: "claude" };
+    const ran: string[] = [];
+    const page = await openOver(
+      browser,
+      "ai",
+      {
+        app: { started: true },
+        integrations: [{ id: "ai", state: "working" }],
+        settings,
+      },
+      (args) => {
+        ran.push(args.join(" "));
+        return Promise.resolve(undefined);
+      }
+    );
+    try {
+      await stayOnAiStep(page);
+      // His tap comes once the sign-in's answer is read whole: too late to stop the command itself.
+      await page.evaluate(() => {
+        const { prototype } = ReadableStreamDefaultReader;
+        const read: typeof prototype.read = Reflect.get(prototype, "read");
+        Object.assign(prototype, {
+          async read(this: ReadableStreamDefaultReader) {
+            const part = await read.call(this);
+            if (part.done) {
+              document
+                .querySelector<HTMLButtonElement>('[data-cancel="ai"]')
+                ?.click();
+            }
+            return part;
+          },
+        });
+      });
+      await page.locator('[data-ai="codex"]').click();
+      await page.getByText("Cancelled.").first().waitFor();
+      expect(ran).toContain("sign-in codex");
+      expect(ran.filter((line) => line.startsWith("ai "))).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "Claude and DeepSeek over DeepSeek is saved after Claude's sign-in: a cancel leaves DeepSeek alone in use",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const settings = { engine: "openrouter" };
+    const ran: string[] = [];
+    const claude = Promise.withResolvers<void>();
+    const page = await openOver(
+      browser,
+      "ai",
+      {
+        app: { started: true },
+        integrations: [
+          {
+            id: "ai",
+            requirements: [{ done: true, kind: "credits" }],
+            state: "working",
+          },
+        ],
+        settings,
+      },
+      async (args) => {
+        if (args[0] === "sign-in" || args[0] === "ai") {
+          ran.push(args.join(" "));
+        }
+        if (args.join(" ") === "sign-in claude") {
+          await claude.promise;
+        }
+        return undefined;
+      }
+    );
+    try {
+      await stayOnAiStep(page);
+      await page.evaluate(() => {
+        window.open = () => null;
+      });
+      await page.getByText("More options").click();
+      await page.locator('[data-ai="both"]').click();
+      await until(() => ran.includes("sign-in claude"));
+      await page.locator('[data-cancel="ai"]').click();
+      await page.getByText("Cancelled.").first().waitFor();
+      await integrationReads(page, 2);
+      // DeepSeek works, which says nothing of Claude's sign-in.
+      expect(await page.locator(".steps li.bad").count()).toBe(1);
+      expect(ran).toEqual(["sign-in claude install", "sign-in claude"]);
+
+      claude.resolve();
+      await page.locator('[data-retry="ai"]').click();
+      await until(() => ran.includes("ai both"));
+      await page.locator("#go", { hasText: "Continue" }).waitFor();
+      expect(ran.slice(2)).toEqual([
+        "sign-in claude",
+        "sign-in openrouter",
+        "sign-in openrouter credits",
+        "ai both",
+      ]);
+    } finally {
+      claude.resolve();
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "DeepSeek with a balance nobody could read is kept until the new AI is signed in",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const ran: string[] = [];
+    const claude = Promise.withResolvers<void>();
+    const page = await openOver(
+      browser,
+      "ai",
+      {
+        app: { started: true },
+        integrations: [
+          {
+            id: "ai",
+            requirements: [{ done: false, isUnread: true, kind: "credits" }],
+            state: "waiting_on_user",
+          },
+        ],
+        settings: { engine: "openrouter" },
+      },
+      async (args) => {
+        ran.push(args.join(" "));
+        if (args.join(" ") === "sign-in claude") {
+          await claude.promise;
+        }
+        return undefined;
+      }
+    );
+    try {
+      await stayOnAiStep(page);
+      await page.locator('[data-ai="claude"]').click();
+      await until(() => ran.includes("sign-in claude"));
+      await page.locator('[data-cancel="ai"]').click();
+      await page.getByText("Cancelled.").first().waitFor();
+      expect(ran.filter((line) => line.startsWith("ai "))).toEqual([]);
+    } finally {
+      claude.resolve();
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "A stopped setup ends well only once DeepSeek's credits are seen, and never for Claude's own sign-in",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const credits = [{ done: true, kind: "credits" }];
+    const endOf = async (
+      choice: "both" | "openrouter",
+      failsAt: "claude" | "credits",
+      requirements: object[]
+    ) => {
+      const ai: { id: string; requirements: object[]; state: string } = {
+        id: "ai",
+        requirements: [],
+        state: "off",
+      };
+      const page = await openOver(
+        browser,
+        "ai",
+        { app: { started: true }, integrations: [ai] },
+        (args) =>
+          Promise.resolve(
+            failsAt === "claude" && args.join(" ") === "sign-in claude"
+              ? "error: sample\nexit: 1"
+              : undefined
+          )
+      );
+      try {
+        await stayOnAiStep(page);
+        await page.evaluate(() => {
+          window.open = () => null;
+        });
+        if (choice === "both") {
+          await page.getByText("More options").click();
+        }
+        await page.locator(`[data-ai="${choice}"]`).click();
+        if (choice === "openrouter") {
+          await page
+            .locator("#go", { hasText: "Continue with DeepSeek" })
+            .click();
+        }
+        if (failsAt === "credits") {
+          await page.getByText("Waiting for your credits…").waitFor();
+          await page.locator('[data-cancel="ai"]').click();
+        }
+        await page.locator(".steps li.bad").waitFor();
+        ai.requirements = requirements;
+        ai.state = "working";
+        await integrationReads(page, 2);
+        return await page.locator(".steps li.bad").count();
+      } finally {
+        await page.close();
+      }
+    };
+    expect(
+      await Promise.all([
+        endOf("both", "claude", credits),
+        endOf("both", "credits", credits),
+        endOf("openrouter", "credits", []),
+        endOf("openrouter", "credits", credits),
+      ])
+    ).toEqual([1, 0, 1, 0]);
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "A language this PC doesn't cover goes to the cloud only on his own choice, which names it",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const saves: string[][] = [];
+    const page = await openOver(
+      browser,
+      "langs",
+      {
+        app: {
+          owner: { languages: ["English", "Thai"] },
+          phonePaired: true,
+          started: true,
+        },
+        settings: { sources: ["voice"], voice: { transcriber: "local" } },
+      },
+      (args) => {
+        if (args[0] === "setup-languages") {
+          saves.push(args);
+        }
+        return Promise.resolve(
+          args[0] === "computer"
+            ? '{"localLanguages":["English","French","German","Spanish","Italian","Portuguese"],"speech":{"model":"ultra"}}\nexit: 0'
+            : args[0] === "voice"
+              ? '{"openRouterKey":true}\nexit: 0'
+              : undefined
+        );
+      }
+    );
+    try {
+      const mixed = page.locator('[data-speech="hybrid"]');
+      await mixed.waitFor();
+      expect(await mixed.getAttribute("aria-pressed")).toBe("false");
+      await captureOf(page, "windows-langs-this-pc");
+      await page.locator("#go:enabled").click();
+      await until(() => saves.length === 1);
+      expect(saves[0]?.at(-1)).toBe("local");
+
+      await page.getByText("More settings").click();
+      await page.locator('[data-open-step="langs"]').click();
+      await mixed.click();
+      await page.getByText("Thai and other unsupported languages").waitFor();
+      await captureOf(page, "windows-langs-mixed");
+      // Another model is still the mixed choice; the PC alone is one tap away.
+      await page.locator(".more-opts summary").click();
+      await page.locator('.more-opts [data-speech="v3"]').click();
+      expect(await mixed.getAttribute("aria-pressed")).toBe("true");
+      await page.locator("[data-only-here]").click();
+      expect(await mixed.getAttribute("aria-pressed")).toBe("false");
+      await mixed.click();
+      await page
+        .locator("#go", { hasText: "Use local and cloud transcription" })
+        .click();
+      await until(() => saves.length === 2);
+      expect(saves[1]).toEqual([
+        "setup-languages",
+        '["English","Thai"]',
+        "hybrid",
+      ]);
+    } finally {
+      await page.close();
+    }
+  },
+  25_000
+);
+
+test.skipIf(!browser)(
+  "The AI step opened after setup is AI accounts, which changes the memory AI, Claude and DeepSeek included",
+  async () => {
+    if (!browser) {
+      return;
+    }
+    const ran: string[] = [];
+    const claude = Promise.withResolvers<void>();
+    const memoryAi = { id: "ai", state: "working" };
+    const account = {
+      canAddAccount: false,
+      canInstall: false,
+      canRemove: false,
+      canSignIn: true,
+      canSignOut: false,
+      canUpdate: false,
+      enabled: true,
+      instanceId: "claudeAgent",
+      label: "Claude",
+      ready: false,
+      signedIn: false,
+    };
+    const page = await openOver(
+      browser,
+      "ai",
+      {
+        app: { phonePaired: true, started: true },
+        integrations: [memoryAi],
+        settings: { engine: "codex" },
+      },
+      async (args) => {
+        if (args[0] === "agent-service") {
+          return `${JSON.stringify([account])}\nexit: 0`;
+        }
+        if (args[0] === "ai" || args[0] === "sign-in") {
+          ran.push(args.join(" "));
+        }
+        if (args.join(" ") === "sign-in claude") {
+          await claude.promise;
+        }
+        return args[1] === "openrouter" && args[0] === "sign-in"
+          ? "error: Sample refusal.\nexit: 1"
+          : undefined;
+      }
+    );
+    try {
+      await page.locator("h2.q", { hasText: "AI accounts" }).waitFor();
+      await page.getByText("Memory and summaries").waitFor();
+      await page.locator('[data-ai="codex"]', { hasText: "In use" }).waitFor();
+      const signIn = page.locator("[data-agent-sign-in]");
+      await signIn.waitFor();
+      await captureOf(page, "windows-accounts-memory");
+
+      // DeepSeek still says what it covers first, and Cancel starts nothing.
+      await page.locator('[data-ai="openrouter"]').click();
+      await page
+        .getByRole("button", { exact: true, name: "Continue with DeepSeek" })
+        .waitFor();
+      expect(await page.locator("#go").textContent()).toBe("Done");
+      await page.locator("[data-ai-cancel-confirm]").click();
+      expect(ran).toEqual([]);
+
+      const both = page.locator('[data-ai="both"]');
+      expect(await both.isVisible()).toBe(false);
+      await page.getByText("More options").click();
+      await captureOf(page, "windows-accounts-more-options");
+      await both.click();
+      await until(() => ran.length === 2);
+      expect(ran).toEqual(["sign-in claude install", "sign-in claude"]);
+      // One sign-in at a time, and nothing to answer until it ends.
+      expect(
+        await page.locator(".tile[inert] [data-agent-sign-in]").count()
+      ).toBe(1);
+      expect(await page.locator("#go").isVisible()).toBe(false);
+      await captureOf(page, "windows-accounts-both-running");
+      claude.resolve();
+      await page
+        .locator(".steps li.bad", { hasText: "Sample refusal." })
+        .waitFor();
+      // Refused before the end: "Both" was never saved, so memory stays on ChatGPT.
+      expect(ran.at(-1)).toBe("sign-in openrouter");
+      expect(ran.some((line) => line.startsWith("ai "))).toBe(false);
+      expect(await page.locator(".tile[inert]").count()).toBe(0);
+      expect(await page.locator("#go").textContent()).toBe("Done");
+    } finally {
+      claude.resolve();
+      await page.close();
+    }
+  },
+  25_000
 );

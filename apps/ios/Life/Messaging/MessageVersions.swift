@@ -1,3 +1,4 @@
+import LifeMessaging
 import LifeWire
 import LifeUI
 import SwiftUI
@@ -7,9 +8,10 @@ import SwiftUI
 struct MessageVersionsSheet: View {
     let message: MessageRef
     @Environment(LifeStore.self) private var life
+    @Environment(MessagingStore.self) private var messaging
     @Environment(\.dismiss) private var dismiss
     private var answer: Result<MessageVersions, MCPError>? {
-        let read = life.messaging.versionReads[message.description]
+        let read = messaging.versionReads[message.description]
         if let value = read.value { return .success(value) }
         switch read.phase {
         case .unreachable: return .failure(.unreachable)
@@ -50,6 +52,7 @@ struct MessageVersionsSheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityElement(children: .combine)
+                .transition(Motion.replaces)
             }
         case .failure(let error):
             VStack(spacing: Metrics.Spacing.s) {
@@ -62,11 +65,11 @@ struct MessageVersionsSheet: View {
             }
             .frame(maxWidth: .infinity)
         case nil:
-            Spinner().frame(maxWidth: .infinity).padding(.vertical, Metrics.Spacing.xl)
+            PageLoading().padding(.vertical, Metrics.Spacing.xl)
         }
     }
 
     private func read() async {
-        _ = await life.messaging.versions(of: message)
+        _ = await messaging.versions(of: message)
     }
 }

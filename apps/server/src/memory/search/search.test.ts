@@ -18,9 +18,6 @@ import type { ModelAnalysisResult } from "../../records/model-analysis-result";
 import { SUMMARY_READ } from "../../records/model-analysis-result";
 import type { Observation } from "../../records/observation";
 import type { Unit } from "../../records/unit";
-import { readSpokenTurns } from "../../sources/voice-server/voice-server-conversations";
-import { apply } from "../../sources/voice-server/voice-server-feed";
-import { openStore, storeFiles } from "../../sources/voice-server/voice-store";
 import { buildIndex } from "../../test-data/build-index";
 import { countReads } from "../../test-data/read-counter";
 import { madeBy } from "../../test-data/record-fixtures";
@@ -29,6 +26,10 @@ import {
   pageFixture,
   turnFixture,
 } from "../../test-data/store-fixtures";
+import { voiceDbOf } from "../../test-data/voice-store-test-db";
+import { readSpokenTurns } from "../../voice-server/voice-server-conversations";
+import { apply } from "../../voice-server/voice-server-feed";
+import { openStore, storeFiles } from "../../voice-server/voice-store";
 import { readCorrections } from "../corrections/corrections";
 import type { Deletions } from "../corrections/deletions";
 import { cutOf, NO_DELETIONS } from "../corrections/deletions";
@@ -201,7 +202,7 @@ test("search survives an absent or broken voice store without creating or modify
     "embedQuery"
   ).mockResolvedValue({});
   const voice = spyOn(
-    await import("../../sources/voice-server/voice-server-search"),
+    await import("../../voice-server/voice-server-search"),
     "searchVoice"
   ).mockResolvedValue([
     {
@@ -260,7 +261,7 @@ test("a voice hit is shown under a ref that opens its moment, never a turn's num
       ],
     })
   );
-  store.db.close();
+  store.close();
   const listening = spyOn(
     await import("../units/sources"),
     "listening"
@@ -270,7 +271,7 @@ test("a voice hit is shown under a ref that opens its moment, never a turn's num
     "embedQuery"
   ).mockResolvedValue({});
   const voice = spyOn(
-    await import("../../sources/voice-server/voice-server-search"),
+    await import("../../voice-server/voice-server-search"),
     "searchVoice"
   ).mockResolvedValue([
     {
@@ -325,7 +326,7 @@ test("a summaries read that fails says so in the answer, never an answer silentl
   }
 });
 
-test("a search opens with his situation when it names no one, then others' lines on the episodes it shows", async () => {
+test("a search opens with the situation of who it names, then everyone's lines, his own too, on the episodes it shows", async () => {
   const [ep, other] = ["ep_00000000000a", "ep_00000000000b"];
   const ANA = "person:test-ana";
   const write = (
@@ -338,7 +339,7 @@ test("a search opens with his situation when it names no one, then others' lines
       madeBy: {
         engine: "claude",
         model: "m",
-        prompt: promptNameOf("memory-situation.v5"),
+        prompt: promptNameOf("memory-situation.v6"),
         run: "r",
       },
       parts,
@@ -357,30 +358,18 @@ test("a search opens with his situation when it names no one, then others' lines
   const header = `(Life's reading, written to Test as "you"):`;
   try {
     await expect(
-      readSituations(
-        "what bothers me lately",
-        live,
-        new Set([ep]),
-        true,
-        NO_EXTRA
-      )
+      readSituations("what bothers me lately", live, new Set([ep]), NO_EXTRA)
     ).resolves.toEqual([
-      `Test's situation ${header}`,
+      `Test's situation, on the episodes below ${header}`,
       `He argues with his father about the house. [${ep}]`,
       "",
       `Situation with Test Ana, on the episodes below ${header}`,
       `Ana helps with the house. [${ep}]`,
       "",
     ]);
-    // A search into given days is not about now: his own shows only where it cites what was found, like anyone's.
+    // His own shows only where it cites what was found, like anyone's.
     await expect(
-      readSituations(
-        "what bothers me lately",
-        live,
-        new Set([other]),
-        false,
-        NO_EXTRA
-      )
+      readSituations("what bothers me lately", live, new Set([other]), NO_EXTRA)
     ).resolves.toEqual([
       `Situation with Test Ana, on the episodes below ${header}`,
       `Ana moved flats. [${other}]`,
@@ -388,7 +377,7 @@ test("a search opens with his situation when it names no one, then others' lines
     ]);
     // A person named shows whole; his own then shows only where it cites what was found.
     await expect(
-      readSituations("how is test ana", live, new Set([ep]), true, NO_EXTRA)
+      readSituations("how is test ana", live, new Set([ep]), NO_EXTRA)
     ).resolves.toEqual([
       `Situation with Test Ana ${header}`,
       `Ana helps with the house. [${ep}]`,
@@ -407,7 +396,6 @@ test("a search opens with his situation when it names no one, then others' lines
         return live.filter((m) => cited.includes(m.id));
       },
       new Set([ep]),
-      true,
       NO_EXTRA
     );
     expect(asked).toEqual([[ep]]);
@@ -420,7 +408,7 @@ test("a search opens with his situation when it names no one, then others' lines
 test("search: a conversation summary is found by a word of it and listed with the ref that opens it", async () => {
   const at = "2026-10-14T10:00:00.000Z";
   const store = openStore();
-  store.db.run("update feed_state set refolding = 0 where id = 1");
+  voiceDbOf(store).run("update feed_state set refolding = 0 where id = 1");
   apply(
     store,
     pageFixture({
@@ -440,7 +428,7 @@ test("search: a conversation summary is found by a word of it and listed with th
   const keys = readSpokenTurns(store, new Map())
     .filter((t) => t.jobId === "job-search")
     .map(turnKey);
-  store.db.close();
+  store.close();
   const line = {
     at,
     madeBy: { ...madeBy, prompt: READS.conversation_summary.prompt },
@@ -493,8 +481,8 @@ test("search: a conversation summary is found by a word of it and listed with th
     rmSync(readReplyPath(at), { force: true });
     rmSync(INDEX, { force: true });
     const cleanup = openStore();
-    cleanup.db.run("delete from turns where job_id = 'job-search'");
-    cleanup.db.close();
+    voiceDbOf(cleanup).run("delete from turns where job_id = 'job-search'");
+    cleanup.close();
   }
 });
 

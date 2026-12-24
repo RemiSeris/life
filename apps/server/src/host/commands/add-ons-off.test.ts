@@ -95,7 +95,7 @@ it("addons-off-means-off: disabled CLI and step producers neither read sources n
   });
   // Situation made while histories was on: turning histories off hides the whole stored situation AND story cites.
   setSettings({ personal: { histories: { from: "2024-01" } } });
-  const promptWithHistories = promptNameOf("memory-situation.v5");
+  const promptWithHistories = promptNameOf("memory-situation.v6");
   writeJson(situationPath(REF), {
     built: "2026-11-05T00:00:00.000Z",
     inputs: "0123456789abcdef",
@@ -160,6 +160,7 @@ it("addons-off-means-off: disabled CLI and step producers neither read sources n
       await histories({
         commit: () => undefined,
         counts: { calls: 0, months: 0, people: 0, tokens: 0 },
+        readAt: new Date("2026-11-10T00:00:00.000Z"),
         today: "2026-11-10",
         work: [],
       })
@@ -231,7 +232,7 @@ it("hostObserverReaders search surfaces story-backed situation parts while histo
     madeBy: {
       engine: "claude",
       model: "m",
-      prompt: promptNameOf("memory-situation.v5"),
+      prompt: promptNameOf("memory-situation.v6"),
       run: "r",
     },
     parts: [
@@ -332,7 +333,7 @@ it("addons-off-again-core-unchanged: with every add-on off again, stored add-on 
     madeBy: {
       engine: "claude",
       model: "m",
-      prompt: promptNameOf("memory-situation.v5"),
+      prompt: promptNameOf("memory-situation.v6"),
       run: "r",
     },
     parts: [

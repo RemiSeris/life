@@ -1,6 +1,8 @@
 import type { Database } from "bun:sqlite";
 
+import { readCursor } from "../../agent-service-reads/agent-service-read";
 import { SPOKEN_KEY } from "../../agent-service-reads/thread-reads";
+import { clock } from "../../core/clock";
 import { requestedWorkSince } from "../../core/settings";
 import { runWrite, writing } from "./agent-service-writes";
 import { oweThreadPush } from "./thread-push-queue";
@@ -23,16 +25,56 @@ export function keepThreadEntryAct(
   });
 }
 
+/** Keeps where the speech of `thread_entry` `id`, sent under a wake, starts. */
+const writeSpeechStart = (db: Database, id: number, speechStart: string) =>
+  runWrite(db, "insert or replace into cursor (name, value) values (?, ?)", [
+    `thread_speech_start:${id}`,
+    speechStart,
+  ]);
+
+/** Marks his request in `thread_entry` `id` closed for good: he turned to something else, so its message waits for his Send. */
+export const markRequestClosed = (db: Database, id: number) =>
+  runWrite(db, "insert or replace into cursor (name, value) values (?, ?)", [
+    `thread_request_closed:${id}`,
+    "1",
+  ]);
+
+const FROM_NOTIFICATION = "thread_from_notification:";
+
+/** Marks his ask in `thread_entry` `id` as tapped in a notification: every ending of it owes his phone a push. */
+export const markFromNotification = (db: Database, id: number) =>
+  runWrite(db, "insert or replace into cursor (name, value) values (?, ?)", [
+    `${FROM_NOTIFICATION}${id}`,
+    "1",
+  ]);
+
+/** What `isRequestClosed` reads of `thread_entry` `id`: its closed mark, wake and ask key. */
+export const requestCloseOf = (db: Database, id: number) =>
+  db
+    .query<
+      { askKey: string | null; isMarked: number; wakeStart: string | null },
+      [number]
+    >(
+      "select ask_key as askKey, wake_start as wakeStart, closed.name is not null as isMarked from thread_entry left join cursor closed on closed.name = 'thread_request_closed:' || thread_entry.id where id = ?"
+    )
+    .get(id);
+
 /** Inserts a new `thread_entry` and its `thread_entry_file` rows in order. Returns the new entry id. */
 export function insertThreadEntryWithFiles(
   db: Database,
   e: {
     askedAt: string;
     files?: readonly { id: string; name: string; type: string }[];
+    isFromNotification?: boolean;
     key: string | null;
     screen: string | null;
     /** His tap on a "Hey Life" bubble's Send: its wake's start, optional captured audio start, and when he tapped (his phone's clock). */
-    wake?: { sentAt: string; speechStart?: string; start: string };
+    wake?: {
+      isClosed?: boolean;
+      sentAt: string;
+      speechStart?: string;
+      start: string;
+    };
     words: string;
   }
 ) {
@@ -51,10 +93,13 @@ export function insertThreadEntryWithFiles(
     ).lastInsertRowid
   );
   if (e.wake?.speechStart !== undefined) {
-    runWrite(db, "insert or replace into cursor (name, value) values (?, ?)", [
-      `thread_speech_start:${id}`,
-      e.wake.speechStart,
-    ]);
+    writeSpeechStart(db, id, e.wake.speechStart);
+  }
+  if (e.wake?.isClosed === true) {
+    markRequestClosed(db, id);
+  }
+  if (e.isFromNotification === true) {
+    markFromNotification(db, id);
   }
   for (const [position, f] of (e.files ?? []).entries()) {
     runWrite(
@@ -67,20 +112,25 @@ export function insertThreadEntryWithFiles(
 }
 
 /**
- * Inserts a deleted tombstone `thread_entry` for a cancelled "Hey Life" wake so neither a racing verified send nor a
- * later batch upload runs it, while keeping it invisible in the chat thread.
+ * Inserts a deleted tombstone `thread_entry` for a cancelled "Hey Life" wake, or for only what he said after a send of
+ * it (`speechStart`), so neither a racing verified send nor a later batch upload runs it, while keeping it invisible in
+ * the chat thread.
  */
 export function insertCancelledWakeEntry(
   db: Database,
-  e: { at: string; wakeStart: string }
+  e: { at: string; speechStart?: string; wakeStart: string }
 ) {
-  return Number(
+  const id = Number(
     runWrite(
       db,
       "insert into thread_entry (ask_key, asked_at, words, screen, wake_start, wake_sent_at, deleted_at) values (null, ?, '', null, ?, ?, ?)",
       [e.at, e.wakeStart, e.at, e.at]
     ).lastInsertRowid
   );
+  if (e.speechStart !== undefined) {
+    writeSpeechStart(db, id, e.speechStart);
+  }
+  return id;
 }
 
 /** The `ask_key` of a live (non-deleted) `thread_entry`, or null. */
@@ -110,6 +160,46 @@ export function insertLateReplyEntry(
   return r.changes > 0 ? Number(r.lastInsertRowid) : null;
 }
 
+/** Inserts a `thread_entry` of Life's own that answers no words of his (`words` and `follows` null), on a message and its matter (`noticesOf`). Returns its id. */
+export const insertNoticeEntry = (
+  db: Database,
+  e: { answer: string; at: string; refs: [message: string, matter: string] }
+) =>
+  Number(
+    runWrite(
+      db,
+      "insert into thread_entry (asked_at, answer, refs, answered_at) values (?1, ?2, ?3, ?1)",
+      [e.at, e.answer, JSON.stringify(e.refs)]
+    ).lastInsertRowid
+  );
+
+/** Inserts Life's first message as the thread entry it is (`kind`; `words` and `follows` null), on the records it names. */
+export const insertFirstMessageEntry = (
+  db: Database,
+  e: { answer: string; at: string; refs: readonly string[] }
+) =>
+  runWrite(
+    db,
+    "insert into thread_entry (asked_at, answer, refs, answered_at, kind) values (?1, ?2, ?3, ?1, 'first_message')",
+    [e.at, e.answer, JSON.stringify(e.refs)]
+  );
+
+/**
+ * Inserts what Life tells him now as a thread entry (`kind` `told_now`; `words` and `follows` null). `key` names each
+ * record at the state it was told (`told:<ref>:<digest>+…`), so none is told twice at one state. Returns the entry's id.
+ */
+export const insertToldNowEntry = (
+  db: Database,
+  e: { answer: string; at: string; key: string; refs: readonly string[] }
+) =>
+  Number(
+    runWrite(
+      db,
+      "insert into thread_entry (ask_key, asked_at, answer, refs, answered_at, kind) values (?1, ?2, ?3, ?4, ?2, 'told_now')",
+      [e.key, e.at, e.answer, JSON.stringify(e.refs)]
+    ).lastInsertRowid
+  );
+
 /** Links `thread_entry` `entryId` to running turn `turnId`. */
 export const linkThreadEntryTurn = (
   db: Database,
@@ -129,7 +219,10 @@ export const unlinkThreadEntryTurn = (db: Database, entryId: number) =>
     [entryId]
   );
 
-/** Writes an answer or error outcome onto non-deleted `thread_entry` `entryId` and clears any live progress. */
+/**
+ * Writes an answer or error outcome onto non-deleted `thread_entry` `entryId` and clears any live progress. An ask from
+ * a notification ends on any error, never left open for a retry: nobody is there to see it.
+ */
 export function recordThreadEntryOutcome(
   db: Database,
   entryId: number,
@@ -141,6 +234,10 @@ export function recordThreadEntryOutcome(
     runWrite(db, "delete from cursor where name = ?", [
       `thread_progress:${entryId}`,
     ]);
+    const isFromNotification =
+      readCursor(db, `${FROM_NOTIFICATION}${entryId}`) !== null;
+    const answeredAt =
+      outcome.answeredAt ?? (isFromNotification ? clock().toISOString() : null);
     const row = db
       .query<
         { key: string | null; wakeStart: string | null },
@@ -152,24 +249,38 @@ export function recordThreadEntryOutcome(
         "answer" in outcome ? outcome.answer : null,
         "answer" in outcome ? JSON.stringify(outcome.refs) : "[]",
         "error" in outcome ? outcome.error : null,
-        outcome.answeredAt,
+        answeredAt,
         entryId
       );
-    // A spoken ask, or a wake's live words his tap sent: its Live Activity and his phone hear how it ended.
+    // A spoken ask, a wake's live words his tap sent, or a tap in a notification: his phone hears how it ended.
     if (
-      outcome.answeredAt !== null &&
-      (SPOKEN_KEY.test(row?.key ?? "") ||
-        (row?.wakeStart !== null && row?.wakeStart !== undefined))
+      row &&
+      answeredAt !== null &&
+      (isFromNotification ||
+        SPOKEN_KEY.test(row.key ?? "") ||
+        row.wakeStart !== null)
     ) {
       oweThreadPush(
         db,
         "answer" in outcome ? "thread.answered" : "thread.failed",
         entryId,
-        new Date(outcome.answeredAt)
+        new Date(answeredAt)
       );
     }
   });
 }
+
+/** Holds `refs` on open entry `entryId` while its answer streams, so his phone can fetch a picture at once; settling replaces them. */
+export const holdThreadEntryRefs = (
+  db: Database,
+  entryId: number,
+  refs: readonly string[]
+) =>
+  runWrite(
+    db,
+    "update thread_entry set refs = (select json_group_array(value) from (select value from json_each(thread_entry.refs) union select value from json_each(?))) where id = ? and deleted_at is null and answered_at is null",
+    [JSON.stringify(refs), entryId]
+  );
 
 /** Ends each ask linked to ended turn `turn` that got no outcome with `error`, so a turn and its asks never part: their ids. */
 export const endUnansweredEntriesOfTurn = (
@@ -187,6 +298,22 @@ export const endUnansweredEntriesOfTurn = (
     recordThreadEntryOutcome(db, id, { answeredAt: at, error });
   }
   return open.map(({ id }) => id);
+};
+
+/** Ends each ask from a notification still waiting with `error`: at a start, once the cut turns ended theirs, nothing else will. */
+export const endWaitingNotificationAsks = (
+  db: Database,
+  error: string,
+  at: string
+): void => {
+  const waiting = db
+    .query<{ id: number }, [string]>(
+      "select e.id from cursor c join thread_entry e on e.id = cast(substr(c.name, length(?1) + 1) as integer) where c.name glob ?1 || '*' and e.answered_at is null and e.deleted_at is null order by e.id"
+    )
+    .all(FROM_NOTIFICATION);
+  for (const { id } of waiting) {
+    recordThreadEntryOutcome(db, id, { answeredAt: at, error });
+  }
 };
 
 /** Stores the latest grounded tool step for an active thread entry so notification reads show real progress. */
@@ -252,7 +379,7 @@ export function blankThreadEntries(
     }
     return ids.reduce((n, id) => {
       clearProgress.run(`thread_progress:${id}`);
-      clearProgress.run(`thread_speech_start:${id}`);
+      // `thread_speech_start` stays, like `wake_start`: without it a deleted follow-up reads as its wake cancelled.
       question.run(id);
       unowe.run(`work:${id}`);
       unname.run(id);
@@ -316,7 +443,7 @@ export const latestRootThreadEntryOf = (db: Database) =>
       },
       []
     >(
-      "select id, turn_id, answered_at, deleted_at from thread_entry where follows is null order by id desc limit 1"
+      "select id, turn_id, answered_at, deleted_at from thread_entry where follows is null and kind is null order by id desc limit 1"
     )
     .get();
 
@@ -329,11 +456,12 @@ export const tappedWakeEntriesSinceOf = (db: Database, sinceIso: string) =>
         id: number;
         isCancelled: number;
         sentAt: string | null;
+        speechStart: string | null;
         wakeStart: string;
       },
       [string]
     >(
-      "select id, wake_start as wakeStart, wake_sent_at as sentAt, asked_at as askedAt, (deleted_at is not null and words = '') as isCancelled from thread_entry where wake_start is not null and asked_at >= ? order by isCancelled desc, id desc"
+      "select id, wake_start as wakeStart, wake_sent_at as sentAt, speech.value as speechStart, asked_at as askedAt, (deleted_at is not null and words = '') as isCancelled from thread_entry left join cursor speech on speech.name = 'thread_speech_start:' || thread_entry.id where wake_start is not null and asked_at >= ? order by isCancelled desc, id desc"
     )
     .all(sinceIso);
 
@@ -345,43 +473,45 @@ export const threadEntriesAskedBetweenOf = (
 ) =>
   db
     .query<
-      { askKey: string | null; id: number; wakeStart: string | null },
+      {
+        askKey: string | null;
+        askedAt: string;
+        id: number;
+        isCancelled: number;
+        sentAt: string | null;
+        speechStart: string | null;
+        wakeStart: string | null;
+      },
       [string, string]
     >(
-      "select id, ask_key as askKey, wake_start as wakeStart from thread_entry where asked_at >= ? and asked_at <= ?"
+      "select id, ask_key as askKey, asked_at as askedAt, wake_start as wakeStart, wake_sent_at as sentAt, speech.value as speechStart, (deleted_at is not null and words = '') as isCancelled from thread_entry left join cursor speech on speech.name = 'thread_speech_start:' || thread_entry.id where asked_at >= ? and asked_at <= ?"
     )
     .all(fromIso, toIso);
 
-/** Non-deleted `thread_entry` row for Hey Life Live Activity state, or null when absent/deleted. */
-export const heyLifeThreadEntryOf = (db: Database, id: number) =>
+/** What an ask's Live Activity reads of its entry `id` (not deleted). */
+export const liveActivityThreadEntryOf = (db: Database, id: number) =>
   db
     .query<
       {
         answer: string | null;
-        ask_key: string | null;
+        answered_at: string | null;
         asked_at: string;
         error: string | null;
         id: number;
-        wake_start: string | null;
+        refs: string;
+        turn_id: number | null;
         words: string | null;
       },
       [number]
     >(
-      "select id, ask_key, asked_at, words, answer, error, wake_start from thread_entry where id = ? and deleted_at is null"
+      "select id, asked_at, words, answer, answered_at, error, refs, turn_id from thread_entry where id = ? and deleted_at is null"
     )
     .get(id);
 
-/** Newer non-deleted root `thread_entry` rows after `id` (within `sinceIso`), to prevent an older entry from pushing over a newer continuation. */
-export const newerRootThreadEntriesAfterOf = (
-  db: Database,
-  id: number,
-  sinceIso: string
-) =>
+/** The stored rows of the live activities: the cursors named from `prefix` on. */
+export const liveActivityRowsOf = (db: Database, prefix: string) =>
   db
-    .query<
-      { askKey: string | null; id: number; wakeStart: string | null },
-      [number, string]
-    >(
-      "select id, ask_key as askKey, wake_start as wakeStart from thread_entry where id > ? and follows is null and deleted_at is null and asked_at >= ? order by id"
+    .query<{ name: string; value: string }, [string]>(
+      "select name, value from cursor where name glob ?1 || '*' order by name"
     )
-    .all(id, sinceIso);
+    .all(prefix);

@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import { notDone } from "../../../core/refused";
 import { changeFeed } from "../../../memory/reads/changes";
 import { readSystemResourceSamples, runs } from "../../../memory/runs/run-log";
 import { MAX_PAGE } from "../../../memory/store/page-cursor";
@@ -7,7 +8,11 @@ import { isoDateTime } from "../../../records/fields";
 import { readActionLog } from "../../agents/action-log";
 import { integrationsNow } from "../../integrations/integrations";
 import { readHeyLifeReadiness } from "../../status/hey-life-readiness";
-import { lifeStatus } from "../../status/life";
+import {
+  HeyLifeLines,
+  readHeyLifeRequestEnd,
+} from "../../status/hey-life-request-end";
+import { readStatusAnswer } from "../../status/life";
 import { connectorTool } from "../mcp-tool";
 
 const optionalFilter = z.string().optional();
@@ -15,7 +20,8 @@ const optionalFilter = z.string().optional();
 // The connector's reads of Life itself: its status, its runs and memory changes, what it did on his word
 // (`read_action_log`, `host/agents/action-log.ts`, each act with the words of his that allowed it), and the design catalog;
 // and, his token only, his Mac's setup (`read_integrations`, `host/integrations/integrations.ts`, the same read Life.app's menu and
-// setup and `bun life bridge` use) and what loads it (`read_system_resource_samples`). Nothing stored.
+// setup and `bun life bridge` use) and what loads it (`read_system_resource_samples`); and, for his phone alone, where a
+// "Hey Life" request ends (`read_hey_life_request_end`). Nothing stored.
 
 const page = {
   cursor: optionalFilter.describe(
@@ -27,10 +33,17 @@ const page = {
 export const LIFE_STATUS_TOOLS = [
   connectorTool({
     access: "read",
-    input: z.object({}),
+    input: z.object({
+      full: z
+        .boolean()
+        .optional()
+        .describe(
+          "Also each job's record, with earlier failures, and each run's steps"
+        ),
+    }),
     name: "read_life_status",
-    run: () => lifeStatus(),
-    says: "When something seems missing or stale: is Life working, how fresh is its memory, what runs next (JSON). Capture, extraction, consolidation and the index are separate clocks; a missing record is `unknown`.",
+    run: ({ full }) => readStatusAnswer(full),
+    says: "When something seems missing or stale: is Life working, how fresh is its memory, what runs next (JSON). Capture, extraction, consolidation and the index are separate clocks; a missing record is `unknown`. `jobs` names those running, stuck or failing (`needLook`), off, or never recorded (`unknown`), and counts in `ok` those whose last run succeeded; `full` adds earlier failures and every step.",
     surfaces: ["connector", "reads"],
   }),
   connectorTool({
@@ -93,7 +106,7 @@ export const LIFE_STATUS_TOOLS = [
       "What he can turn on and where each stands, for setup and onboarding (JSON array): group, name, privacy, requirements, `state`, `why`, and AI `howFarBack` choices.",
       [
         "What he can turn on and where each stands, for his app's setup and onboarding (JSON array): `id` (`ai`, `voice`, `pendant`, `source:<name>`, `network:<name>`), `group` (`ai`, `voice`, `sources`, `messaging`, `phone`), `name`, `icon` (an asset name both apps ship), `value` (`ask` and `answer`: one example), `privacy` (what leaves the computer, to whom, how to turn it off), `requirements` in the order he meets them, each with `done` (`permission` `check`;",
-        "`sign_in` `with`; `key` `name`, `opens` the page where it is made; `credits` `with`; `install` `what`; `device` `what`), `state` (`off`, `waiting_on_user`, `connecting`, `working`, `broken`) and `why` (plain words, for waiting_on_user and broken); a source's `holds` (what it holds, as one line) and `backfill` (how far its backfill reads, or that its import is paused); the AI's `howFarBack` (`choices`, each a `from` day, a `label`, its `tokens`, `hours` and `usd` when billed,",
+        "`sign_in` `with`; `key` `name`, `opens` the page where it is made; `credits` `with`, `isUnread` when the balance couldn’t be read; `install` `what`; `device` `what`), `state` (`off`, `waiting_on_user`, `connecting`, `working`, `broken`) and `why` (plain words, for waiting_on_user and broken); a source's `holds` (what it holds, as one line) and `backfill` (how far its backfill reads, or that its import is paused); the AI's `howFarBack` (`choices`, each a `from` day, a `label`, its `tokens`, `hours` and `usd` when billed, none while a source just turned on is still counted,",
         "and the `picked` day, written with `change_setting`'s `backfillFrom`).",
       ].join(" "),
     ],
@@ -106,8 +119,31 @@ export const LIFE_STATUS_TOOLS = [
     name: "read_hey_life_readiness",
     run: () => readHeyLifeReadiness(),
     says: [
-      "Hey Life readiness and missed wake turns for his phone (JSON): 7-day wake counts, provider times, voice reachability, and 30-day refs.",
+      "Hey Life readiness and missed wake turns for his phone (JSON): 7-day wake counts, provider times, voice reachability, 30-day refs.",
       "Hey Life readiness for his phone, local and deterministic (JSON): `observedAt`; `wakes` (`verified`, `refusedForVoice`, `windowDays` 7, deduplicated by wake start); `provider` (`lastAnswerAt`, `lastFailureAt` from main-session run ends); `voiceServerReachable`; and `missedWakeTurns` (`{jobId, turnIndex, at}[]` over 30 days, continuations and superseded ends dropped, no words).",
+    ],
+    surfaces: ["connector"],
+  }),
+  connectorTool({
+    access: "read",
+    input: z.strictObject({
+      lines: HeyLifeLines.describe(
+        "The live words since the wake, oldest first, one line a stretch"
+      ),
+    }),
+    isHisOnly: true,
+    name: "read_hey_life_request_end",
+    run: async ({ lines }, caller) => {
+      if (caller.isHisPhone !== true) {
+        throw notDone(
+          "only his phone's Life app may ask where a request ends."
+        );
+      }
+      return await readHeyLifeRequestEnd(lines);
+    },
+    says: [
+      'Where a "Hey Life" request ends, for his phone while it listens (JSON).',
+      'Where a "Hey Life" request ends, for his phone while it listens (JSON): `last`, the number of the last of `lines` (from 1) still said to Life, or null for no answer (a failure, a limit, over 3 seconds). One call of his provider\'s fastest model, shown the lines alone; nothing is kept.',
     ],
     surfaces: ["connector"],
   }),

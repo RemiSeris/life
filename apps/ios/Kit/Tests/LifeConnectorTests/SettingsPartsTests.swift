@@ -86,13 +86,15 @@ import Wire
     #expect(view.effectChoices(selected: last, shown: 10).shown == effects.count + 1)
 }
 
-/// How Life handles a matter or chat: its own lines, then the broader lines still deciding that reach it.
+/// How Life handles a matter or chat: its own lines, then the broader lines still deciding that reach it, never the
+/// general ones, which would repeat on every page.
 @Test func howLifeHandlesASubjectListsItsOwnLinesThenTheBroaderOnes() throws {
     let view = try InstructionsView.parsed(wireText("life/read_instructions.json"))
     let person = try #require(view.groups.flatMap(\.lines).first { !$0.isAll })
     let chat = view.handling(own: ["channel:k1"], reaching: [person.subject])
     #expect(chat.own.isEmpty)
-    #expect(chat.broader.contains(person) && chat.broader.contains { $0.isAll })
+    #expect(chat.broader == [person])
+    #expect(view.groups.flatMap(\.lines).contains { $0.isAll })
     #expect(view.handling(own: [person.subject], reaching: []).own == [person])
 }
 
@@ -102,6 +104,30 @@ import Wire
         #"{"id":"i9","scope":"the shop's supplier orders","label":"x","text":"Draft, never send","said":"t","at":"2026-11-18T10:00:00Z"}"#
     let words = try JSONDecoder.wire.decode(Instruction.self, from: Data(json.utf8))
     #expect(words.isAll && words.subject == "all" && words.from == "the shop's supplier orders")
+}
+
+/// A rule added on someone's page carries no effect: it is still theirs, by the page it was added on.
+@Test func aRuleAddedOnAPageIsAboutThatPage() throws {
+    let json =
+        #"{"id":"i9","scope":"person:test-ana","label":"x","text":"Write in French","said":"t","at":"2026-11-18T10:00:00Z"}"#
+    let words = try JSONDecoder.wire.decode(Instruction.self, from: Data(json.utf8))
+    #expect(words.subject == "person:test-ana" && !words.isAll)
+}
+
+/// "Applies now" is said only of a control in force and "Ended" only past its end; words alone say neither.
+@Test func aLineSaysItAppliesOnlyWhereLifeKnows() throws {
+    func standing(_ more: String) throws -> String? {
+        let json =
+            #"{"id":"i9","scope":"all","label":"x","text":"t","said":"t","at":"2026-11-18T10:00:00Z"\#(more)}"#
+        return try JSONDecoder.wire.decode(Instruction.self, from: Data(json.utf8))
+            .standing(at: Date(timeIntervalSince1970: 1_800_000_000))
+    }
+    #expect(try standing(#","understood":"Quiet from goblin until castle.""#) == nil)
+    #expect(try standing(#","about":"all","effect":"quiet","deciding":true"#) == "Applies now")
+    #expect(try standing(#","about":"all","effect":"quiet","deciding":false"#) == nil)
+    #expect(try standing(#","about":"all","effect":"quiet""#) == nil)
+    let ended = Date(timeIntervalSince1970: 1_795_082_400).formatted(.dateTime.day().month())
+    #expect(try standing(#","until":"2026-11-19T10:00:00Z""#) == "Ended \(ended)")
 }
 
 /// A broader line says where it comes from: Everything, its scope's name, a network by name, else "that chat".

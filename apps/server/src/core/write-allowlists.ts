@@ -23,20 +23,23 @@ export const OWNER_WRITES: Record<string, true | readonly string[]> = {
   agents: ["change"],
   ai: true,
   ask: true,
-  backup: ["start"],
+  // `unsaved-key` prints his recovery key: setup alone shows it.
+  backup: ["start", "unsaved-key", "key-saved"],
   bridge: ["add", "link", "remove"],
   "change-directory-entry": true,
   "chat-marks": true,
   "chat-sync": ["join-proof", "double-puppet"],
-  connect: true,
+  "computer-screen": ["ask"],
   "connect-google": true,
   design: ["set", "reset-all", "undo"],
   "imessage-automation": ["off", "check"],
   init: true,
   instructions: ["add", "replace", "end", "delete", "convert-v2"],
+  memory: ["answer-request-for-owner", "correct", "delete"],
   // Pairing, including listing grants, belongs to the owner; registered agents use their existing door.
   pair: true,
   settings: [
+    "choose",
     "set",
     "reset",
     "mac-step",
@@ -46,7 +49,8 @@ export const OWNER_WRITES: Record<string, true | readonly string[]> = {
   ],
   "setup-languages": true,
   "sign-in": true,
-  voice: ["key", "sign-in-chatgpt"],
+  // Whose voice Life obeys is his to say: an agent could save anyone's as his.
+  voice: ["owner-confirm"],
   "web-address": ["pick", "change", "own-domain"],
 };
 
@@ -60,6 +64,7 @@ export const CONNECTOR_WRITES = [
   "answer_request_for_owner",
   "ask_life",
   "remove_or_restore_life_appointment",
+  "change_ai_account",
   "change_local_chat_state",
   "change_design",
   "change_directory_entry",

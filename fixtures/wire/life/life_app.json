@@ -11,14 +11,17 @@
     },
     "at": "2026-11-18T10:00:00.000Z",
     "memory": {
+      "engine": "claude",
       "provider": "Claude",
       "status": "Remaining allowance unknown"
     }
   },
+  "backupKeyUnsaved": false,
   "connectorAddress": "https://life.example.test/mcp",
   "fullDiskAccess": true,
   "gatewayCommand": ["gateway"],
   "gatewayFingerprint": "11da94e23ce5f7794de5ef91eceaf71de30523e1ffb0a698b63f5092063e047e",
+  "importRunning": false,
   "nightlyCommand": ["memory", "nightly"],
   "nightlyEveryMinutes": 30,
   "openAtLogin": true,
@@ -85,7 +88,14 @@
       }
     ],
     "farAnswers": ["Read 3 months", "Read the last year", "Read everything"],
-    "firstRunPages": ["computer", "full_disk_access", "you", "ai", "pair"],
+    "firstRunPages": [
+      "computer",
+      "full_disk_access",
+      "computer_screen",
+      "you",
+      "ai",
+      "pair"
+    ],
     "languages": [
       {
         "code": "en",
@@ -119,18 +129,212 @@
         "name": "Other"
       }
     ],
+    "messaging": {
+      "lead": "Choose the apps you use. If an app signs you out later, you can reconnect it in Life on your phone.",
+      "methods": {
+        "instagram": "Signs in through a private window on this {computer}, with your password or a code.",
+        "line": "Sign in with your LINE email, password, and phone PIN.",
+        "linkedin": "Signs in through a private window on this {computer}, with your password or a code.",
+        "messenger": "Signs in through a private window on this {computer}, with your password or a code.",
+        "other": "Connects locally through a bridge on this {computer}.",
+        "telegram": "Scan a QR code with Telegram on your phone, or link with your phone number.",
+        "whatsapp": "Scan a QR code with WhatsApp on your phone, or link with your phone number."
+      },
+      "restartAgain": "{app} hasn’t started yet. Life keeps trying, so you can leave this page open.",
+      "restartFailed": "Life couldn’t restart {app}. Try again.",
+      "signIn": {
+        "anotherWay": "Try another way",
+        "byPhone": "Use phone number instead",
+        "cancel": "Cancel",
+        "cancelled": "Setup cancelled. You can try again whenever you’re ready.",
+        "close": "Close",
+        "connected": "{app} connected.",
+        "copyCode": "Copy code",
+        "elapsed": "Elapsed {time}. Cancelling stops setup cleanly.",
+        "finishLater": "Finish later",
+        "firstTime": "First, Life installs Python and a private messaging server on this {computer}. Then it requests sign-in. This can take several minutes.",
+        "installed": "Server installed. Waiting for the sign-in instructions…",
+        "needsUpdate": "This sign-in step needs a newer Life app. Update Life, then try again.",
+        "next": "Continue",
+        "notAnswering": "Life isn't answering on this {computer} right now.",
+        "open": "Open {site}",
+        "scan": {
+          "telegram": "Open Telegram on your phone → Settings → Devices → Link Desktop Device, then scan this code.",
+          "whatsapp": "Open WhatsApp on your phone → Settings → Linked Devices → Link a Device, then scan this code."
+        },
+        "sending": "Signing in…",
+        "settingUp": "Setting up {app}…",
+        "stages": [
+          {
+            "id": "installing_python",
+            "words": "Installing private Python runtime…"
+          },
+          {
+            "id": "installing_server",
+            "words": "Downloading private messaging server…"
+          },
+          {
+            "id": "configuring",
+            "words": "Configuring messaging bridge…"
+          },
+          {
+            "id": "starting_server",
+            "words": "Starting local messaging server…"
+          },
+          {
+            "id": "waiting_bridge",
+            "words": "Waiting for the bridge to answer…"
+          },
+          {
+            "id": "starting_login",
+            "words": "Requesting sign-in instructions…"
+          }
+        ],
+        "title": "Connect {app}",
+        "tryAgain": "Try again",
+        "unreadable": "Life's sign-in response couldn't be read.",
+        "waiting": "Waiting for you in {app}…",
+        "window": {
+          "lead": "Life opened a private window for {app}. Use your password, or a code sent to your phone. It closes by itself once you’re in.",
+          "title": "Use the window that opened to sign in"
+        }
+      },
+      "states": {
+        "connect": "Connect",
+        "connecting": "Connecting",
+        "ready": "Ready",
+        "restart": "Retry",
+        "restarting": "Retrying…",
+        "signBackIn": "Sign back in"
+      },
+      "title": "Any messaging apps?"
+    },
     "outsidePages": [
       "address",
       "agents",
       "ai",
       "backup",
+      "computer_screen",
       "langs",
       "messaging",
       "pair",
       "power",
       "sources",
-      "unlock"
-    ]
+      "unlock",
+      "voice"
+    ],
+    "teachVoice": {
+      "confirm": {
+        "heard": "Heard just now by your pendant",
+        "lead": "Play it, then tell Life.",
+        "no": "Not me",
+        "play": "Play",
+        "title": "Is this you?",
+        "yes": "That’s me"
+      },
+      "known": {
+        "answer": "Done",
+        "label": "Your voice",
+        "lead": "Say “Hey Life” to your pendant and ask anything.",
+        "title": "Life knows your voice",
+        "value": "Saved on this {computer}"
+      },
+      "listen": {
+        "again": "Listening again…",
+        "hint": "Read this aloud, near your pendant, on your own",
+        "lead": "So “Hey Life” answers you and nobody else.",
+        "skip": "Skip for now",
+        "title": "Teach Life your voice",
+        "wait": "It can take a minute to reach this {computer}.",
+        "waiting": "Listening for it…"
+      },
+      "notices": {
+        "answered": {
+          "isListening": true,
+          "lead": "Read the sentence again.",
+          "title": "You already answered for that one"
+        },
+        "down": {
+          "isListening": false,
+          "lead": "Life starts it by itself. If it takes more than a few minutes, quit Life and open it again.",
+          "title": "Voice isn’t running yet"
+        },
+        "downloading": {
+          "isListening": false,
+          "lead": "{line}",
+          "title": "Getting ready to recognize you"
+        },
+        "failed": {
+          "button": "Set up voice",
+          "isListening": false,
+          "lead": "{line} Open voice setup to try again.",
+          "title": "Life can’t recognize voices yet"
+        },
+        "identity_unavailable": {
+          "isListening": true,
+          "lead": "Wait a minute, then read the sentence again.",
+          "title": "Life couldn’t check that one"
+        },
+        "media": {
+          "isListening": true,
+          "lead": "Turn off the TV or the music, then read the sentence again.",
+          "title": "Something else was playing"
+        },
+        "model_unavailable": {
+          "isListening": true,
+          "lead": "Wait a minute, then read the sentence again.",
+          "title": "Life couldn’t check that one"
+        },
+        "no_audio": {
+          "isListening": true,
+          "lead": "Read the sentence again.",
+          "title": "That recording can’t be played"
+        },
+        "not_set_up": {
+          "button": "Set up voice",
+          "isListening": false,
+          "lead": "Choose how Life transcribes your pendant, then teach it your voice.",
+          "title": "Set up voice transcription first"
+        },
+        "nothing": {
+          "isListening": true,
+          "lead": "Check that your pendant is on, not paused, and connected to your phone, then read the sentence again.",
+          "title": "Nothing has arrived yet"
+        },
+        "off": {
+          "isListening": false,
+          "lead": "Turn on Speaker recognition in Life’s settings on your phone.",
+          "title": "Speaker recognition is off"
+        },
+        "overlap": {
+          "isListening": true,
+          "lead": "Read the sentence again when nobody else is talking.",
+          "title": "Someone else was talking"
+        },
+        "quiet": {
+          "isListening": true,
+          "lead": "If you paused your pendant, resume it. Then read the sentence again.",
+          "title": "Life wasn’t listening then"
+        },
+        "someone_else": {
+          "isListening": true,
+          "lead": "Read the sentence again, on your own.",
+          "title": "That sounded like someone else"
+        },
+        "too_short": {
+          "isListening": true,
+          "lead": "Read the whole sentence, without a pause.",
+          "title": "That one was too short"
+        },
+        "unread": {
+          "isListening": true,
+          "lead": "Trying again.",
+          "title": "Life couldn’t check"
+        }
+      },
+      "notSaved": "Life couldn’t save that. Try again.",
+      "sentence": "Today I’m teaching Life my voice, so it knows when I’m the one asking. It can ignore the radio, the neighbours and everyone else in the room."
+    }
   },
   "started": true,
   "status": {

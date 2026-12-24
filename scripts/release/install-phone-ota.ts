@@ -15,7 +15,7 @@ import {
   plistOf,
   stopJob,
 } from "@life/server/src/host/platform/launchd-mac";
-import { VOICE_URL } from "@life/server/src/sources/voice-server/voice-server-call";
+import { VOICE_URL } from "@life/server/src/voice-server/voice-server-call";
 
 import project from "../../apps/ios/project.yml";
 import { inHeavyLane } from "../gates/heavy-lane";
@@ -47,7 +47,7 @@ import {
 //   bun run install:phone --delivery ota [--notes "what changed"] [--port 8445] [--debug] [--refresh-profile] [--no-serve]
 //     [--compile-on github]
 // Builds the full Life app (Bluetooth, Watch, Widgets, notification extensions) in Release by default.
-// `--compile-on github` compiles there and signs here, or compiles here when GitHub fails or takes over 35 minutes.
+// `--compile-on github` compiles there and signs here, or compiles here when GitHub fails or gives no Mac within 15 minutes.
 // Signs with ota-signing.ts and serves the page, manifest.plist and .ipa from a standing folder outside any worktree.
 
 const ROOT = join(import.meta.dir, "../..");
@@ -96,6 +96,12 @@ export function otaTargetsOf(baseBundleId: string): OtaTargetSpec[] {
       entitlements: "NotificationContent/NotificationContent.entitlements",
       name: "Life Notification Content",
       profileName: "Life Notification Content AdHoc",
+    },
+    {
+      bundleId: `${baseBundleId}.share`,
+      entitlements: "Share/Share.entitlements",
+      name: "Life Share",
+      profileName: "Life Share AdHoc",
     },
     {
       bundleId: `${baseBundleId}.watchkitapp`,

@@ -3,10 +3,10 @@ import { expect, spyOn, test } from "bun:test";
 import { DAY, HOUR, MIN } from "../../core/clock";
 import { WINDOWS } from "../../core/platform";
 import { voiceServer } from "../../test-data/store-fixtures";
+import { crashCard } from "../health/crash-card";
 import { quietestAt, toneOf } from "../integrations/integration-health";
 import { alertKeyOf, redCards } from "../outputs/report";
-import * as macAccess from "../setup/mac-access";
-import { crashCard } from "./crash-card";
+import * as macAccess from "../platform/mac-access";
 import { snapshot } from "./snapshot";
 
 // The regression case names this file: the rule now lives in `integration-health.ts`, the card that shows it here.
@@ -87,17 +87,27 @@ test(
   "a phone silent 12 h is red, so the tick mails it: its app or its way to lifelog is down, not him quiet",
   async () => {
     const knownAt = new Date(Date.now() - 13 * HOUR).toISOString();
+    let phoneHeartbeats = [{ observedAt: knownAt }];
     const server = voiceServer({
-      "/status/live": () => ({ pendant: { knownAt, recording: "recording" } }),
+      "/status/live": () => ({
+        pendant: { knownAt, recording: "recording" },
+        phoneHeartbeats,
+      }),
     });
     // Past the snapshot's cache of the voice server's status, which earlier tests filled.
-    const later = performance.now() + DAY;
-    const timer = spyOn(performance, "now").mockReturnValue(later);
+    let later = performance.now() + DAY;
+    const timer = spyOn(performance, "now").mockImplementation(() => later);
+    const word = async () =>
+      redCards(await snapshot()).find((c) => c.id === "pendant")?.word;
     try {
-      const red = redCards(await snapshot());
-      expect(red.find((c) => c.id === "pendant")?.word).toBe(
-        "phone not reporting"
-      );
+      expect(await word()).toBe("phone not reporting");
+      // Regression case: phone-heartbeats-hide-each-other. The phone that has the Pendant is off, another reports.
+      phoneHeartbeats = [
+        { observedAt: new Date(Date.now() - MIN).toISOString() },
+        { observedAt: knownAt },
+      ];
+      later += MIN;
+      expect(await word()).not.toBe("phone not reporting");
     } finally {
       timer.mockRestore();
       server.close();

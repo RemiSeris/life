@@ -18,6 +18,19 @@ public struct AIReadiness: Equatable, Sendable {
         self.memory = memory
         self.agents = agents
     }
+
+    /// Whether memory or agents need something done before they work.
+    public var isProblem: Bool {
+        for status in [memory, agents] { if case .notReady = status { return true } }
+        return false
+    }
+}
+
+/// What an AI card says beside its name: what a tap does, or where that account stands.
+public enum AICardStatus: String, Sendable {
+    case inUse = "In use"
+    case setUp = "Set up"
+    case settingUp = "Setting up"
 }
 
 /// Step 3, how Life thinks: his pick, the command it starts with and the flow's lines. Its state lives on `Setup`
@@ -27,10 +40,40 @@ extension Setup {
         guard !isAIBusy, agentSignIn == nil else { return nil }
         if confirmingDeepSeek { return "Continue with DeepSeek" }
         if flows["ai"]?.done == true { return "Continue" }
-        if supervisor.info?.started == true, flows["ai"] == nil, aiIntegration?.state == .working {
+        if supervisor.info?.started == true, flows["ai"] == nil || flows["ai"]?.failed == true, isSavedAIWorking {
             return "Continue"
         }
         return nil
+    }
+
+    /// The new pick isn't saved, and the AI before it is still the one Life uses.
+    private var isKeepingAI: Bool { needsAICommand && savesAIAfterSignIn }
+
+    /// The server says the AI Life uses works. Until a new pick is saved, that is the AI before it, which counts only
+    /// when Life keeps it.
+    private var isSavedAIWorking: Bool { aiIntegration?.state == .working && (!needsAICommand || savesAIAfterSignIn) }
+
+    /// Memory works on the pick he saved: a sign-in or a payment that landed after its failure, whose old words must go.
+    /// DeepSeek's needs its credits seen, and says nothing of Claude's sign-in: the first two lines of "Claude and
+    /// DeepSeek".
+    func settleFailedAI() {
+        guard !needsAICommand, let flow = flows["ai"], flow.failed, !flow.running, supervisor.info?.started == true,
+            isSavedAIWorking, creditsDone || (ai != .openrouter && ai != .both), ai != .both || flow.at >= 2
+        else { return }
+        flow.why = nil
+        flow.at = flow.lines.count
+    }
+
+    /// Where a provider's card stands. A setup that failed or was cancelled leaves `ai` set, so only a finished flow or a
+    /// saved engine that works reads "In use".
+    public func aiCardStatus(_ id: String) -> AICardStatus {
+        if ai?.rawValue == id {
+            if isAIRunning { return .settingUp }
+            return flows["ai"]?.done == true && aiIntegration?.state != .broken ? .inUse : .setUp
+        }
+        // Until the new pick's own command worked, the saved engine is still the one Life uses.
+        let isSavedEngine = configuredEngine == id && (ai == nil || needsAICommand)
+        return isSavedEngine && aiIntegration?.state == .working ? .inUse : .setUp
     }
 
     /// Returns to the provider list when no AI or agent work is currently running.
@@ -46,7 +89,8 @@ extension Setup {
     public var isAIBusy: Bool { isAIRunning || isCodexBusy || isAskingAgents }
     /// Whether a failed/cancelled provider sign-in after `init` can be deferred so the user can still pair their phone.
     public var canDeferAISetup: Bool {
-        supervisor.info?.started == true && !isAIBusy && !needsAICommand && flows["ai"]?.failed == true
+        supervisor.info?.started == true && !isAIBusy && (!needsAICommand || savesAIAfterSignIn)
+            && flows["ai"]?.failed == true && !isSavedAIWorking
     }
     /// Short display name for the currently picked AI provider (used for `"Set up <Provider> later"`).
     public var aiProviderName: String {
@@ -61,12 +105,14 @@ extension Setup {
     public var aiReadiness: AIReadiness? {
         guard !isAIRunning else { return nil }
         let flow = flows["ai"]
-        let engine = ai?.rawValue ?? (supervisor.info?.started == true ? configuredEngine : nil)
+        // A change that didn't end in a sign-in: Life still runs on the AI before it.
+        let picked = isKeepingAI ? nil : ai?.rawValue
+        let engine = picked ?? (supervisor.info?.started == true ? configuredEngine : nil)
         guard let engine, flow?.done == true || flow?.failed == true || supervisor.info?.started == true else {
             return nil
         }
         return AIReadiness(
-            memory: memoryReadiness(engine: engine, flow: flow),
+            memory: memoryReadiness(engine: engine, flow: isKeepingAI ? nil : flow),
             agents: agentReadiness(engine: engine)
         )
     }
@@ -76,10 +122,14 @@ extension Setup {
             supervisor.info?.aiOverview?.memory.provider
             ?? catalog?.aiPicks.first { $0.id == engine }?.name
             ?? engine
-        if let flow, flow.failed {
+        // A payment or sign-in that lands after the failure is the newer truth.
+        if let flow, flow.failed, !isSavedAIWorking {
             return .notReady(flow.why ?? "Memory sign-in did not finish.")
         }
-        if let integration = aiIntegration, integration.state == .broken {
+        // Never signed in, it waits on him; just signed in, the server's own check can still be a minute old.
+        if let integration = aiIntegration,
+            integration.state == .broken || (integration.state == .waitingOnUser && flow?.done != true)
+        {
             return .notReady(integration.why ?? "\(providerLabel) needs attention for memory.")
         }
         if let memory = supervisor.info?.aiOverview?.memory, memory.isPausedReserve == true {
@@ -91,90 +141,59 @@ extension Setup {
         return .checking("Checking \(providerLabel)…")
     }
 
-    private func agentReadiness(engine: String) -> AIReadiness.Status {
-        let overview = supervisor.info?.aiOverview
-        // Follow the server's effective agent selection first whenever `aiOverview` is available.
-        if let overview {
-            if overview.askLife.source == .unset && overview.askLife.effective == "Off" {
-                return .notReady(
-                    overview.askLife.status ?? overview.agents.status ?? overview.askLife.configured
-                )
-            }
-            if overview.askLife.source == .memoryOnly
-                || (engine == "openrouter" && overview.askLife.hasNoAccount == true)
-            {
-                return .memoryOnly(
-                    "DeepSeek covers memory only. Add an agent account for Ask Life when you’re ready."
-                )
-            }
-            if overview.askLife.source == .custom
-                || overview.askLife.source == .inheritedAgents
-                || overview.askLife.source == .handOver
-            {
-                if overview.askLife.hasNoAccount == true {
-                    return .notReady(
-                        overview.askLife.status ?? overview.agents.status
-                            ?? "No agent account is ready yet. Open AI accounts to sign in."
-                    )
-                }
-                if let status = overview.askLife.status ?? overview.agents.status {
-                    return .notReady(status)
-                }
-                return .ready(overview.askLife.effective)
-            }
-        }
-        if let rows = agents {
-            return agentReadinessFromRows(rows, engine: engine, overview: overview)
-        }
-        if let why = agentsWhy {
-            return .notReady(why)
-        }
-        if engine == "openrouter" {
-            return .memoryOnly("DeepSeek covers memory only. Add an agent account for Ask Life when you’re ready.")
-        }
-        if let overview {
-            if overview.askLife.hasNoAccount == true || overview.agents.hasNoAccount == true {
-                return .notReady(
-                    overview.askLife.status ?? overview.agents.status
-                        ?? "No agent account is ready yet. Open AI accounts to sign in."
-                )
-            }
-            if let status = overview.askLife.status ?? overview.agents.status {
-                return .notReady(status)
-            }
-            return .ready(overview.askLife.effective)
-        }
-        return .checking("Checking agent account…")
+    /// The agent service reads T3's catalog every 30 seconds: an older one says T3 stopped answering.
+    private static let catalogFreshSeconds: TimeInterval = 5 * 60
+
+    /// Whether the overview's T3 catalog is fresh enough to say what is ready.
+    private static func isCatalogRead(_ overview: AIAccountsOverview?) -> Bool {
+        guard let overview, let choicesAt = overview.choicesAt,
+            let at = AgentAccount.parseISO8601(overview.at), let read = AgentAccount.parseISO8601(choicesAt)
+        else { return false }
+        return at.timeIntervalSince(read) < catalogFreshSeconds
     }
 
-    private func agentReadinessFromRows(
-        _ rows: [AgentAccount],
-        engine: String,
-        overview: AIAccountsOverview?
-    ) -> AIReadiness.Status {
-        if engine == "openrouter" {
+    /// Ready only on what was read: T3's own row for the account Ask Life runs on, else T3's catalog while it is
+    /// fresh, which lists ready accounts alone.
+    private func agentReadiness(engine: String) -> AIReadiness.Status {
+        let overview = supervisor.info?.aiOverview
+        let askLife = overview?.askLife
+        let status = askLife?.status ?? overview?.agents.status
+        if let askLife, askLife.source == .unset, askLife.effective == "Off" {
+            return .notReady(status ?? askLife.configured)
+        }
+        let followsPick =
+            askLife?.source == .custom || askLife?.source == .inheritedAgents || askLife?.source == .handOver
+        let hasNoAccount = askLife?.hasNoAccount == true || (!followsPick && overview?.agents.hasNoAccount == true)
+        if askLife?.source == .memoryOnly
+            || (engine == "openrouter" && askLife?.source != .inheritedSetup && (!followsPick || hasNoAccount))
+        {
             return .memoryOnly("DeepSeek covers memory only. Add an agent account for Ask Life when you’re ready.")
         }
-        let expectedId = engine == "codex" ? "codex" : "claudeAgent"
-        let match = rows.first { $0.instanceId == expectedId }
-        if let match, match.enabled && match.signedIn && match.ready {
-            if let status = overview?.askLife.status ?? overview?.agents.status {
-                return .notReady(status)
+        let setupId: String? = followsPick ? nil : (engine == "codex" ? "codex" : "claudeAgent")
+        let expectedId = askLife?.instanceId ?? setupId
+        let row = agents?.first { $0.instanceId == expectedId }
+        if let row, !(row.enabled && row.signedIn && row.ready) {
+            if !row.enabled {
+                return .notReady("\(row.label) is turned off for agents. Open AI accounts to turn it on.")
             }
-            let effectiveName =
-                overview?.askLife.source != .unset ? overview?.askLife.effective : nil
-            return .ready(effectiveName ?? match.label)
+            if !row.signedIn {
+                return .notReady("Sign in to \(row.label) in AI accounts so Ask Life can run.")
+            }
+            return .notReady(row.note ?? "\(row.label) is not ready for agents yet.")
         }
-        if let match {
-            if !match.enabled {
-                return .notReady("\(match.label) is turned off for agents. Open AI accounts to turn it on.")
-            }
-            if !match.signedIn {
-                return .notReady("Sign in to \(match.label) in AI accounts so Ask Life can run.")
-            }
-            return .notReady(match.note ?? "\(match.label) is not ready for agents yet.")
+        if let status { return .notReady(status) }
+        let isCatalogRead = Self.isCatalogRead(overview)
+        if let askLife, !hasNoAccount, row != nil || isCatalogRead {
+            return .ready(askLife.effective)
         }
-        return .notReady("No ready agent account found yet. Open AI accounts to check status.")
+        if let row { return .ready(row.label) }
+        if agents == nil, let why = agentsWhy { return .notReady(why) }
+        if agents == nil, !isCatalogRead { return .checking("Checking agent account…") }
+        return .notReady(
+            hasNoAccount
+                ? "No agent account is ready yet. Open AI accounts to sign in."
+                : "No ready agent account found yet. Open AI accounts to check status."
+        )
     }
     /// Whether a managed Codex update, removal or model operation is running.
     public var isCodexBusy: Bool { codexAction != nil }
@@ -205,17 +224,17 @@ extension Setup {
         agentChanges += 1
         ai = pick
         needsAICommand = true
-        let useInitialCodexSetup = pick == .codexCLI && (codexUsesInitialSetup || supervisor.info?.started != true)
-        codexUsesInitialSetup = useInitialCodexSetup
+        // "Claude and DeepSeek" always changes what agents use, even over DeepSeek.
+        savesAIAfterSignIn =
+            hasAIToKeep && (pick == .both || configuredEngine != pick.rawValue)
         codexStatus = nil
         codexWhy = nil
         lastFailedCodexAction = nil
-        lastCodexFeedbackAction = nil
         if pick == .codexCLI {
             codexModels = []
         }
         // Every pick can be cancelled: a sign-in left in a browser, or credits he won't add, never holds the cards.
-        flows["ai"] = Flow(lines: aiLines(pick, useInitialCodexSetup: useInitialCodexSetup), cancellable: true)
+        flows["ai"] = Flow(lines: aiLines(pick), cancellable: true)
         await runFlow("ai")
     }
 
@@ -241,10 +260,9 @@ extension Setup {
 
     /// Step 3's lines, in the design's order: Claude found or installed and signed in, then OpenRouter's key, its credits
     /// and a first word with DeepSeek. A failed line stops the flow until its fix runs it again.
-    private func aiLines(_ pick: AIPick, useInitialCodexSetup: Bool) -> [FlowLine] {
+    private func aiLines(_ pick: AIPick) -> [FlowLine] {
         if pick == .codexCLI {
             let title = "Sign in with ChatGPT"
-            let args = useInitialCodexSetup ? ["sign-in", "codex", "setup"] : ["sign-in", "codex"]
             return [
                 FlowLine(
                     text: title, wait: "Checking Codex…",
@@ -252,37 +270,18 @@ extension Setup {
                 ) { [weak self, host] in
                     self?.flows["ai"]?.cancellable = true
                     self?.reword("ai", at: 0, text: title, wait: "Checking Codex…")
-                    var didLink = false
-                    let code = await host.stream(args) { line in
+                    let code = await host.stream(["sign-in", "codex"]) { line in
                         switch line {
                         case "installing": self?.reword("ai", at: 0, text: title, wait: "Installing Codex…")
                         case "reused":
                             self?.reword("ai", at: 0, text: "Using your signed-in ChatGPT account", wait: "Verified")
                         case "signing-in": self?.reword("ai", at: 0, text: title, wait: "Waiting for sign-in…")
-                        case "signing-in-again":
-                            self?.reword(
-                                "ai", at: 0, text: title,
-                                wait:
-                                    "One more ChatGPT sign-in for Life’s private memory home. Your personal Codex settings stay untouched."
-                            )
-                        case "linked":
-                            didLink = true
-                            self?.reword("ai", at: 0, text: title, wait: "Applying linked login…")
                         default: break
                         }
                     }
                     guard !Task.isCancelled else { return .failed(nil) }
                     host.activate()
                     guard code == 0 else { return .failed(nil) }
-                    if didLink {
-                        self?.flows["ai"]?.cancellable = false
-                        self?.reword("ai", at: 0, text: title, wait: "Restarting Life…")
-                        await self?.supervisor.restart()
-                        self?.flows["ai"]?.cancellable = true
-                        guard !Task.isCancelled else { return .failed(nil) }
-                    }
-                    self?.codexUsesInitialSetup = false
-                    await self?.readCodexScope()
                     await self?.readAgents()
                     // Model discovery probes each candidate. Only run it when someone asks for options.
                     return .done
@@ -359,6 +358,14 @@ extension Setup {
             ) { [weak self] in
                 guard let self else { return .failed(nil) }
                 self.open(Setup.page("https://openrouter.ai/settings/credits"), in: "ai")
+                // Until OpenRouter is Life's AI, its integration says nothing of the credits.
+                if self.isKeepingAI {
+                    guard await self.host.stream(["sign-in", "openrouter", "credits"], { _ in }) == 0 else {
+                        return .failed(nil)
+                    }
+                    self.host.activate()
+                    return .done
+                }
                 // The balance decides, read every few seconds for ten minutes; Life comes back to the front once it's in.
                 for _ in 0..<200 {
                     await self.supervisor.refresh()
@@ -372,12 +379,13 @@ extension Setup {
             },
             FlowLine(
                 text: "A first word with DeepSeek", wait: "Asking…", why: "DeepSeek didn't answer yet.",
-                fix: "Try again"
+                fix: "Try again", needsSavedAI: true
             ) { [weak self] in
                 guard let self else { return .failed(nil) }
                 for _ in 0..<40 {
                     await self.supervisor.refreshIntegrations()
-                    if self.aiIntegration?.state == .working { return .done }
+                    // Only OpenRouter has credits: never the word of the AI before it.
+                    if self.aiIntegration?.state == .working, self.creditsDone { return .done }
                     do { try await self.host.sleep(.seconds(3)) } catch { return .failed(nil) }
                 }
                 return .failed(nil)
@@ -389,6 +397,14 @@ extension Setup {
     private func open(_ page: URL, in flow: String) {
         flows[flow]?.opened = page
         host.open(page)
+    }
+
+    /// Whether Life has an AI to keep until a new one is signed in: one that waits on him was never signed in, unless all
+    /// it lacks is a balance nobody could read.
+    private var hasAIToKeep: Bool {
+        guard supervisor.info?.started == true, aiIntegration?.state != .off else { return false }
+        return aiIntegration?.state != .waitingOnUser
+            || aiIntegration?.requirements.contains { $0.kind == "credits" && $0.isUnread == true } == true
     }
 
     /// Whether OpenRouter's credits reached Life: the AI integration's own `credits` requirement is done.
@@ -403,50 +419,57 @@ extension Setup {
         flow.lines[index].wait = wait
     }
 
-    internal func executeFlow(_ key: String, flow: Flow) async {
-        // The AI's pick is a command of its own, run before the first line and again by that line's fix: what the helper says
-        // now decides it, not what it said when he tapped.
-        if key == "ai", needsAICommand {
-            guard let command = aiCommand else {
-                flow.why = "Life couldn’t read your setup choices. Choose a provider again."
-                flow.running = false
-                return
+    /// The AI's pick is a command of its own, run before the first line and again by that line's fix, or after the
+    /// sign-in when Life already has an AI: what the helper says now decides it, not what it said when he tapped.
+    /// Whether it is saved; when not, `flow` says why.
+    private func saveAIPick(_ flow: Flow) async -> Bool {
+        guard let command = aiCommand else {
+            flow.why = "Life couldn’t read your setup choices. Choose a provider again."
+            flow.running = false
+            return false
+        }
+        let started: SetupHost.Ran = await host.run(command)
+        // A cancel can't stop `init` once it runs: when it succeeded, "Try again" must not run it a second time.
+        if started.code == 0 {
+            needsAICommand = false
+            configuredEngine = ai?.rawValue
+            if command.first == "init" {
+                host.defaults.removeObject(forKey: Self.keptNeverSleep)
             }
-            let started: SetupHost.Ran = await host.run(command)
-            // A cancel can't stop `init` once it runs: when it succeeded, "Try again" must not run it a second time.
-            if started.code == 0 {
-                needsAICommand = false
-                if command.first == "init" {
-                    host.defaults.removeObject(forKey: Self.keptNeverSleep)
-                }
-            }
+        }
+        if Task.isCancelled {
+            flow.why = "Cancelled."
+            flow.running = false
+            return false
+        }
+        guard started.code == 0 else {
+            flow.why =
+                command.first == "init"
+                ? "Life couldn’t set up its local folder. Check that you have space and permission to save files."
+                : "Life couldn’t save your provider choice."
+            flow.running = false
+            return false
+        }
+        needsAICommand = false
+        if command.first == "init" {
+            await applyInitialNeverSleepGrant()
             if Task.isCancelled {
                 flow.why = "Cancelled."
                 flow.running = false
-                return
+                return false
             }
-            guard started.code == 0 else {
-                flow.why =
-                    command.first == "init"
-                    ? "Life couldn’t set up its local folder. Check that you have space and permission to save files."
-                    : "Life couldn’t save your provider choice."
-                flow.running = false
-                return
-            }
-            needsAICommand = false
-            if command.first == "init" {
-                await applyInitialNeverSleepGrant()
-                if Task.isCancelled {
-                    flow.why = "Cancelled."
-                    flow.running = false
-                    return
-                }
-            }
-            await supervisor.restart()
-            await refresh()
-            if supervisor.info?.started == true {
-                confirmedIdentity = nil
-            }
+        }
+        await supervisor.restart()
+        await refresh()
+        if supervisor.info?.started == true {
+            confirmedIdentity = nil
+        }
+        return true
+    }
+
+    internal func executeFlow(_ key: String, flow: Flow) async {
+        if key == "ai", needsAICommand, !savesAIAfterSignIn {
+            guard await saveAIPick(flow) else { return }
         }
         while flow.at < flow.lines.count {
             if Task.isCancelled {
@@ -468,7 +491,15 @@ extension Setup {
                 flow.running = false
                 return
             }
-            flow.at += 1
+            let next = flow.at + 1
+            if key == "ai", needsAICommand, next == flow.lines.count || flow.lines[next].needsSavedAI {
+                // He is signed in: from here there is nothing left to cancel.
+                flow.cancellable = false
+                let isSaved = await saveAIPick(flow)
+                flow.cancellable = true
+                guard isSaved else { return }
+            }
+            flow.at = next
         }
         flow.running = false
         if key == "ai", ai != .codexCLI {

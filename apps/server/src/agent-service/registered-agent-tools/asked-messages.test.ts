@@ -11,17 +11,19 @@ import { clock, DAY, HOUR, MIN } from "../../core/clock";
 import { appendJsonl } from "../../core/jsonl";
 import { OWNER_ASKER } from "../../core/life-names";
 import { SUBMIT_REQUEST_FOR_OWNER } from "../../host/http/tools/owner-request-tools";
-import * as inbox from "../../host/owner-requests/inbox";
+import * as openRequests from "../../host/open-requests/open-requests";
 import { cursorAt } from "../../memory/asks/draft";
-import { appendOwnerInstruction } from "../../memory/ledger/apply-instruction";
-import { INSTRUCTIONS } from "../../memory/ledger/instructions";
-import { answerSubmittedRequest } from "../../memory/owner-requests/answer-submitted-request";
-import { withdrawDraftsAnsweredInChat } from "../../memory/owner-requests/answered-himself";
+import { appendOwnerInstruction } from "../../memory/matters/apply-instruction";
+import { INSTRUCTIONS } from "../../memory/matters/instructions";
+import { answerSubmittedRequest } from "../../memory/needs-owner/answer-submitted-request";
+import { withdrawDraftsAnsweredInChat } from "../../memory/needs-owner/answered-himself";
+import { editDraftByHand } from "../../memory/needs-owner/hand-edit";
+import { askRevision } from "../../memory/needs-owner/owner-request-revision";
+import { submitOwnerRequest } from "../../memory/needs-owner/submit-owner-request";
 import { CONTEST_WAIT } from "../../memory/owner-requests/draft-contest";
 import { wroteSince } from "../../memory/owner-requests/draft-send";
-import { editDraftByHand } from "../../memory/owner-requests/hand-edit";
 import { typedRequestOf } from "../../memory/owner-requests/request-submission";
-import { submitOwnerRequest } from "../../memory/owner-requests/submit-owner-request";
+import { TURNED_AWAY } from "../../memory/owner-requests/send-outcome";
 import {
   Delivered,
   OWNER_REQUESTS,
@@ -33,9 +35,13 @@ import * as sourcesModule from "../../memory/units/sources";
 import type { SourceEvent } from "../../records/source";
 import { storedCardVersionNow } from "../../test-data/card-version";
 import { source } from "../../test-data/draft-sources";
+import { voiceDbOf } from "../../test-data/voice-store-test-db";
+import * as voiceStore from "../../voice-server/voice-store";
 import { register } from "../assignments/assignment-writes";
 import type { TurnState } from "../main-session/main-session-turn-state";
 import { turnsIn } from "../main-session/main-session-turn-state";
+import { openEntry } from "../main-session/thread-entries";
+import { markRequestClosed } from "../store/thread-writes";
 import {
   advance,
   ahead,
@@ -60,6 +66,8 @@ let sent: string[] = [];
 let deliver: () => Promise<void> = () => Promise.resolve();
 /** What happens elsewhere while the next card is being asked: after its first read of the cards, before its write. */
 let meanwhile: () => Promise<unknown> = () => Promise.resolve();
+/** What hears each step of the next cards' answers. */
+let onReport: (line: Record<string, unknown>) => void = () => undefined;
 
 /** A made-up source whose sends are recorded, never sent; a chat's land in it under the id they return. */
 const sourceOf = (name: string, isMail = false) => {
@@ -100,7 +108,7 @@ function wrote(text: string, over: Partial<SourceEvent> = {}) {
 }
 
 let spies: { mockRestore: () => void }[] = [];
-const readOpen = inbox.readOpenRequestForOwner;
+const readOpen = openRequests.readOpenRequestForOwner;
 beforeEach(() => {
   rmSync(OWNER_REQUESTS, { force: true });
   rmSync(INSTRUCTIONS, { force: true });
@@ -108,9 +116,10 @@ beforeEach(() => {
   sent = [];
   deliver = () => Promise.resolve();
   meanwhile = () => Promise.resolve();
+  onReport = () => undefined;
   spies = [
     spyOn(sourcesModule, "enabledSources").mockReturnValue(sources()),
-    spyOn(inbox, "readOpenRequestForOwner").mockImplementation(
+    spyOn(openRequests, "readOpenRequestForOwner").mockImplementation(
       async (ref: string) => ({
         ...(await readOpen(ref)),
         cardVersion: storedCardVersionNow(ref),
@@ -155,13 +164,14 @@ function world() {
       [main, on(agentService, main).id, clock().toISOString()]
     ).lastInsertRowid
   );
+  openEntry(agentService.db, { key: "asked", words: SAID });
   const newState = (): TurnState => ({
     acts: [],
     entry: turn,
     followUps: new Map(),
     isTap: false,
     say: () => undefined,
-    words: [{ ask: "asked", isSpoken: true, screen: "null", text: SAID }],
+    words: [{ ask: "ask:asked", isSpoken: true, screen: "null", text: SAID }],
   });
   const nextTurn = () => {
     const state = newState();
@@ -182,13 +192,34 @@ function world() {
             {
               can: agentToolCapabilitiesOf(agentOf(agentService.db, id)),
               reader: { clientId: "test", kind: "app" },
-              report: () => undefined,
+              report: (line) => onReport(line),
               server: { mode: "connector" },
             }
           )
         )
       );
+  let asks = 0;
+  /** His "Hey Life" ask as Life keeps it, the words of a turn: its entry. */
+  const heard = (state: TurnState, text: string, isClosed: boolean) => {
+    asks += 1;
+    const key = `wake:${asks}`;
+    const id = openEntry(agentService.db, {
+      ...(isClosed ? { closed: true as const } : {}),
+      key,
+      wakeStart: clock().toISOString(),
+      words: text,
+    });
+    state.words.push({
+      ask: `ask:${key}`,
+      isSpoken: false,
+      screen: "null",
+      text,
+    });
+    return id;
+  };
   return {
+    db: agentService.db,
+    heard,
     his: askAs(main),
     newWorker: () => askAs(add()),
     nextTurn,
@@ -205,6 +236,7 @@ const cardOf = (text: string, over: Record<string, unknown> = {}) => ({
     { id: "send", label: "Send", outgoing: true },
     { id: "skip", label: "Skip" },
   ],
+  push: "none",
   question: "Send this?",
   recommended: "send",
   said: SAID,
@@ -267,7 +299,7 @@ test("a card to approve over a worker's draft: his card is open at once, the wor
   expect(isHeard(old.id)).toBe(true);
 });
 
-test("a worker's draft held by the gate, and one waiting on it, are withdrawn with the rest", async () => {
+test("a worker's draft whose push the gate holds, and one waiting on it, are withdrawn with the rest", async () => {
   const { his, newWorker } = world();
   const held = await newWorker()("Landing soon");
   const waiting = await newWorker()("Landing later");
@@ -282,7 +314,7 @@ test("a worker's draft held by the gate, and one waiting on it, are withdrawn wi
       verdict: "hold",
     },
   ]);
-  expect(stateNow(held.id)).toBe("held");
+  expect(stateNow(held.id)).toBe("open");
   await his("We land at six");
   expect([stateNow(held.id), stateNow(waiting.id)]).toEqual([
     "withdrawn",
@@ -299,6 +331,36 @@ test("a worker's draft he edited by hand stays, beside his card, and past its Se
   expect([stateNow(edited.id), stateNow(mine.id)]).toEqual(["open", "open"]);
   await hisSend(mine.id);
   expect(stateNow(edited.id)).toBe("open");
+});
+
+// 23 Dec 2026: a reply he had reworked in words vanished when he asked for another message to the same person.
+test("a worker's draft he asked to change stays, while it is redone and once it is, beside his card and past its Send", async () => {
+  const { his, newWorker } = world();
+  const worker = newWorker();
+  const first = await worker("Landing soon");
+  advance(MIN);
+  await askRevision(first.id, "Say it more warmly");
+  const mine = await his("We land at six");
+  expect([stateNow(first.id), stateNow(mine.id)]).toEqual(["open", "open"]);
+  const redone = await worker("Landing soon, can't wait", {
+    changed: ["edit:words"],
+    revises: first.id,
+  });
+  expect(redone).not.toHaveProperty("waits");
+  expect(cardNow(redone.id).replaces).toBeUndefined();
+  await hisSend(mine.id);
+  expect(stateNow(redone.id)).toBe("open");
+  const ropes = await his("Bring the ropes");
+  expect(stateNow(redone.id)).toBe("open");
+  advance(MIN);
+  await hisSend(redone.id);
+  expect(stateNow(ropes.id)).toBe("open");
+  await hisSend(ropes.id);
+  expect(sent).toEqual([
+    "We land at six",
+    "Landing soon, can't wait",
+    "Bring the ropes",
+  ]);
 });
 
 test("a card that changed while his was being asked refuses it: read again", async () => {
@@ -508,7 +570,7 @@ test("his hand edit landing while the card is being sent at once: nothing goes",
   const { his } = world();
   const asked = await his("We land at six");
   spies.push(
-    spyOn(inbox, "readOpenRequestForOwner").mockImplementation(
+    spyOn(openRequests, "readOpenRequestForOwner").mockImplementation(
       async (ref: string) => {
         await editDraftByHand(ref, {
           bubbles: [{ i: 0, text: "At seven, wait" }],
@@ -647,4 +709,164 @@ test("Life's own send never reads as his answer in the chat: not while it runs, 
   expect(await withdrawDraftsAnsweredInChat(clock(), readBefore)).toEqual([
     kept.id,
   ]);
+});
+
+/** A turn of one "Hey Life" ask of his, closed because he turned to something else or ended on quiet. */
+const heardWorld = (isClosed: boolean) => {
+  const w = world();
+  w.state.words = [];
+  return { ...w, entry: w.heard(w.state, SAID, isClosed) };
+};
+const TURNED = "turned to something else right after he asked";
+
+test("a request that closed because he turned to something else leaves its message card for his Send", async () => {
+  const { his } = heardWorld(true);
+  const card = await his("We land at six", NOW);
+  expect(card).toMatchObject({ answered: false });
+  expect(card.why).toContain(TURNED);
+  expect([sent, stateNow(card.id)]).toEqual([[], "open"]);
+  await hisSend(card.id);
+  expect(sent).toEqual(["We land at six"]);
+});
+
+test("a request that ended on quiet sends at once", async () => {
+  const { his } = heardWorld(false);
+  expect(await his("We land at six", NOW)).toMatchObject({ answered: true });
+  expect(sent).toEqual(["We land at six"]);
+});
+
+test("a closed mark that lands while its card is asked holds the send, from his phone or from the recording", async () => {
+  const phone = heardWorld(false);
+  meanwhile = () => Promise.resolve(markRequestClosed(phone.db, phone.entry));
+  expect((await phone.his("We land at six", NOW)).why).toContain(TURNED);
+  meanwhile = () => Promise.resolve();
+  advance(HOUR);
+  const recording = heardWorld(false);
+  const store = voiceStore.openStore();
+  try {
+    const at = clock().toISOString();
+    meanwhile = () =>
+      Promise.resolve(
+        voiceDbOf(store).run(
+          "insert or replace into transcription_jobs (id, wake_start_at, wake_end_at, wake_speech_end_at, wake_closed) values ('job-turned', ?, ?, ?, 1)",
+          [at, at, at]
+        )
+      );
+    expect((await recording.his("We land at six", NOW)).why).toContain(TURNED);
+  } finally {
+    voiceDbOf(store).run(
+      "delete from transcription_jobs where id = 'job-turned'"
+    );
+    store.close();
+  }
+  expect(sent).toEqual([]);
+});
+
+test("a closed mark that lands once its send is answered, before it goes, still holds it", async () => {
+  const { db, entry, his } = heardWorld(false);
+  onReport = (line) => {
+    if (line.step === "recorded") {
+      markRequestClosed(db, entry);
+    }
+  };
+  const card = await his("We land at six", NOW);
+  expect(JSON.stringify(card)).toContain(`not sent: ${TURNED_AWAY}`);
+  expect([sent, stateNow(card.id)]).toEqual([[], "open"]);
+  await hisSend(card.id);
+  expect(sent).toEqual(["We land at six"]);
+});
+
+test("a new Hey Life to send it frees the card a closed request left in that turn", async () => {
+  const { heard, his, state } = heardWorld(true);
+  const card = await his("We land at six", NOW);
+  advance(MIN);
+  heard(state, "Hey Life, yes, send it", false);
+  const again = await his("We land at six", {
+    ...NOW,
+    said: "yes, send it",
+  });
+  expect(again).toMatchObject({ answered: true, id: card.id });
+  expect(sent).toEqual(["We land at six"]);
+});
+
+test("a new Hey Life in a later turn sends what a closed request left", async () => {
+  const { heard, his, nextTurn } = heardWorld(true);
+  const left = await his("We land at six", NOW);
+  expect(left.answered).toBe(false);
+  advance(MIN);
+  const last = nextTurn();
+  last.words = [];
+  heard(last, "Hey Life, please send that", false);
+  await his("We land at six", {
+    ...NOW,
+    revises: left.id,
+    said: "please send that",
+  });
+  expect(sent).toEqual(["We land at six"]);
+});
+
+test("two requests that share the quoted words: the closed one holds the send, whichever came first", async () => {
+  const marc = "write Marc that I'm late and send it";
+  const kit = "tell Kit we land at six and send it";
+  for (const isClosedLast of [true, false]) {
+    const { heard, his, state } = world();
+    state.words = [];
+    heard(state, marc, !isClosedLast);
+    heard(state, kit, isClosedLast);
+    const card = await his("We land at six", { ...NOW, said: "and send it" });
+    expect(card.why).toContain(TURNED);
+    advance(HOUR);
+  }
+  expect(sent).toEqual([]);
+});
+
+test("the same request said again counts by the newest: it frees a closed one, and closing holds it", async () => {
+  const again = heardWorld(true);
+  again.heard(again.state, SAID, false);
+  expect((await again.his("We land at six", NOW)).answered).toBe(true);
+  expect(sent).toEqual(["We land at six"]);
+  advance(HOUR);
+  const closed = heardWorld(false);
+  closed.heard(closed.state, SAID, true);
+  expect((await closed.his("Bring coats", NOW)).why).toContain(TURNED);
+  expect(sent).toEqual(["We land at six"]);
+});
+
+test("an ask that can't be found, or whose mark can't be read, holds the send", async () => {
+  const lost = world();
+  lost.state.words = [
+    { ask: "ask:gone", isSpoken: false, screen: "null", text: SAID },
+  ];
+  expect((await lost.his("We land at six", NOW)).why).toContain(TURNED);
+  advance(HOUR);
+  const unread = heardWorld(false);
+  voiceStore.openStore().close();
+  const busy = spyOn(voiceStore, "readStore").mockImplementation(() => {
+    throw new Error("database is locked");
+  });
+  try {
+    expect((await unread.his("Bring coats", NOW)).why).toContain(TURNED);
+  } finally {
+    busy.mockRestore();
+  }
+  expect(sent).toEqual([]);
+});
+
+test("a new Hey Life in the same turn sends, once, a card held as its send was about to start", async () => {
+  const { db, entry, heard, his, state } = heardWorld(false);
+  onReport = (line) => {
+    if (line.step === "recorded") {
+      markRequestClosed(db, entry);
+    }
+  };
+  const card = await his("We land at six", NOW);
+  expect([sent, stateNow(card.id)]).toEqual([[], "open"]);
+  heard(state, "Hey Life, yes, send it", false);
+  const again = { ...NOW, said: "yes, send it" };
+  expect(await his("We land at six", again)).toMatchObject({
+    answered: true,
+    id: card.id,
+  });
+  await his("We land at six", again);
+  expect(sent).toEqual(["We land at six"]);
 });

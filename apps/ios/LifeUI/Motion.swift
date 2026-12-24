@@ -10,8 +10,6 @@ public enum Motion {
     public static let keyboard = Animation.interpolatingSpring(mass: 3, stiffness: 1000, damping: 500)
     /// Something arriving: the selection bar, a card appearing.
     public static let rise = Animation.spring(duration: 0.35, bounce: 0.12)
-    /// The compact tabs' capsule sliding to the chosen tab: short, so the bar feels instant.
-    public static let tabSlide = Animation.spring(duration: 0.24, bounce: 0.14)
     /// A reaction landing on a bubble: a quick, springy pop, as a message reaction does.
     public static let react = Animation.spring(duration: 0.4, bounce: 0.45)
     /// Turn by turn's spring (the prototype's `--spring`): his words rising, shrinking to a caption, an answer landing.
@@ -34,7 +32,9 @@ public enum Motion {
     /// One state of a screen taking another's place where it stood (a first load giving way to a notice): the old fades
     /// out first, then the new fades in, neither moving, so the two never show over each other.
     public static let replaces = AnyTransition.asymmetric(
-        insertion: .opacity.animation(standard.delay(leaving)), removal: .opacity.animation(leave))
+        insertion: .opacity.animation(follows), removal: .opacity.animation(leave))
+    /// What comes once something left (`leave`): `standard`, begun when the old is gone.
+    public static let follows = standard.delay(leaving)
     /// One step of a guided flow giving way to the next (one voice to name, then the next): the old leaves to the
     /// left first, then the new comes in from the right, so the two never show over each other.
     public static let nextStep = AnyTransition.asymmetric(
@@ -45,6 +45,10 @@ public enum Motion {
     public static let fade = AnyTransition.opacity.animation(standard)
     /// Fades in without an outgoing fade, so collapsing rows never overlap sections moving up beneath them.
     public static let fadeInOnly = AnyTransition.asymmetric(insertion: fade, removal: .identity)
+    /// What makes room for itself over words that stay (the field's bar): the room opens first, then it fades in, so it is
+    /// never drawn over them; gone at once, as the room closes.
+    public static let settlesIn = AnyTransition.asymmetric(
+        insertion: .opacity.animation(follows), removal: .identity)
     /// Something landing in the thread (a row, one of Life's blocks): rises 8 pt from blur, as the prototype's `rise`;
     /// leaves with `leave`. A cross-fade under Reduce Motion (`appears`).
     public static let arrives = AnyTransition.modifier(
@@ -64,6 +68,8 @@ public enum Motion {
     public static let shimmer: TimeInterval = 2
     /// One unhurried pass across the whole Ask Life activity.
     public static let askShimmer: TimeInterval = 3
+    /// The one pass a Live Activity makes for each step: iOS allows two seconds at most.
+    public static let lockScreenShimmer: TimeInterval = 1.6
     /// One breath of the lit lens.
     public static let pulse: TimeInterval = 2.4
     /// The lit lens breathing: half a pulse each way, forever.
@@ -98,11 +104,21 @@ public enum Motion {
     public static let pillLoading = Animation.spring(duration: 0.34, bounce: 0.14)
     public static let pillApproved = Animation.spring(duration: 0.44, bounce: 0.28)
     public static let pillIdle = Animation.spring(duration: 0.36, bounce: 0.12)
-    public static let setupList = Animation.spring(duration: 0.42, bounce: 0.08)
-    public static let setupAllSet = Animation.spring(duration: 0.46, bounce: 0.14)
 }
 
 extension Motion {
+    /// Weeks of the past lighting up as a longer range is chosen: slow enough to be seen, no bounce.
+    public static let fills = Animation.smooth(duration: 0.7)
+}
+
+extension Motion {
+    /// Setup's sun going on to its next moment of the day.
+    public static let sun = Animation.smooth(duration: 0.9)
+    /// Words exchanged on a page that stays: the old are gone before the new come, never both at once.
+    public static let words = AnyTransition.asymmetric(
+        insertion: AnyTransition(.blurReplace).animation(onboardingEnter.delay(leaving)),
+        removal: AnyTransition(.blurReplace).animation(onboardingExit))
+
     /// `withAnimation` that changes at once under Reduce Motion (then runs `completion` at once): the one way to
     /// animate a state change from code.
     public static func animate(
@@ -167,17 +183,32 @@ extension View {
     public func arrives(after n: Int?) -> some View { modifier(Arriving(order: n)) }
 }
 
+extension View {
+    /// Hidden for `delay` seconds, then faded in, under Reduce Motion too (a fade moves nothing); at once with none left.
+    public func fadesIn(after delay: TimeInterval) -> some View { modifier(FadingIn(delay: delay)) }
+}
+
+private struct FadingIn: ViewModifier {
+    let delay: TimeInterval
+    @State private var isIn = false
+
+    func body(content: Content) -> some View {
+        content.opacity(isIn ? 1 : 0)
+            .onAppear { withAnimation(delay > 0 ? Motion.standard.delay(delay) : nil) { isIn = true } }
+    }
+}
+
 private struct Arriving: ViewModifier {
     let order: Int?
     @State private var isIn = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
-        content.modifier(Blurred(amount: order == nil || isIn ? 0 : 1))
+        content.modifier(Blurred(amount: order == nil || isIn ? 0 : 1, moves: !reduceMotion))
             .blur(radius: order == nil || isIn || reduceMotion ? 0 : 6)
             .onAppear {
                 guard let order, !isIn else { return }
-                withAnimation(reduceMotion ? Motion.standard : Motion.turn.delay(0.12 + Double(order) * 0.08)) {
+                withAnimation(reduceMotion ? Motion.follows : Motion.turn.delay(0.12 + Double(order) * 0.08)) {
                     isIn = true
                 }
             }
@@ -187,9 +218,11 @@ private struct Arriving: ViewModifier {
 /// What a thing arriving looks like at its start: faded and 8 pt below its place (`amount` 1), or as it is (0).
 private struct Blurred: ViewModifier {
     let amount: Double
+    /// False under Reduce Motion: it only fades.
+    var moves = true
 
     func body(content: Content) -> some View {
-        content.opacity(1 - amount).offset(y: amount * 8)
+        content.opacity(1 - amount).offset(y: moves ? amount * 8 : 0)
     }
 }
 
@@ -249,14 +282,8 @@ extension View {
 // The existing onboarding choreography, named once and injected into Kit's replayable machine.
 extension Motion {
     public static let onboardingTimings: [OnboardingBeat: Duration] = [
-        .initialReveal: .milliseconds(30), .stageExit: .milliseconds(230),
+        .initialReveal: .milliseconds(30), .stageExit: .milliseconds(280),
         .stageHidden: .milliseconds(25), .stageSettle: .milliseconds(360),
-        .pairExit: .milliseconds(210), .pairHidden: .milliseconds(20),
-        .approvalSettle: .milliseconds(220), .approvalReset: .milliseconds(180),
-        .advance: .milliseconds(1050), .returnSettle: .milliseconds(260),
-        .pairSettle: .milliseconds(1500), .declinedReset: .milliseconds(180),
-        .allowPreDelay: .milliseconds(280), .settingsPreDelay: .milliseconds(300),
-        .allSet: .milliseconds(750),
     ]
 }
 
@@ -275,4 +302,96 @@ public struct GlassTravel: Transition {
             .scaleEffect(phase.isIdentity ? 1 : 0.94, anchor: edge == .top ? .top : .bottom)
             .opacity(phase.isIdentity ? 1 : 0)
     }
+}
+
+// The beats of setup's pictures, each played once as its page arrives.
+extension Motion {
+    /// The notification dropping onto the lock screen, and a voice's rays blooming.
+    public static let drops = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.62)
+    public static let blooms = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.6)
+    /// One picture after the other in the same place, never both at once.
+    public static let nextPicture = AnyTransition.asymmetric(
+        insertion: .opacity.animation(onboardingEnter.delay(0.18)), removal: .opacity.animation(onboardingExit))
+}
+
+private struct Swing {
+    var offset = 0.0
+    var angle = 0.0
+    var opacity = 1.0
+}
+
+private struct SwingsIn: ViewModifier {
+    let trigger: Bool
+
+    func body(content: Content) -> some View {
+        content.keyframeAnimator(initialValue: Swing(), trigger: trigger) { view, swing in
+            view.rotationEffect(.degrees(swing.angle), anchor: .top).offset(y: swing.offset).opacity(swing.opacity)
+        } keyframes: { _ in
+            KeyframeTrack(\.offset) {
+                MoveKeyframe(-46)
+                CubicKeyframe(0, duration: 0.48)
+            }
+            KeyframeTrack(\.angle) {
+                MoveKeyframe(7)
+                CubicKeyframe(-5, duration: 0.48)
+                CubicKeyframe(3.2, duration: 0.44)
+                CubicKeyframe(-1.8, duration: 0.4)
+                CubicKeyframe(0.8, duration: 0.4)
+                CubicKeyframe(0, duration: 0.48)
+            }
+            KeyframeTrack(\.opacity) {
+                MoveKeyframe(0)
+                LinearKeyframe(1, duration: 0.31)
+            }
+        }
+    }
+}
+
+private struct RippleRing {
+    var scale = 1.0
+    var opacity = 0.0
+}
+
+/// Two rings going out once from what just worked, in its own colour. Still under Reduce Motion.
+public struct Ripple: View {
+    let color: Color
+    let hasWorked: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var times = 0
+
+    public init(_ color: Color, once hasWorked: Bool) { (self.color, self.hasWorked) = (color, hasWorked) }
+
+    public var body: some View {
+        ZStack {
+            ring(width: 3, after: 0)
+            ring(width: 2, after: 0.17)
+        }
+        .onChange(of: hasWorked) { if hasWorked, !reduceMotion { times += 1 } }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func ring(width: CGFloat, after: Double) -> some View {
+        Circle().stroke(color, lineWidth: width)
+            .keyframeAnimator(initialValue: RippleRing(), trigger: times) { view, ring in
+                view.scaleEffect(ring.scale).opacity(ring.opacity)
+            } keyframes: { _ in
+                KeyframeTrack(\.scale) {
+                    MoveKeyframe(0.8)
+                    LinearKeyframe(0.8, duration: after)
+                    CubicKeyframe(2.3, duration: 1.1)
+                }
+                KeyframeTrack(\.opacity) {
+                    MoveKeyframe(0)
+                    LinearKeyframe(0, duration: after)
+                    MoveKeyframe(0.9)
+                    LinearKeyframe(0, duration: 1.1)
+                }
+            }
+    }
+}
+
+extension View {
+    /// Hung from its top, it drops in and swings until it is still, each time `trigger` changes.
+    public func swingsIn(trigger: Bool) -> some View { modifier(SwingsIn(trigger: trigger)) }
 }

@@ -3,6 +3,10 @@
     {
       "endedAt": "2026-10-06T10:00:00.000Z",
       "id": "matter_eeeeeeeeeeee",
+      "lastStep": {
+        "day": "2026-10-05",
+        "text": "Fix the gate"
+      },
       "lastStepAt": "2026-10-05T10:00:00.000Z",
       "name": "Fix the gate",
       "openedAt": "2026-10-05T10:00:00.000Z",
@@ -33,5 +37,5 @@
       "pendingOwnerRequestCount": 0
     }
   ],
-  "version": "f5e0fb03fd8cd607"
+  "version": "b0a37f1b2c12fc9b"
 }

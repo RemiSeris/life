@@ -2,10 +2,14 @@ import { readdir } from "node:fs/promises";
 
 import type { SituationPart } from "../../records/situation";
 import { shownKeyOf } from "../corrections/deletions";
+import { readStandingEpisodes } from "../episodes/person-episodes";
 import { OWNER } from "../identity/read-truth";
 import { SITUATIONS, situationPath } from "../store/memory-paths";
+import { localTime } from "../time/zone-store";
 import {
   partsCitingOnly,
+  promptNameNow,
+  readSituation,
   SITUATION_PROMPT,
   situationPartsNow,
 } from "./situation-parts";
@@ -71,6 +75,22 @@ const readSituationNow = (
   );
 };
 
+/** His own situation as the main session is told it: its words, without their cites, and when they were written, local time. */
+const readOwnerSituationNow = () => {
+  const built = readSituation(OWNER)?.built;
+  return {
+    built: built === undefined ? "" : localTime(built),
+    text: readSituationNow(
+      OWNER,
+      readStandingEpisodes,
+      (ref) => ref,
+      () => []
+    )
+      .map((p) => p.markdown)
+      .join("\n\n"),
+  };
+};
+
 /** Who has a situation: by their ref, sorted (a folder listing has no order). */
 const readSituationRefs = async () =>
   (await readdir(SITUATIONS).catch(() => [] as string[]))
@@ -78,8 +98,12 @@ const readSituationRefs = async () =>
     .map((f) => `person:${f.slice(0, -".json".length)}`)
     .toSorted();
 
+/** The stored name of the prompt a person's situation is written with now. */
+export const situationPromptNow = () => promptNameNow(SITUATION_PROMPT);
+
 export {
   citedOf,
+  readOwnerSituationNow,
   readSituationNow,
   readSituationParts,
   readSituationRefs,

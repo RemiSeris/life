@@ -25,18 +25,18 @@ import { LIFE_CODE_DIR, selfCommandOf } from "../../core/paths";
 import { readSettings } from "../../core/settings";
 import { readOAuthState } from "../connector/oauth-store";
 import { bootGateway } from "../gateway";
+import {
+  writeConnectorOriginPolicy,
+  writeUpdateChecksPolicy,
+} from "../health/update-checks-policy";
 import { admittedPort, SCOPE } from "../http/auth";
 import type { Verify } from "../http/auth";
 import { hostUpdateRoutes } from "../http/host-update-routes";
 import { createIssuer } from "../http/oauth";
+import { readMigrationProgress } from "../updates/recovery-handshake";
+import { runStartupAdmission } from "../updates/startup-admission";
 import type { FeedAsset } from "../windows/feed-asset";
 import { updateLoopOf } from "../windows/update";
-import { readMigrationProgress } from "./recovery-handshake";
-import { runStartupAdmission } from "./startup-admission";
-import {
-  writeConnectorOriginPolicy,
-  writeUpdateChecksPolicy,
-} from "./update-checks-policy";
 
 const dirs: string[] = [];
 const mk = () => {
@@ -198,7 +198,7 @@ describe("Phase 5 continuous migration proof & verification matrix", () => {
     expect(afterProgress?.stage).toBe("failed");
     expect(afterProgress?.requestWriteBoundary).toBe(true);
 
-    // Once the recovery watcher parks the transaction in repairNeeded, automatic startup admission MUST refuse to rerun migrations!
+    // Once the recovery watcher parks the transaction in repairNeeded, nothing can put the previous app back: the next start converts again.
     writeFileSync(
       join(after.stateDir, "host-update", "transaction.json"),
       JSON.stringify({
@@ -210,19 +210,18 @@ describe("Phase 5 continuous migration proof & verification matrix", () => {
       })
     );
     let rerunCalled = false;
-    await expect(
-      runStartupAdmission({
-        dataDir: after.dataDir,
-        runAgentServiceMigrate: () => {
-          rerunCalled = true;
-          return Promise.resolve(true);
-        },
-        stateDir: after.stateDir,
-        version: "0.15.0",
-      })
-    ).rejects.toThrow("refusing automatic migration retry");
-    expect(rerunCalled).toBe(false);
-    // The developer hears of it from this start: no watcher runs while the update is parked.
+    const rerun = await runStartupAdmission({
+      dataDir: after.dataDir,
+      runAgentServiceMigrate: () => {
+        rerunCalled = true;
+        return Promise.resolve(true);
+      },
+      stateDir: after.stateDir,
+      version: "0.15.0",
+    });
+    expect(rerunCalled).toBe(true);
+    expect(rerun.writeBoundaryCoordinated).toBe(false);
+    // The developer hears of it from this start.
     expect(
       readFileSync(
         join(after.stateDir, "watch", "host-update-reported.json"),
@@ -232,7 +231,7 @@ describe("Phase 5 continuous migration proof & verification matrix", () => {
     // Pre-migration backups were saved before writing.
     const stateEntries = readdirSync(after.stateDir);
     expect(
-      stateEntries.some((f) => f.startsWith("settings.json.before-flash-"))
+      stateEntries.some((f) => f.startsWith("settings.json.before-conversion-"))
     ).toBe(true);
     expect(existsSync(join(after.stateDir, "instructions-v1-backup"))).toBe(
       true
@@ -370,7 +369,7 @@ describe("Phase 5 continuous migration proof & verification matrix", () => {
     );
 
     const backupsBeforeSecondRun = readdirSync(seeded.stateDir).filter((f) =>
-      f.startsWith("settings.json.before-flash-")
+      f.startsWith("settings.json.before-conversion-")
     );
     const second = await runStartupAdmission({
       dataDir: seeded.dataDir,
@@ -385,7 +384,7 @@ describe("Phase 5 continuous migration proof & verification matrix", () => {
     });
     expect(
       readdirSync(seeded.stateDir).filter((f) =>
-        f.startsWith("settings.json.before-flash-")
+        f.startsWith("settings.json.before-conversion-")
       )
     ).toEqual(backupsBeforeSecondRun);
     expect(
@@ -580,6 +579,7 @@ describe("Phase 5 continuous migration proof & verification matrix", () => {
         enabled: () => true,
         now: () => at,
         paired: (id) => id === "phone",
+        android: () => undefined,
         pilot: () => "20261222.1200",
       }),
       verify
@@ -632,8 +632,6 @@ describe("Phase 5 continuous migration proof & verification matrix", () => {
         stageAt: at - 100,
         startedAt: at - 1000,
         target: "0.15.0",
-        targetPhoneProtocolRange: "1-2",
-        targetProtocolRange: "1-2",
       })
     );
     const richRes = await app.request("/host-update", {

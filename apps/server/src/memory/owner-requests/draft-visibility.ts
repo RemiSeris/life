@@ -15,9 +15,9 @@ export type DraftHiddenBy =
   | { why: "not open" }
   /** Waiting on another asker's card that holds its chat (`contests`). */
   | { why: "waiting" }
-  /** Not read by the gate yet (an agent's card, within its first minutes). */
+  /** Not read by the gate yet (an agent's card, within its first minutes): past them it shows, pushed or not. */
   | { why: "pending" }
-  /** The gate holds it until `until` (a quiet hour, a bad moment). A held card the gate keeps visible has none. */
+  /** A Face ID check his phone's Ask Life confirms inline, until `until`. No other hold hides a card: it delays the push alone. */
   | { until: string; why: "held" }
   /** The gate sent it back to its asker. */
   | { why: "sent back" }
@@ -67,9 +67,9 @@ export function draftVisibilityOf(
   // His own typed card is never gated.
   if (!isOwnerComposedMessage(d)) {
     const delivery = deliveryOf(d, now);
-    if (delivery.state === "pending" && !delivery.visibleInInbox) {
+    if (delivery.state === "pending" && !delivery.visibleInLife) {
       hiddenBy.push({ why: "pending" });
-    } else if (delivery.state === "held" && !delivery.visibleInInbox) {
+    } else if (delivery.state === "held" && !delivery.visibleInLife) {
       hiddenBy.push({ until: delivery.until, why: "held" });
     } else if (delivery.state === "sent_back") {
       hiddenBy.push({ why: "sent back" });
@@ -105,20 +105,38 @@ export const DRAFT_READERS = {
     "deleted",
     "unsafe",
   ],
+  /** What Life may bring up first when he opens the app (`host/life-thread/first-message.ts`): only a card his screens show now, never one he put off. */
+  firstMessage: [
+    "not open",
+    "waiting",
+    "pending",
+    "held",
+    "sent back",
+    "later",
+    "deleted",
+    "unsafe",
+  ],
   /** `read_matter`'s `requestsForOwner` (`matter-tools.ts`): a card the gate has not read yet shows; Later cards stay, with `laterUntil`. */
   readMatter: ["not open", "waiting", "held", "sent back", "deleted", "unsafe"],
   /** A matter's row in his list (`openAgentQuestions` → `nextStepNow`, "waits on his answer"): what its page shows, so a row never says he owes a card its page doesn't have. */
   matterRow: ["not open", "waiting", "held", "sent back", "deleted", "unsafe"],
   /**
-   * His inbox (`readOpenRequests`: the badge, the status's `left`, the nightly, the thread's open asks): what he owes an
+   * The open requests (`readOpenRequests`: the badge, the status's `left`, the nightly, the thread's open asks): what he owes an
    * answer, so a card he put off stays, with when it comes back, and one the gate has not read yet counts (its asker
    * sees it there). The thread and pushes hide those themselves (`lifeThread`, `push`).
    */
-  inbox: ["not open", "waiting", "held", "sent back", "deleted", "unsafe"],
+  openRequests: [
+    "not open",
+    "waiting",
+    "held",
+    "sent back",
+    "deleted",
+    "unsafe",
+  ],
   /**
    * Pushes (`owner-request-push.ts`): quieter than any screen. Never a card he put off (its notification goes), nor one
-   * the gate holds even while it shows on his screens (`isVisibleWhileHeld`: a bad moment is no time to buzz, the
-   * gate's ruling); that last one by its delivery (`notDelivered`), since `held` here keeps those visible.
+   * whose push the gate holds while it shows on his screens; that last one by its delivery (`notDelivered`), since `held`
+   * here is only the hold that hides a card.
    */
   push: [
     "not open",

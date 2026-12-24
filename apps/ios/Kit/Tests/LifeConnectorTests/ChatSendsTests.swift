@@ -1,6 +1,7 @@
 @testable import LifeActions
 @testable import LifeMessaging
 @testable import LifeReadState
+@testable import LifeTransport
 @testable import LifeWire
 import Foundation
 import Synchronization
@@ -79,11 +80,10 @@ private final class Box<T>: @unchecked Sendable {
 private typealias Flag = Box<Bool>
 
 @MainActor private func sends(
-    _ entry: Entry, now: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 0) },
-    handBack: @escaping @MainActor (String) async -> Void = { _ in }
+    _ entry: Entry, now: @escaping @Sendable () -> Date = { Date(timeIntervalSince1970: 0) }
 ) -> ChatSends {
     let answer: ChatSends.AnswerSend = { answer, _, asked in await entry.answer(answer, asked) }
-    let sends = ChatSends(now: now, newest: { _ in msg(9) }, handBackMatter: handBack, answerSend: answer)
+    let sends = ChatSends(now: now, newest: { _ in msg(9) }, answerSend: answer)
     sends.giveBack = { entry.returned.append($0) }
     return sends
 }
@@ -288,34 +288,47 @@ private typealias Flag = Box<Bool>
     #expect(sends.redrafting.isEmpty && sends.movedBy == nil)
 }
 
-@Test @MainActor internal func anEditedAgentDraftTracksEditedWordsAndReplacementRefUntilShown() async throws {
+/// His edit saved to a draft sends nothing: no bubble of his stands in for it, and a draft he has rewritten is never
+/// shown as being redrafted when a new message stops its Send.
+@Test @MainActor func aSavedEditStandsInForNothingAndIsNeverRedrafted() async throws {
     let entry = Entry()
-    let chatSends: ChatSends = sends(entry)
+    let sends = sends(entry)
     let submission = DraftEditSubmission(
         session: UUID(),
         edit: .init(ref: "dec_a", title: "To Ben", matter: nil, kind: .byHand(original: ["Hi", "15h"])),
         words: ["Hi", "15h30"])
-    let shown: ChatPage.DraftCard = try agentDraft(["Hi", "15h"])
-    let answer: Task<ChatAnswerEnd, Never> = Task {
-        await chatSends.answerDraft(.editThenSend(submission, option: "send"), ref: "dec_a", shown: shown)
-    }
+    let saving = Task { await sends.answerDraft(.edit(submission), ref: "dec_a") }
     while entry.asked.isEmpty { await Task.yield() }
-    #expect(
-        chatSends.activeDraft("dec_a")
-            == .init(originalRef: "dec_a", activeRef: "dec_a", draft: shown, words: ["Hi", "15h30"]))
-    await entry.end(.answered(ref: "dec_a_edited", try sent()))
-    _ = await answer.value
-    #expect(
-        chatSends.activeDraft("dec_a")
-            == .init(originalRef: "dec_a", activeRef: "dec_a_edited", draft: shown, words: ["Hi", "15h30"]))
-    chatSends.shown(byCards: ["dec_a_edited": 1])
-    #expect(chatSends.activeDraft("dec_a")?.activeRef == "dec_a_edited")
-    chatSends.shown(byCards: ["dec_a_edited": 2])
-    #expect(chatSends.activeDraft("dec_a") == nil)
+    #expect(entry.asked == [.edit(submission)] && sends.activeDraft("dec_a") == nil)
+    await entry.end(.answered(ref: "dec_a", .idle))
+    _ = await saving.value
+
+    let shown = try agentDraft(["Hi", "15h30"], isHandEdited: true)
+    let send = Task {
+        await sends.answerDraft(
+            .card(AnswerRequest(ref: "dec_a", options: ["send"])), ref: "dec_a", shown: shown, isHandEdited: true)
+    }
+    while entry.asked.count < 2 { await Task.yield() }
+    #expect(sends.activeDraft("dec_a")?.words == ["Hi", "15h30"])
+    await entry.end(.answered(ref: "dec_a", notSent("Not sent: Mai wrote since", wrote: "Mai")))
+    _ = await send.value
+    #expect(sends.redrafting.isEmpty && sends.activeDraft("dec_a") == nil && entry.returned.isEmpty)
+
+    // The same from its card or matter page, where no page of the chat stands in.
+    let away = Task {
+        await sends.answerDraft(
+            .card(AnswerRequest(ref: "dec_a", options: ["send"])), ref: "dec_a", isHandEdited: true)
+    }
+    while entry.asked.count < 3 { await Task.yield() }
+    await entry.end(.answered(ref: "dec_a", notSent("Not sent: Mai wrote since", wrote: "Mai")))
+    _ = await away.value
+    #expect(sends.redrafting.isEmpty)
 }
 
 /// Life's draft of `bubbles` for Ben's chat, as a chat page reads it (`drafts[]`, whole).
-private func agentDraft(_ bubbles: [String], ref: String = "dec_a") throws -> ChatPage.DraftCard {
+private func agentDraft(_ bubbles: [String], ref: String = "dec_a", isHandEdited: Bool = false) throws
+    -> ChatPage.DraftCard
+{
     let text: String = try wireText("life/read_messaging_chat_page_draft.json")
     var page: [String: Any] = try #require(try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
     var drafts: [[String: Any]] = try #require(page["drafts"] as? [[String: Any]])
@@ -323,6 +336,7 @@ private func agentDraft(_ bubbles: [String], ref: String = "dec_a") throws -> Ch
     var draft: [String: Any] = try #require(card["draft"] as? [String: Any])
     (draft["bubbles"], draft["text"]) = (bubbles, nil)
     (card["draft"], card["requestForOwner"]) = (draft, ref)
+    if isHandEdited { card["handEditedAt"] = "2026-11-18T10:00:00Z" }
     drafts[0] = card
     page["drafts"] = drafts
     let decoded: ChatPage = try JSONDecoder.wire.decode(
@@ -386,38 +400,6 @@ private func agentDraft(_ bubbles: [String], ref: String = "dec_a") throws -> Ch
     #expect(sends.activeDraft("dec_b") != nil)
     sends.stopHolding()
     #expect(sends.activeDraft("dec_b") == nil)
-}
-
-/// Case `try-again-after-block-sends` (an agent draft he changed): blocked, his changed words become his own draft
-/// before what he had typed, the matter goes back to Life once, and Send asks a new typed card seen up to the newest,
-/// never an answer on the edit's copy.
-@Test @MainActor func aChangedAgentDraftBlockedBecomesHisDraftAndReleasesItsMatter() async throws {
-    let entry = Entry()
-    let handedBack = Box<[String]>([])
-    let handBack: @MainActor (String) async -> Void = { handedBack.value.append($0) }
-    let sends = sends(entry, handBack: handBack)
-    let slot = Box(ComposerStore<String>.Slot())
-    slot.value.text = "hey"
-    slot.value.seenUpTo = msg(3)
-    sends.giveBack = { slot.value.giveBack($0, file: \.id) }
-    let submission = DraftEditSubmission(
-        session: UUID(), edit: .init(ref: "dec_a", title: "To Ben", matter: "mat_1", kind: .byHand(original: ["Hi"])),
-        words: ["Hello Ben"])
-    let answer = Task { await sends.answerDraft(.editThenSend(submission, option: "send"), ref: "dec_a") }
-    while entry.asked.isEmpty { await Task.yield() }
-    await entry.end(.answered(ref: "dec_b", notSent("Not sent: Mai wrote since", wrote: "Mai")))
-    _ = await answer.value
-    #expect(sends.redrafting == ["dec_a"])
-    #expect(handedBack.value == ["mat_1"])
-    #expect(slot.value.bubbles.map(\.words) == ["Hello Ben", "hey"])
-    let mine = try #require(slot.value.ownerComposedMessage(into: ben, isTranslated: false, files: [], newest: msg(9)))
-    #expect(mine.seenUpTo == msg(9))
-    let again = Task { await sends.send(mine) }
-    while entry.asked.count < 2 { await Task.yield() }
-    #expect(entry.typed.map(\.words) == [["Hello Ben", "hey"]])
-    #expect(entry.cards.isEmpty)
-    await entry.end(.answered(ref: "dec_1", try sent()))
-    await again.value
 }
 
 /// Case `bubble-run-stop-retries-remainder` (the Sends' half): Try again on a run that stopped answers its remainder.
@@ -527,7 +509,7 @@ private func agentDraft(_ bubbles: [String], ref: String = "dec_a") throws -> Ch
     let submission = DraftEditSubmission(
         session: UUID(), edit: .init(ref: "dec_1", title: "To Ben", matter: nil, kind: .byHand(original: ["Hi"])),
         words: ["Hello"])
-    #expect(await store.answerSend(.editThenSend(submission, option: "send"), in: page) == .outOfReach)
+    #expect(await store.answerSend(.edit(submission), in: page) == .outOfReach)
     #expect(edits.value == 0)
     // Gone just after the ask: the card stays asked (it lapses silently), nothing answers it.
     outOfReach.value = false
@@ -589,26 +571,28 @@ private func agentDraft(_ bubbles: [String], ref: String = "dec_a") throws -> Ch
     #expect(life.typedAsks.withLock { $0 }.first?.sameSecond == nil)  // msg 3 is alone in its second
 }
 
-/// Case `edit-as-is-answers-returned-ref` (the entry's half): an agent draft he changed is edited once, then Send
-/// answers the copy the edit returned.
-@Test @MainActor func aChangedAgentDraftAnswersTheCopy() async {
+/// Case `edit-saves-and-sends-nothing` (the entry's half): a draft he changed is saved once, and nothing is answered:
+/// its Send is his next tap.
+@Test @MainActor func aChangedAgentDraftIsSavedAndSendsNothing() async {
     let life = FakeLife()
     let store = await messaging(life, outOfReach: Flag(false))
-    let answered = Box<[AnswerRequest]>([])
-    store.answer = { request, _ in
-        answered.value.append(request)
+    let (answered, saved) = (Box(0), Box(0))
+    store.answer = { _, _ in
+        answered.value += 1
         return .idle
     }
-    store.commitDraftEdit = { _, _ in AnswerResult.EditedCard(ref: "dec_2", cardVersion: "0000000000000000") }
+    store.commitDraftEdit = { _, _ in
+        saved.value += 1
+        return AnswerResult.EditedCard(ref: "dec_1", cardVersion: "0000000000000000")
+    }
     let submission = DraftEditSubmission(
         session: UUID(), edit: .init(ref: "dec_1", title: "To Ben", matter: nil, kind: .byHand(original: ["Hi"])),
         words: ["Hello"])
-    _ = await store.answerSend(.editThenSend(submission, option: "send"), in: page)
-    #expect(answered.value.map(\.ref) == ["dec_2"])
+    #expect(await store.answerSend(.edit(submission), in: page) == .answered(ref: "dec_1", .idle))
+    #expect(saved.value == 1 && answered.value == 0)
 }
 
-/// Regression: re-pairing between submit/edit and answer threads the originally captured `PairedLife` through both
-/// `commitDraftEdit` and `answer`, so `AnswerRoute.of` refuses as `.notPaired` instead of sending to the new Life.
+/// Regression: re-pairing between submit and answer threads the originally captured `PairedLife` through to `answer`, so `AnswerRoute.of` refuses as `.notPaired` instead of sending to the new Life.
 @Test @MainActor internal func answerSendThreadsCapturedPairedLifeAcrossRePair() async throws {
     let life: FakeLife = .init()
     let store: MessagingStore = await messaging(life, outOfReach: Flag(false))
@@ -618,7 +602,6 @@ private func agentDraft(_ bubbles: [String], ref: String = "dec_a") throws -> Ch
     store.pairedLife = { activePaired.withLock { $0 } }
 
     let answerLives: Box<[PairedLife]> = .init([])
-    let editLives: Box<[PairedLife]> = .init([])
     store.answer = { request, captured in
         answerLives.value.append(captured)
         let currentGen: Int = generation.withLock { $0 }
@@ -641,25 +624,6 @@ private func agentDraft(_ bubbles: [String], ref: String = "dec_a") throws -> Ch
     let typedEnd: ChatAnswerEnd = await store.answerSend(.typed(card("Hi")), in: page)
     #expect(typedEnd == .answered(ref: "dec_000000000001", .failed(ActionFailure(.notPaired), steps: [])))
     #expect(answerLives.value == [PairedLife(origin: lifeA, generation: 0)])
-
-    // Re-pair mid-flight between commitDraftEdit and answer.
-    let genBeforeEdit: Int = generation.withLock { $0 }
-    store.commitDraftEdit = { _, captured in
-        editLives.value.append(captured)
-        let nextGen: Int = generation.withLock { value in
-            value += 1
-            return value
-        }
-        activePaired.withLock { $0 = PairedLife(origin: lifeB, generation: nextGen) }
-        return AnswerResult.EditedCard(ref: "dec_2", cardVersion: "0000000000000000")
-    }
-    let submission: DraftEditSubmission = .init(
-        session: UUID(), edit: .init(ref: "dec_1", title: "To Ben", matter: nil, kind: .byHand(original: ["Hi"])),
-        words: ["Hello"])
-    let editEnd: ChatAnswerEnd = await store.answerSend(.editThenSend(submission, option: "send"), in: page)
-    #expect(editEnd == .answered(ref: "dec_2", .failed(ActionFailure(.notPaired), steps: [])))
-    #expect(editLives.value == [PairedLife(origin: lifeB, generation: genBeforeEdit)])
-    #expect(answerLives.value.last == PairedLife(origin: lifeB, generation: genBeforeEdit))
 }
 
 /// The chat page changes its draft through the draft's own card (plan 2026-12-18-unified-draft, decision 8): a quick edit
@@ -780,7 +744,7 @@ private func agentDraft(_ bubbles: [String], ref: String = "dec_a") throws -> Ch
     let words = try #require(guessed.draft)
     let destination = DraftDestination(
         draft: words, name: "Kit", network: "WhatsApp", isGuessed: guessed.isRecipientGuessed)
-    #expect(destination.goesTo == "Goes to ~ Kit on WhatsApp" && destination.sendLabel == "Send to ~ Kit")
+    #expect(destination.sendLabel == "Send to ~ Kit")
 }
 
 // MARK: The composer's words
@@ -817,8 +781,8 @@ private func agentDraft(_ bubbles: [String], ref: String = "dec_a") throws -> Ch
     #expect(later.bubbles.map(\.words) == ["On my way", "Parfait", "à 8h alors", "Also"])
 }
 
-/// Regression case `outgoing-translation-exact` (a Send given back): his own words come back with the translation he
-/// reworded and its back-translation, his photo and his reply, so the same Send makes the same draft; a photo alone
+/// Regression case `outgoing-translation-exact` (a Send given back): his own words come back with their translation
+/// and what it says back, his photo and his reply, so the same Send makes the same draft; a photo alone
 /// brings back no empty row.
 @Test @MainActor func aGivenBackSendComesBackAsComposed() throws {
     var slot = ComposerStore<String>.Slot()
@@ -826,10 +790,9 @@ private func agentDraft(_ bubbles: [String], ref: String = "dec_a") throws -> Ch
         ComposerBubble(
             words: "On my way", translated: "ไปแล้วนะ", translatedFrom: "On my way", backTranslation: "Going now")
     ]
-    slot.bubbles[0].isReworded = true
     slot.target = .reply(msg(2))
     let sent = try #require(slot.ownerComposedMessage(into: ben, isTranslated: true, files: [photo], newest: msg(3)))
-    #expect(sent.draft.translation == "Going now")
+    #expect(sent.draft.translation == "On my way")
     var back = ComposerStore<String>.Slot()
     back.giveBack([sent.returned], file: \.id)
     #expect(back.bubbles == slot.bubbles)
@@ -908,7 +871,11 @@ private func agentDraft(_ bubbles: [String], ref: String = "dec_a") throws -> Ch
     func decoded<V: Decodable>(_ type: V.Type, _ name: String) throws -> V {
         try JSONDecoder.wire.decode(type, from: Data(wireText("life/\(name).json").utf8))
     }
-    #expect(try decoded(TranslatedText.self, "adapt_message_to_chat_language").text == "ส่งให้แล้วนะครับ")
+    #expect(
+        try decoded(TranslatedText.self, "adapt_message_to_chat_language")
+            == TranslatedText(
+                text: "ส่งให้แล้วนะครับ", back: "I have sent it to you",
+                differs: "Thai makes you sound a little more polite here."))
     #expect(try decoded(OwnerMessageSubmission.self, "submit_request_for_owner_typed").ref == "dec_000000000001")
     #expect(try decoded(ChatActAnswer.self, "act_in_chat_done").done == true)
     #expect(try decoded(ChatActAnswer.self, "act_in_chat_skipped").skipped != nil)
@@ -1018,4 +985,22 @@ private func agentDraft(_ bubbles: [String], ref: String = "dec_a") throws -> Ch
     #expect(sends.refusal != nil)
     sends.clearRefusal()
     #expect(sends.refusal == nil)
+}
+
+/// The Mac reads a card's files whole before it answers: only that call waits longer.
+@Test func askingACardWithFilesWaitsLongerThanOneWithWordsAlone() async throws {
+    let host = newHost()
+    let waits = Mutex<[TimeInterval]>([])
+    let session = Stub.session(host: host) { request in
+        waits.withLock { $0.append(request.timeout) }
+        return .json(resultMessage(#"{"ref":"dec_1","cardVersion":"v1"}"#))
+    }
+    let life = LifeSession(
+        store: MemoryStore(credentials(host: host)), oauth: LifeOAuth(session: session) { epoch }
+    ) { epoch }
+    let api = MCPLifeAPI(client: MCPClient(session: life, urlSession: session))
+    let target = PairedLife(origin: testURL("https://\(host)"), generation: 0).target
+    _ = try await api.submitOwnerComposedMessage(card("hi"), for: target)
+    _ = try await api.submitOwnerComposedMessage(card("hi", files: [photo]), for: target)
+    #expect(waits.withLock { $0 } == [MCPClient.readTimeoutSeconds, MCPClient.askWithFilesTimeoutSeconds])
 }

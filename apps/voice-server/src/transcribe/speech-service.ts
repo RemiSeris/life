@@ -3,13 +3,8 @@
 // stored; only what comes back is kept, with its provenance.
 import { z } from "zod";
 
-import type { Switches } from "../store/index";
 import { switches } from "../store/index";
-import type {
-  CloudSpeechScope,
-  IdentityConfig,
-  TranscriptionConfig,
-} from "./config";
+import type { IdentityConfig, TranscriptionConfig } from "./config";
 import type { Priority } from "./mai-slots";
 
 export const EMBEDDING_DIMENSIONS = 192;
@@ -17,7 +12,12 @@ export const EMBEDDING_DIMENSIONS = 192;
 // Why a call can't be answered now.
 export type Unanswered =
   | { error: "identity_busy"; retryAfter: string }
-  | { error: "invalid_audio" | "identity_unavailable"; message: string };
+  | {
+      error: "invalid_audio" | "identity_unavailable";
+      message: string;
+      /** Nothing listened, so the service never saw this audio. */
+      unreached?: true;
+    };
 
 const Ranges = z.object({
   embeddings: z.array(
@@ -60,11 +60,20 @@ export const Heard = z.object({
 });
 export type Heard = z.infer<typeof Heard>;
 
-// Fast composer dictation answer from POST /dictate: Parakeet Ultra words, plus clip-level language on finals.
+const Phrase = z.object({
+  language: z.string(),
+  /** Its probability of each language. */
+  scores: z.record(z.string(), z.number()),
+  /** Whether Parakeet wrote words for it. */
+  worded: z.boolean(),
+});
+export type Phrase = z.infer<typeof Phrase>;
+
+// Fast composer dictation answer from POST /dictate: Parakeet Ultra words, plus on finals what VoxLingua107 says of each phrase.
 export const Dictated = z.object({
   durationSeconds: z.number().nonnegative(),
-  language: z.string().nullish(),
   models: z.record(z.string(), z.string()),
+  phrases: z.array(Phrase),
   words: z.array(
     z.object({ end: z.number(), start: z.number(), text: z.string() })
   ),
@@ -108,121 +117,13 @@ export const speechServiceSet = (
   config.IDENTITY_SECRET !== undefined &&
   config.IDENTITY_SECRET !== "";
 
-const isCloudChoice = (mode: string): mode is "hybrid" | "mai" =>
-  mode === "hybrid" || mode === "mai";
-
-const isCloudGranted = (config: TranscriptionConfig, mode: "hybrid" | "mai") =>
-  Boolean(config.OPENROUTER_API_KEY) && config.LIFE_CLOUD_SPEECH_SCOPE === mode;
-
-/** Effective transcriber mode for this config: `"local"` unless the DB switch, API key, and host grant all match `"hybrid"` or `"mai"`. */
-export const effectiveTranscriber = (
-  config: TranscriptionConfig
-): Switches["transcriber"] => {
-  const mode = switches().transcriber;
-  return isCloudChoice(mode) && isCloudGranted(config, mode) ? mode : "local";
-};
-
-/** What a MAI send is for: the transcriber's `hybrid` turns or `mai` whole recording, or a `wake` clip. */
-export type MaiUse = CloudSpeechScope | "wake";
-
-/**
- * Why MAI cannot be called now for every use in `required`, or null when each is explicitly authorized: by switch,
- * host ceiling and key for the transcriber's; by `wakeClipDisallowed` for a wake clip.
- */
-export function maiDisallowed(
-  config: TranscriptionConfig,
-  required?: MaiUse | MaiUse[]
-): string | null {
-  const uses = Array.isArray(required) ? required : [required];
-  if (uses.length === 0) {
-    return "no MAI use is named";
-  }
-  for (const use of uses) {
-    const why =
-      use === "wake"
-        ? wakeClipDisallowed(config)
-        : transcriberDisallowed(config, use);
-    if (why !== null) {
-      return why;
-    }
-  }
-  return null;
-}
-
-/**
- * Why a marked job's wake clip cannot go to MAI now: his `heyLife` and `heyLifeTranscriber` (`mai`) switches, and
- * the host's own grant (`LIFE_WAKE_CLIP_GRANTED`, given only for that choice) with the key. Null when all hold.
- */
-export function wakeClipDisallowed(config: TranscriptionConfig): string | null {
-  if (!switches().transcription) {
-    return "transcription is switched off";
-  }
-  if (!switches().heyLife) {
-    return "Hey Life is off";
-  }
-  if (switches().heyLifeTranscriber !== "mai") {
-    return "Hey Life transcriber is local: audio stays on the Mac";
-  }
-  if (config.wakeClipGranted !== true) {
-    return "the wake clip's cloud send is not granted";
-  }
-  if (
-    config.OPENROUTER_API_KEY === undefined ||
-    config.OPENROUTER_API_KEY === ""
-  ) {
-    return "OpenRouter API key is not set";
-  }
-  return null;
-}
-
-function transcriberDisallowed(
-  config: TranscriptionConfig,
-  required?: CloudSpeechScope
-): string | null {
-  if (!switches().transcription) {
-    return "transcription is switched off";
-  }
-  const mode = switches().transcriber;
-  if (!isCloudChoice(mode)) {
-    return "transcriber is local: audio stays on the Mac";
-  }
-  if (
-    config.OPENROUTER_API_KEY === undefined ||
-    config.OPENROUTER_API_KEY === ""
-  ) {
-    return "OpenRouter API key is not set";
-  }
-  if (config.LIFE_CLOUD_SPEECH_SCOPE === undefined) {
-    return "cloud speech scope is not granted";
-  }
-  if (config.LIFE_CLOUD_SPEECH_SCOPE !== mode) {
-    return "cloud speech scope does not match transcriber";
-  }
-  if (required && mode !== required) {
-    return "transcription choice changed";
-  }
-  return null;
-}
-
-/** Why remote composer dictation via MAI cannot be called now, or null when explicitly granted by the host. */
-/** Why remote composer dictation via MAI cannot be called now, or undefined when explicitly granted by the host. */
-export const remoteDictationDisallowed = (
-  config: TranscriptionConfig
-):
-  | "remote dictation is not granted"
-  | "OpenRouter API key is not set"
-  | undefined => {
-  if (config.remoteDictationGranted !== true) {
-    return "remote dictation is not granted";
-  }
-  if (
-    config.OPENROUTER_API_KEY === undefined ||
-    config.OPENROUTER_API_KEY === ""
-  ) {
-    return "OpenRouter API key is not set";
-  }
-  return undefined;
-};
+/** The speech service also hears words. One that only recognizes voices refuses `/transcribe` and `/dictate`. */
+export const isSpeechServiceTranscribing = (
+  config: IdentityConfig
+): config is IdentityConfig & {
+  IDENTITY_SECRET: string;
+  IDENTITY_URL: string;
+} => speechServiceSet(config) && config.IDENTITY_TRANSCRIPTION !== "off";
 
 // One POST of an Ogg Opus file to the service, and what its answer means. Busy while transcription
 // is switched off (the caller tries again later).
@@ -271,7 +172,15 @@ async function post<T>(
       ]),
     });
   } catch (error) {
-    return { error: "identity_unavailable", message: String(error) };
+    return {
+      error: "identity_unavailable",
+      message: String(error),
+      // Bun 1.4 names it "ConnectionRefused", 1.5 "ECONNREFUSED".
+      ...(error instanceof Error &&
+        "code" in error &&
+        (error.code === "ConnectionRefused" ||
+          error.code === "ECONNREFUSED") && { unreached: true }),
+    };
   }
   return await parseSpeechServiceAnswer(res, schema);
 }
@@ -309,6 +218,11 @@ async function parseSpeechServiceAnswer<T>(
 // one, measured on the Mac, 11 Nov 2026), and a call must end within the service's 120 s.
 const RANGES_PER_CALL = 25;
 
+// `early` work (a "Hey Life" heard while he still talks) waits its turn in the service as ordinary work does, but
+// isn't held off by the live words of that same ask. Marked `X-Early`, its voices are kept for the check that follows
+// and no language is judged.
+type SpeechPriority = Priority | "early";
+
 // One embedding per `[start, end]` range (seconds) of an Ogg Opus file, in order; null for a range
 // the service could not use (past the end of the audio, or under half a second). `isHeld` is asked
 // before each call, as the audio leaves: null when it held one back.
@@ -317,7 +231,7 @@ export async function embedRanges(
   ogg: Uint8Array,
   ranges: [number, number][],
   isHeld: () => boolean,
-  priority: Priority = "ordinary",
+  priority: SpeechPriority = "ordinary",
   {
     localOnly = false,
     signal,
@@ -353,6 +267,7 @@ export async function embedRanges(
     const said = await post(config, "/embed-ranges", ogg, Ranges, {
       headers: {
         ...(priority === "interactive" && { "X-Priority": "interactive" }),
+        ...(priority === "early" && { "X-Early": "1" }),
         "X-Ranges": JSON.stringify(ranges.slice(i, i + RANGES_PER_CALL)),
       },
       proxy: false,
@@ -374,34 +289,50 @@ export async function transcribeBlock(
   config: TranscriptionConfig,
   ogg: Uint8Array,
   signal?: AbortSignal,
-  priority: Priority = "ordinary"
+  priority: SpeechPriority = "ordinary"
 ): Promise<{ heard: Heard } | Unanswered> {
   if (priority === "ordinary" && isDictationPriorityActive()) {
     return { error: "identity_busy", retryAfter: "2" };
   }
   const said = await post(config, "/transcribe", ogg, Heard, {
     // The owner waiting at a field: the service's own waiting place, ahead of every other request.
-    headers: priority === "interactive" ? { "X-Priority": "interactive" } : {},
+    headers: {
+      ...(priority === "interactive" && { "X-Priority": "interactive" }),
+      ...(priority === "early" && { "X-Early": "1" }),
+    },
     signal,
   });
   return "answer" in said ? { heard: said.answer } : said;
 }
 
+// Loads the models a wake's `/transcribe` and `/embed-ranges` use, where an idle stretch unloaded them. No audio goes.
+export const warmSpeechService = async (
+  config: IdentityConfig
+): Promise<{ answer: unknown } | Unanswered> =>
+  await post(
+    config,
+    "/warm",
+    new Uint8Array(),
+    z.object({ ok: z.literal(true) })
+  );
+
 export const isLocalSpeechService = (config: IdentityConfig): boolean =>
-  speechServiceSet(config) &&
+  isSpeechServiceTranscribing(config) &&
   ["127.0.0.1", "localhost", "[::1]"].includes(
     new URL(config.IDENTITY_URL).hostname
   );
 
 // Composer recordings may only reach the speech helper on this computer, even on a redirect.
-// Uses POST /dictate with full pipeline priority (Parakeet-only on previews; clip-level language on finals).
+// Uses POST /dictate with full pipeline priority (Parakeet-only on previews; languages on finals).
+// `isResumable`: the composer's own recording, so the service hears only what its earlier previews had not settled.
 export const transcribeComposer = async (
   config: IdentityConfig,
   ogg: Uint8Array,
   {
     isPreview = false,
+    isResumable = false,
     signal,
-  }: { isPreview?: boolean; signal?: AbortSignal } = {}
+  }: { isPreview?: boolean; isResumable?: boolean; signal?: AbortSignal } = {}
 ): Promise<{ answer: Dictated } | Unanswered> => {
   if (!isLocalSpeechService(config)) {
     return {
@@ -410,11 +341,13 @@ export const transcribeComposer = async (
     };
   }
   const previewHeader = "X-Preview";
+  const resumableHeader = "X-Resumable";
   return await withDictationPriority(() =>
     post(config, "/dictate", ogg, Dictated, {
       headers: {
         "X-Priority": "interactive",
         ...(isPreview ? { [previewHeader]: "1" } : {}),
+        ...(isResumable ? { [resumableHeader]: "1" } : {}),
       },
       redirect: "error",
       signal,

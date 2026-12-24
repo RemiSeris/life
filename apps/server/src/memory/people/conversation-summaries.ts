@@ -2,33 +2,38 @@ import { z } from "zod";
 
 import { DAY } from "../../core/clock";
 import { readChangeStamp } from "../../core/file-stamp";
-import { sha256Hasher } from "../../core/hash";
 import { CONVERSATION_ENDS_AFTER } from "../../core/quiet";
 import { redact } from "../../core/redact";
 import { isPromptFamily } from "../../models/prompt-parts";
 import type { ModelAnalysisResult } from "../../records/model-analysis-result";
 import { SUMMARY_READ } from "../../records/model-analysis-result";
-import { readSpokenTurns } from "../../sources/voice-server/voice-server-conversations";
+import { readSpokenTurns } from "../../voice-server/voice-server-conversations";
 import {
   openStore,
   readStore,
   storeFiles,
   withCaughtUpStore,
-} from "../../sources/voice-server/voice-store";
+  withStore,
+} from "../../voice-server/voice-store";
 import {
-  LIVE,
+  digestTurnsUpTo,
   parseTurnRef,
   turnRef,
-} from "../../sources/voice-server/voice-turns";
+} from "../../voice-server/voice-turns";
 import { deletionsNow } from "../corrections/corrections";
 import type { Deletions } from "../corrections/deletions";
-import { deletedAtOf, isCut, isGone } from "../corrections/deletions";
+import { deletedAtOf, isCut, isGone, refKeyOf } from "../corrections/deletions";
 import { OWNER } from "../identity/read-truth";
 import { chunks } from "../runs/run";
 import { CORRECTIONS, READ_REPLIES } from "../store/memory-paths";
 import { dayStart, localDate, time } from "../time/zone-store";
 import { locate } from "../units/quote-check";
 import { listening } from "../units/sources";
+import type { TwinDeletions } from "../units/twin-deletions";
+import {
+  readTwinDeletions,
+  turnsWithDeletedTwin,
+} from "../units/twin-deletions";
 import { voiceUnitId } from "../units/unit-ids";
 import { transcripts } from "../units/unit-words";
 import { clip } from "../units/units";
@@ -140,9 +145,14 @@ const isTurnInvalidated = (
     hasDeletedUnit: boolean;
     order: ReadonlyMap<string, number>;
     turns: readonly SpokenTurn[];
+    twins: TwinDeletions;
   }
 ): boolean => {
   const ref = turnRefOf(k);
+  const twinAt = ctx.twins.get(refKeyOf(ref));
+  if (twinAt !== undefined && lineAt < twinAt) {
+    return true;
+  }
   if (isGone(ref, ctx.d) || isTurnUnitGone(k, ctx)) {
     return true;
   }
@@ -163,6 +173,7 @@ const isSummaryValid = (
     talkId: Int32Array;
     talkTainted: ReadonlyMap<number, { at: string; idx: number }[]>;
     turns: readonly SpokenTurn[];
+    twins: TwinDeletions;
   }
 ): boolean => {
   if (line.messages.some((k) => !ctx.order.has(k))) {
@@ -251,17 +262,19 @@ const taintedAtOf = (
   t: SpokenTurn,
   d: Deletions,
   hasDeletedUnit: boolean,
-  unitOf: (turn: SpokenTurn) => string
+  unitOf: (turn: SpokenTurn) => string,
+  twins: TwinDeletions
 ): string | undefined => {
   const ref = turnRef(t.jobId, t.turnIndex, t.at);
   if (isGone(ref, d) || isCut(ref, d)) {
     return deletedAtOf(ref, d) ?? "\uFFFF";
   }
+  const twinAt = twins.get(refKeyOf(ref));
   if (!hasDeletedUnit) {
-    return undefined;
+    return twinAt;
   }
   const unit = unitOf(t);
-  return isGone(unit, d) ? (deletedAtOf(unit, d) ?? "\uFFFF") : undefined;
+  return isGone(unit, d) ? (deletedAtOf(unit, d) ?? "\uFFFF") : twinAt;
 };
 
 /** Maps each spoken conversation id to the `(orderIndex, deletedAt)` pairs of its deleted or cut turns. */
@@ -269,7 +282,8 @@ const talkTaintedOf = (
   turns: readonly SpokenTurn[],
   talkId: Int32Array,
   d: Deletions,
-  hasDeletedUnit: boolean
+  hasDeletedUnit: boolean,
+  twins: TwinDeletions
 ): Map<number, { at: string; idx: number }[]> => {
   const tainted = new Map<number, { at: string; idx: number }[]>();
   if (d.refs.size === 0 && d.cuts.size === 0) {
@@ -281,7 +295,7 @@ const talkTaintedOf = (
     const at =
       talk === undefined
         ? undefined
-        : taintedAtOf(t, d, hasDeletedUnit, unitOf);
+        : taintedAtOf(t, d, hasDeletedUnit, unitOf, twins);
     if (talk !== undefined && at !== undefined) {
       tainted.set(talk, [...(tainted.get(talk) ?? []), { at, idx }]);
     }
@@ -299,70 +313,56 @@ let heldCache: HeldCacheEntry | undefined;
 
 let voiceStampMemo: { digest: string; key: string } | undefined;
 
-const VOICE_SUMMARY_DIGEST_HEX = 16;
+const isSummaryLine = (l: ModelAnalysisResult): l is SummaryLine =>
+  l.read === SUMMARY_READ && isPromptFamily(l.madeBy.prompt, PROMPT);
 
-const summaryLinesOf = (where = READ_REPLIES): SummaryLine[] =>
-  readRepliesOfRead(SUMMARY_READ, where)
-    .flat()
-    .filter(
-      (l): l is SummaryLine =>
-        l.read === SUMMARY_READ && isPromptFamily(l.madeBy.prompt, PROMPT)
-    );
+/** A month file's summaries so far: how many, and their latest turn instant ("" none, undefined once one is not UTC ISO). */
+interface SummarySpan {
+  /** How many of the file's lines are counted in. */
+  counted: number;
+  maxAt: string | undefined;
+  summaries: number;
+}
 
-/** Latest turn instant referenced by any stored summary, or undefined if any timestamp is not UTC ISO. */
-const maxSummaryAtOf = (lines: readonly SummaryLine[]): string | undefined => {
-  let maxAt = "";
-  for (const line of lines) {
-    for (const key of line.messages) {
-      const ref = turnRefOf(key);
-      const at = ref.slice(ref.indexOf("@") + 1);
-      if (!at.endsWith("Z")) {
-        return undefined;
-      }
-      if (at > maxAt) {
-        maxAt = at;
+/** Each month file's span, by its lines as `readAppended` keeps them: only the lines appended since are read. */
+const spanOfFile = new WeakMap<readonly ModelAnalysisResult[], SummarySpan>();
+
+const laterOf = (a: string | undefined, b: string | undefined) => {
+  if (a === undefined || b === undefined) {
+    return undefined;
+  }
+  return b > a ? b : a;
+};
+
+const instantOf = (key: string) => {
+  const ref = turnRefOf(key);
+  const at = ref.slice(ref.indexOf("@") + 1);
+  return at.endsWith("Z") ? at : undefined;
+};
+
+const summarySpanOf = (lines: readonly ModelAnalysisResult[]): SummarySpan => {
+  const span = spanOfFile.get(lines) ?? { counted: 0, maxAt: "", summaries: 0 };
+  for (const line of lines.slice(span.counted)) {
+    if (isSummaryLine(line)) {
+      span.summaries += 1;
+      for (const key of line.messages) {
+        span.maxAt = laterOf(span.maxAt, instantOf(key));
       }
     }
   }
-  return maxAt === "" ? undefined : maxAt;
+  span.counted = lines.length;
+  spanOfFile.set(lines, span);
+  return span;
 };
 
-const VOICE_DIGEST_COLUMNS =
-  "t.job_id || char(31) || t.turn_index || char(31) || t.conversation_id || char(31) || t.start_at || char(31) || coalesce(t.end_at, '') || char(31) || coalesce(t.person_id, '') || char(31) || coalesce(t.person_name, '') || char(31) || t.is_owner";
-
-const hashStoreTurnsUpTo = (
-  db: ReturnType<typeof readStore>["db"],
-  maxAt: string | undefined
-): string => {
-  const refolding =
-    db
-      .query<{ refolding: number }, []>(
-        "select refolding from feed_state where id = 1"
-      )
-      .get()?.refolding ?? 0;
-  if (refolding !== 0) {
-    return "refolding";
-  }
-  const hash = sha256Hasher();
-  const sql = `select ${VOICE_DIGEST_COLUMNS} as row from turns t join conversations c on c.id = t.conversation_id where ${LIVE}${maxAt === undefined ? "" : " and t.start_at <= ?"} order by t.start_at, t.job_id, t.turn_index`;
-  const rows =
-    maxAt === undefined
-      ? db.query<{ row: string }, []>(sql).iterate()
-      : db.query<{ row: string }, [string]>(sql).iterate(maxAt);
-  for (const { row } of rows) {
-    hash.update(`${row}\n`);
-  }
-  return hash.digest("hex").slice(0, VOICE_SUMMARY_DIGEST_HEX);
-};
-
-/** Streams live turns up to `maxAt` into a sha256 digest without materializing turn objects or re-triggering on newer turns. */
+/** The digest of the live turns up to `maxAt` (`digestTurnsUpTo`), so a newer turn re-triggers nothing. */
 const readVoiceSummaryDigestFromStore = (maxAt: string | undefined): string => {
   try {
     const store = readStore();
     try {
-      return store.db.transaction(() => hashStoreTurnsUpTo(store.db, maxAt))();
+      return digestTurnsUpTo(store, maxAt);
     } finally {
-      store.db.close();
+      store.close();
     }
   } catch {
     const voiceFile = storeFiles().file;
@@ -386,17 +386,22 @@ const readVoiceSummaryDigest = (maxAt: string | undefined): string => {
 /** What can change a stored summary's validity, even without a new summary reply; ignores turns strictly newer than the newest stored summary. */
 export const readSummaryValidationStamp = (
   where = READ_REPLIES,
-  knownLines?: readonly SummaryLine[]
+  files?: readonly (readonly ModelAnalysisResult[])[]
 ): string => {
   const correctionsStamp = readChangeStamp([CORRECTIONS]);
   if (!listening()) {
     return `false/${correctionsStamp}`;
   }
-  const lines = knownLines ?? summaryLinesOf(where);
-  if (lines.length === 0) {
+  const spans = (files ?? readRepliesOfRead(SUMMARY_READ, where)).map(
+    summarySpanOf
+  );
+  if (spans.every((s) => s.summaries === 0)) {
     return `true/empty/${correctionsStamp}`;
   }
-  return `true/${readVoiceSummaryDigest(maxSummaryAtOf(lines))}/${correctionsStamp}`;
+  const maxAt = spans
+    .map((s) => s.maxAt)
+    .reduce<string | undefined>(laterOf, "");
+  return `true/${readVoiceSummaryDigest(maxAt === "" ? undefined : maxAt)}/${correctionsStamp}`;
 };
 
 const matchesHeldCache = (
@@ -431,13 +436,14 @@ async function heldSummaries(
   where = READ_REPLIES,
   snapshot?: SpokenTurn[]
 ) {
-  const lines = summaryLinesOf(where);
+  const files = readRepliesOfRead(SUMMARY_READ, where);
+  const lines = files.flat().filter(isSummaryLine);
   if (lines.length === 0) {
     return { current: [], stale: new Set<string>() };
   }
   const validationStamp =
     snapshot === undefined && (open === openStore || open === readStore)
-      ? readSummaryValidationStamp(where, lines)
+      ? readSummaryValidationStamp(where, files)
       : undefined;
   if (validationStamp !== undefined) {
     const cached = matchesHeldCache(where, validationStamp, lines);
@@ -456,22 +462,54 @@ async function heldSummaries(
   if (!turns) {
     return { current: storedSummariesOf(lines), stale: new Set<string>() };
   }
-  const result = heldSummariesOf(lines, turns);
+  const d = deletionsNow();
+  const twins =
+    d.refs.size + d.cuts.size === 0
+      ? new Map<string, string>()
+      : await withStore(
+          (store) =>
+            readTwinDeletions(
+              store,
+              turns.map((t) => t.jobId),
+              d
+            ),
+          open
+        );
+  const result = heldSummariesOf(lines, turns, d, twins);
   if (validationStamp !== undefined) {
     storeHeldCache({ lines, validationStamp, value: result, where });
   }
   return result;
 }
 
+/** Whether a turn's copy in the other recording was deleted after `lineAt`; any turn may be while the store rebuilds. */
+const storedTwinCheckOf = (lines: SummaryLine[], d: Deletions) => {
+  try {
+    const twins = turnsWithDeletedTwin(
+      lines.flatMap((l) =>
+        l.messages.flatMap((k) => parseTurnRef(turnRefOf(k))?.jobId ?? [])
+      ),
+      d
+    );
+    return (key: string, lineAt: string) => lineAt < (twins.get(key) ?? "");
+  } catch {
+    return () => true;
+  }
+};
+
 /** Stored display while voice is off or rebuilding: newest non-overlapping lines, still honoring turn deletions/cuts. */
 function storedSummariesOf(lines: SummaryLine[]) {
   const d = deletionsNow();
+  const isTwinDeleted = storedTwinCheckOf(lines, d);
   const claimed = new Set<string>();
   return lines
     .toSorted((a, b) => b.at.localeCompare(a.at))
     .flatMap((line) => {
       const hidden = line.messages.some(
-        (k) => isGone(turnRefOf(k), d) || isCut(turnRefOf(k), d)
+        (k) =>
+          isGone(turnRefOf(k), d) ||
+          isCut(turnRefOf(k), d) ||
+          isTwinDeleted(refKeyOf(turnRefOf(k)), line.at)
       );
       if (hidden || line.messages.some((k) => claimed.has(k))) {
         return [];
@@ -511,20 +549,24 @@ const linkNextParts = (
 };
 
 /** Stored summary validity against one complete voice snapshot. */
-function heldSummariesOf(lines: SummaryLine[], turns: SpokenTurn[]) {
-  const d = deletionsNow();
+function heldSummariesOf(
+  lines: SummaryLine[],
+  turns: SpokenTurn[],
+  d: Deletions,
+  twins: TwinDeletions
+) {
   const hasDeletedUnit = [...d.refs.keys()].some((r) => r.startsWith("unit_"));
   const order = new Map<string, number>();
   for (const [i, t] of turns.entries()) {
     order.set(turnKey(t), i);
   }
   const talkId = talkIdsOf(turns);
-  const talkTainted = talkTaintedOf(turns, talkId, d, hasDeletedUnit);
+  const talkTainted = talkTaintedOf(turns, talkId, d, hasDeletedUnit, twins);
   // One choice for showing and for asking: a line counts when every one of its keys is still its turn's key in
   // the voice server's store and no live deletion/cut (or tainted earlier part) invalidates it; the newest such line
   // wins over any older line sharing a turn.
   const sorted = lines.toSorted((a, b) => b.at.localeCompare(a.at));
-  const ctx = { d, hasDeletedUnit, order, talkId, talkTainted, turns };
+  const ctx = { d, hasDeletedUnit, order, talkId, talkTainted, turns, twins };
   const validSet = new Set(sorted.filter((l) => isSummaryValid(l, ctx)));
   const claimed = new Set<string>();
   const current: HeldSummary[] = [];

@@ -1,4 +1,4 @@
-import { afterAll, expect, setSystemTime, test } from "bun:test";
+import { afterAll, expect, setSystemTime, spyOn, test } from "bun:test";
 import {
   existsSync,
   mkdirSync,
@@ -15,14 +15,17 @@ import { HOUR } from "../../core/clock";
 import { writeJson } from "../../core/files";
 import { rowsOf } from "../../core/jsonl";
 import { releasePath, takeOwned } from "../../core/lock";
+import * as logs from "../../core/log";
 import { LIFE_STATE_DIR } from "../../core/paths";
 import { HOME } from "../../core/platform";
 import { RESTIC_INCOMPLETE_ERROR } from "../../core/restic";
-import { SECRETS } from "../../core/secret";
+import { SECRETS, writeSecret } from "../../core/secret";
 import { setSettings, settings } from "../../core/settings";
 import { OwnerChange } from "../../records/owner-change";
 import { expectWire } from "../../test-data/connector/wire-fixture";
-import { OWNER_CHANGES } from "../settings/owner-changes";
+import { readBackup } from "../health/backup-status";
+import { OWNER_CHANGES } from "../health/owner-changes";
+import { readBackupTarget } from "../platform/backup-target";
 import {
   BACKUP_LOCK,
   BACKUP_STAGING,
@@ -30,11 +33,12 @@ import {
   backupLine,
   backupSettingsOf,
   cloudFoldersOf,
+  isBackupKeyUnsaved,
   isBackupReady,
   isLocalRepository,
   passwordOf,
-  readBackup,
-  readBackupTarget,
+  readUnsavedKey,
+  saidKeySaved,
   startBackup,
 } from "./backup";
 
@@ -216,9 +220,29 @@ test("backup start: one repository and key, no overwrite of existing backup", ()
       join(folder, "Life backup", "restic")
     );
     expect(() => startBackup(folder)).toThrow("already");
+    // Shown again until he says he saved it, then never: not even its being there is said.
+    expect(isBackupKeyUnsaved()).toBe(true);
+    expect(readUnsavedKey()).toBe(key);
+    saidKeySaved();
+    expect(isBackupKeyUnsaved()).toBe(false);
+    expect(() => readUnsavedKey()).toThrow("no key is waiting");
   } finally {
+    saidKeySaved();
     setSettings({ backup: before ?? null });
     rmSync(folder, { force: true, recursive: true });
+  }
+});
+
+test("a backup set before Life kept track, or by a restore, never asks him to save its key", (): void => {
+  const before = settings().backup;
+  writeSecret("backupKey", "made-up-restic-key");
+  setSettings({ backup: { repository: join(HOME, "made-up-backup") } });
+  try {
+    expect(isBackupKeyUnsaved()).toBe(false);
+    expect(() => readUnsavedKey()).toThrow("no key is waiting");
+  } finally {
+    rmSync(SECRETS.backupKey, { force: true });
+    setSettings({ backup: before ?? null });
   }
 });
 
@@ -300,9 +324,13 @@ test("exit 3 on Sunday is incomplete: preserves prior okAt, skips complete tag a
     return Promise.resolve({ code: 0, killed: null, stderr: "", stdout: "" });
   };
   try {
+    const log = spyOn(logs, "log");
+    const ends = () =>
+      log.mock.calls.filter(([kind]) => kind === "run.end").map(([, e]) => e);
     expect(
       await backup({ exec: fakeExec as never, stage: fakeStage })
     ).toMatchObject({ state: "failed" });
+    expect(ends()).toEqual([]);
     // Exit 3 must NOT tag complete and must NOT run forget --prune or check.
     expect(cmds.map((c) => c[1])).toStrictEqual(["cat", "backup"]);
     expect(cmds[1]).toContain("--host");
@@ -319,6 +347,9 @@ test("exit 3 on Sunday is incomplete: preserves prior okAt, skips complete tag a
     expect(
       await backup({ exec: fakeExec as never, stage: fakeStage })
     ).toMatchObject({ state: "ok" });
+    // Its end is in the log, so what the host did last night can be told from the log alone.
+    expect(ends()).toEqual([{ ms: expect.any(Number), step: "backup" }]);
+    log.mockRestore();
     expect(cmds.map((c) => c[1])).toStrictEqual([
       "cat",
       "backup",

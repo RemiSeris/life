@@ -6,13 +6,14 @@ import { AppointmentId } from "../../records/appointment";
 import {
   EpisodeId,
   InstructionId,
+  isoDateTime,
   SUBJECT_PREFIX,
   SubjectRef,
   UnitId,
 } from "../../records/fields";
 import { LedgerEntry } from "../../records/ledger-entry";
 import { ObservationId } from "../../records/observation";
-import { parseTurnRef } from "../../sources/voice-server/voice-turns";
+import { parseTurnRef } from "../../voice-server/voice-turns";
 import { answerIconOf, optionRoleOf } from "../../wire/answer-icon";
 import { MatterId } from "../../wire/matter-id";
 import { shownRecipientOf } from "../asks/draft";
@@ -58,6 +59,57 @@ export const parseThreadEntryRef = (ref: string) => {
   const n = THREAD_ENTRY.exec(ref)?.[1];
   return n ? Number(n) : undefined;
 };
+/** Whether a ref is a reminder's: its id, as its rings on the thread and a deletion name it. */
+export const isReminderRef = (ref: string) => /^rem_[0-9a-f]+$/u.test(ref);
+/**
+ * Screen words (glossary) as `fetch` and a deletion name them: one row (`screen-words:12`), or all between two instants
+ * (`screen-words:<from>/<to>`, `to` left out), of one app by its bundle id or Windows program (`…/com.example.app`) or of every one.
+ */
+const SCREEN_WORDS = "screen-words:";
+const SCREEN_ROW = /^[1-9]\d*$/;
+export const screenWordsRefOf = (row: number | ScreenWordsSpan) =>
+  typeof row === "number"
+    ? `${SCREEN_WORDS}${row}`
+    : `${SCREEN_WORDS}${[row.from, row.to, ...(row.app === undefined ? [] : [row.app])].join("/")}`;
+/** The span a ref names, its instants in UTC. */
+export interface ScreenWordsSpan {
+  app?: string;
+  from: string;
+  to: string;
+}
+/** What a screen words ref names, why it names nothing, or undefined for any other ref. Pure. */
+export function parseScreenWordsRef(
+  ref: string
+): { error: string } | { id: number } | { span: ScreenWordsSpan } | undefined {
+  if (!ref.startsWith(SCREEN_WORDS)) {
+    return undefined;
+  }
+  const rest = ref.slice(SCREEN_WORDS.length);
+  if (SCREEN_ROW.test(rest)) {
+    return { id: Number(rest) };
+  }
+  const [from, to, app, ...more] = rest.split("/");
+  const start = isoDateTime.safeParse(from).data;
+  const end = isoDateTime.safeParse(to).data;
+  if (
+    start === undefined ||
+    end === undefined ||
+    app === "" ||
+    more.length > 0 ||
+    Date.parse(start) >= Date.parse(end)
+  ) {
+    return {
+      error: `${ref} is no screen words: screen-words:<number>, or screen-words:<from>/<to>[/<app>] with two instants and their offset`,
+    };
+  }
+  return {
+    span: {
+      ...(app === undefined ? {} : { app }),
+      from: new Date(start).toISOString(),
+      to: new Date(end).toISOString(),
+    },
+  };
+}
 /** A chat ref (glossary): `chat:<source>|<chat key>`, as Messaging, the connector and links name a chat. */
 const CHAT = "chat:";
 /** A chat ref of `source`'s chat `chat` (its chat key). */
@@ -267,8 +319,8 @@ export function deepLinkOf(ref: string): string | null {
 }
 
 /**
- * Full `life://open?kind=requestForOwner&ref=…` deep link for any inbox ask/card ref (`dec_…`, `fix:…`, `move:…`, `obs_…`,
- * `person:inf_…`, `matter_…` new-matter card): stamps `kind=requestForOwner` so the phone always routes it to `.ask` even on
+ * Full `life://open?kind=requestForOwner&ref=…` deep link for any ask or card ref (`dec_…`, `fix:…`, `move:…`, `obs_…`,
+ * `person:inf_…`, a `matter_…` "looks done" check): stamps `kind=requestForOwner` so the phone always routes it to `.ask` even on
  * a cold launch before `ThreadRequests` has loaded. Pure.
  */
 export function askDeepLinkOf(ref: string): string {

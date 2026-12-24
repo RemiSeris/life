@@ -11,24 +11,23 @@ import { readMatterBookAndRecords } from "../../memory/matters/matters";
 import type {
   OwnerAnswer,
   StartAgent,
-} from "../../memory/owner-requests/answer-owner-request";
+} from "../../memory/needs-owner/answer-owner-request";
 import {
   answerRequestForOwner,
   LATER,
   liftLaterOf,
-} from "../../memory/owner-requests/answer-owner-request";
-import type { EndByHisWord } from "../../memory/owner-requests/answer-submitted-request";
-import {
-  STEP,
-  sendLimitMs,
-} from "../../memory/owner-requests/draft-send-parts";
-import type { BubbleEdit } from "../../memory/owner-requests/hand-edit";
-import { editDraftByHand } from "../../memory/owner-requests/hand-edit";
-import { ADD_LIMIT_MS } from "../../memory/owner-requests/owner-request-add";
-import { resolveOptionClosureOf } from "../../memory/owner-requests/owner-request-context";
-import { askRevision } from "../../memory/owner-requests/owner-request-revision";
+} from "../../memory/needs-owner/answer-owner-request";
+import type { EndByHisWord } from "../../memory/needs-owner/answer-submitted-request";
+import type { BubbleEdit } from "../../memory/needs-owner/hand-edit";
+import { editDraftByHand } from "../../memory/needs-owner/hand-edit";
+import { resolveOptionClosureOf } from "../../memory/needs-owner/owner-request-context";
+import { askRevision } from "../../memory/needs-owner/owner-request-revision";
+import { agentQuestionCheckOf } from "../../memory/needs-owner/submitted-request-summary";
+import { readVersionClosures } from "../../memory/needs-owner/submitted-request-version-reads";
+import { STEP } from "../../memory/owner-requests/draft-send-parts";
 import { STALE_WORDS } from "../../memory/owner-requests/owner-request-version";
 import type { RequestForOwner } from "../../memory/owner-requests/requests-for-owner";
+import type { HeldNow } from "../../memory/owner-requests/send-outcome";
 import type {
   Answered,
   SubmittedRequestForOwner,
@@ -39,14 +38,12 @@ import {
   isOwnerComposedMessage,
 } from "../../memory/owner-requests/submitted-request-events";
 import {
+  ACT_RULES,
   actDueOf,
   actOf,
   actOutcomeOf,
-  LOOK_LIMIT_MS,
   readAll,
 } from "../../memory/owner-requests/submitted-request-state";
-import { agentQuestionCheckOf } from "../../memory/owner-requests/submitted-request-summary";
-import { readVersionClosures } from "../../memory/owner-requests/submitted-request-version-reads";
 import { agentQuestionsNow } from "../../memory/owner-requests/submitted-requests";
 import { readPeople } from "../../memory/people/read-people";
 import { dayNow } from "../../memory/time/zone-store";
@@ -70,12 +67,13 @@ import {
   noteCardPartSent,
 } from "../messaging/card-sends-in-flight";
 import { freshenChannel } from "../messaging/chat-sync";
-import { changeSetting } from "../settings/settings-gate";
-import { clearComputerHandoff } from "../setup/computer-handoffs";
+import { readOpenRequestForOwner } from "../open-requests/open-requests";
+import { clearComputerHandoff } from "../platform/computer-handoffs";
 import {
   checkMessagesAutomation,
   showMessagesAutomationOnComputer,
-} from "../setup/mac-access";
+} from "../platform/mac-access";
+import { changeSetting } from "../settings/settings-gate";
 import {
   changedOf,
   computerHandoffOfLines,
@@ -84,14 +82,17 @@ import {
   readOwnerRequestResult,
 } from "./answer-result-view";
 import { lookForDone } from "./done-seen";
-import { readOpenRequestForOwner } from "./inbox";
 import { addEventByHisWord } from "./owner-request-event-calendar";
 
 /** An answer's call: `isHisPhone`, his phone's own app, alone runs what only his tap may (the Messages check). */
-type AnswerCall = ToolCall & Pick<Caller, "isHisPhone">;
+type AnswerCall = ToolCall &
+  Pick<Caller, "isHisPhone"> & {
+    /** Read again as the send's turn comes: why it waits for his own Send after all (`sendCardOnHisAsk`). */
+    heldNow?: HeldNow;
+  };
 
 // Read proof from stored answers and events. Return after recording the outcome, without waiting
-// for the requester or inbox. Report each step and its time limit before running it.
+// for the requester. Report each step and its time limit before running it.
 
 const POLL_MS = 500;
 
@@ -152,12 +153,12 @@ async function readClosingSummary(
     matter?: string;
     options?: readonly {
       closesReply?: true;
+      discards?: true;
       ends?: "matter" | "step";
       icon?: string;
       id: string;
       label?: string;
       outgoing?: true;
-      takesOver?: true;
     }[];
     subject?: string;
   },
@@ -252,15 +253,17 @@ async function resolveOwnerRequestAct(
       closeWhole
     );
   };
-  const sendMs = act === "send" && known ? sendLimitMs(known.draft) : 0;
-  const lookMs = act === "look" ? LOOK_LIMIT_MS : 0;
-  const addMs = act === "add" ? ADD_LIMIT_MS : 0;
+  // An end takes what its ticks take.
+  const actMs =
+    known && act !== undefined && act !== "end"
+      ? ACT_RULES[act].limitMs(known)
+      : 0;
   return {
     act,
     closing,
     end,
     isDropped,
-    limitMs: sendMs + lookMs + addMs + ticksLimitMsOf(closing),
+    limitMs: actMs + ticksLimitMsOf(closing),
   };
 }
 
@@ -287,8 +290,8 @@ const saidOf = (
   ]);
 
 /**
- * The open request `ref` his answer goes to: his open typed card and a Face ID check (held off his inbox while his
- * phone's Ask Life confirms it inline) from the card itself (`agentQuestionsNow`'s default), any other from his inbox.
+ * The open request `ref` his answer goes to: his open typed card and a Face ID check (held off the open requests while his
+ * phone's Ask Life confirms it inline) from the card itself (`agentQuestionsNow`'s default), any other from the open requests.
  */
 const readRequestForAnswer = (ref: string, known?: SubmittedRequestForOwner) =>
   known &&
@@ -456,7 +459,7 @@ function createAnswerStepReporter(
 
 async function answer(
   ref: string,
-  a: OwnerAnswer,
+  a: OwnerAnswer & { approvedEdit?: string },
   call: AnswerCall,
   via: Extract<Answered["via"], "ask" | "connector">
 ) {
@@ -465,6 +468,21 @@ async function answer(
   // a newer answer's), even when it throws.
   const answerId = Symbol(ref);
   const known = questionOf(ref);
+  const proposed = known ?? readAll().get(ref);
+  if (
+    proposed?.draft?.replacesMessage !== undefined &&
+    !isOwnerComposedMessage(proposed) &&
+    proposed.options.some(
+      (o) => o.outgoing === true && a.options.includes(o.id)
+    ) &&
+    (via !== "connector" ||
+      call.isHisPhone !== true ||
+      a.approvedEdit !== proposed.draft.replacesMessage)
+  ) {
+    throw notDone(
+      "Review the original and approve this edit in Life on your phone."
+    );
+  }
   const repeated = repeatOf(known, ref, a, answerKey);
   if (repeated) {
     return await repeated;
@@ -485,9 +503,7 @@ async function answer(
     isDropped: requestIsDropped,
     limitMs,
   } = await resolveOwnerRequestAct(known, a, report);
-  const starts =
-    (open.group === "new matter" || open.group === "your move") &&
-    a.options[0] === "start";
+  const starts = open.group === "your move" && a.options[0] === "start";
   // A your move's Mark step done or Drop, or an ending's Yes done, closes its steps/matter, read before the plan so its limit counts the ticks.
   const move = await resolveMoveClosure(open, a.options[0]);
   report({
@@ -506,11 +522,11 @@ async function answer(
       known ? requestIsDropped : move.isDropped
     ),
   });
-  // A new matter's Start: the agent service's start, as `change_registered_agent` asks it; its own plan is in this one.
+  // A your move's Start: the agent service's start, as `change_registered_agent` asks it; its own plan is in this one.
   let start: Awaited<ReturnType<typeof changeRegisteredAgent>> | null = null;
   const startAgent: StartAgent = async (c, goal) => {
     start = await changeRegisteredAgent(
-      // The matter's id: a new matter's ref, a your move card's matter.
+      // The card's matter.
       { action: "start", said: goal, step: c.matter?.id ?? c.ref },
       {
         ...call,
@@ -563,6 +579,7 @@ async function answer(
     endEnding,
     endYourMove,
     freshen: freshenChannel,
+    heldNow: call.heldNow,
     isOwnerVerified:
       via === "connector" &&
       call.isHisPhone === true &&
@@ -685,7 +702,7 @@ export const forgetInFlight = (ref: string, except: string) => {
  */
 export const answerWithResult = (
   ref: string,
-  a: OwnerAnswer,
+  a: OwnerAnswer & { approvedEdit?: string },
   call: AnswerCall,
   // `ask`: the main session's own card sent at once on his explicit ask (`sendOnHisAsk`), its one caller.
   via: Extract<Answered["via"], "ask" | "connector"> = "connector"

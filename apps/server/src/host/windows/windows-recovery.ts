@@ -1,7 +1,7 @@
-import { verify as cryptoVerify } from "node:crypto";
 import {
   existsSync,
   lstatSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -11,14 +11,18 @@ import {
 import { join } from "node:path";
 
 import { realTime, SECOND } from "../../core/clock";
-import { readJson, writeJson, writeWhole } from "../../core/files";
+import { readJson, writeWhole } from "../../core/files";
 import { LIFE_STATE_DIR } from "../../core/paths";
+import {
+  powershellCommandOf,
+  WINDOWS_POWERSHELL,
+} from "../../core/windows-powershell";
+import { isProcessAlive } from "../platform/children";
+import { reportUnreadableUpdate } from "../updates/host-update-report";
+import { writeJsonRetried } from "../updates/parked-update";
 import type { FeedAsset } from "./feed-asset";
 import recovery from "./recover-update.ps1" with { type: "file" };
 
-// Only the disposable installer rehearsal compiles with this on. Never a runtime switch.
-const recoveryProven = false;
-const isRecoveryProven = (proven: boolean = recoveryProven): boolean => proven;
 const local = process.env.LOCALAPPDATA ?? "";
 const root = join(local, "LifeApp");
 const current = join(root, "current");
@@ -28,114 +32,11 @@ const semver = /^(?:0|[1-9]\d{0,8})(?:\.(?:0|[1-9]\d{0,8})){2}$/;
 const hex = /^[a-f0-9]{64}$/;
 export const MIGRATION_STALL_LIMIT_MS = 120 * SECOND;
 
-/** Signed release metadata independently authenticating upgrade eligibility and protocol compatibility. */
-export interface SignedReleaseMetadata {
-  platform: "mac" | "windows";
-  recoveryProtocol: number;
-  rollbackShape: string;
-  sha256: string;
-  size: number;
-  targetPhoneProtocolRange?: string;
-  targetProtocolRange?: string;
-  version: string;
-}
-
-const canonicalReleaseMetadataOf = (m: SignedReleaseMetadata): string =>
-  JSON.stringify({
-    platform: m.platform,
-    recoveryProtocol: m.recoveryProtocol,
-    rollbackShape: m.rollbackShape.toLowerCase(),
-    sha256: m.sha256.toLowerCase(),
-    size: m.size,
-    ...(m.targetPhoneProtocolRange === undefined
-      ? {}
-      : { targetPhoneProtocolRange: m.targetPhoneProtocolRange }),
-    ...(m.targetProtocolRange === undefined
-      ? {}
-      : { targetProtocolRange: m.targetProtocolRange }),
-    version: m.version,
-  });
-
-/**
- * Verifies an Ed25519 signature over canonical release metadata so remote install eligibility never relies
- * solely on unauthenticated feed fields or same-feed hashes.
- */
-export function verifySignedReleaseMetadata(
-  metadata: SignedReleaseMetadata,
-  signatureBase64: string,
-  publicKeyPem: string
-): boolean {
-  if (
-    !semver.test(metadata.version) ||
-    !hex.test(metadata.rollbackShape.toLowerCase()) ||
-    !hex.test(metadata.sha256.toLowerCase()) ||
-    !Number.isSafeInteger(metadata.size) ||
-    metadata.size <= 0 ||
-    !Number.isSafeInteger(metadata.recoveryProtocol) ||
-    metadata.recoveryProtocol < 1
-  ) {
-    return false;
-  }
-  try {
-    return cryptoVerify(
-      null,
-      Buffer.from(canonicalReleaseMetadataOf(metadata), "utf8"),
-      publicKeyPem,
-      Buffer.from(signatureBase64, "base64")
-    );
-  } catch {
-    return false;
-  }
-}
-
-/** Pinned release-metadata Ed25519 public key (PEM) supplied at build/rehearsal time, if configured. */
-const releaseMetadataPublicKey = (override?: string): string | undefined => {
-  const raw = override ?? process.env.LIFE_RELEASE_METADATA_PUBLIC_KEY;
-  return raw !== undefined && raw.trim().length > 0 ? raw.trim() : undefined;
-};
-
-/**
- * Verifies signed release metadata carried on a Windows `FeedAsset` against `publicKeyPem`.
- * Returns `true` only when the signature is present and valid over canonical release fields.
- */
-export function verifyFeedAssetMetadata(
-  asset: FeedAsset,
-  publicKeyPem = releaseMetadataPublicKey()
-): boolean {
-  if (
-    publicKeyPem === undefined ||
-    asset.ReleaseMetadataSignature === undefined ||
-    asset.RollbackShape === undefined
-  ) {
-    return false;
-  }
-  return verifySignedReleaseMetadata(
-    {
-      platform: "windows",
-      recoveryProtocol: asset.RecoveryProtocol ?? 2,
-      rollbackShape: asset.RollbackShape,
-      sha256: asset.SHA256,
-      size: asset.Size,
-      ...(asset.TargetPhoneProtocolRange === undefined
-        ? {}
-        : { targetPhoneProtocolRange: asset.TargetPhoneProtocolRange }),
-      ...(asset.TargetProtocolRange === undefined
-        ? {}
-        : { targetProtocolRange: asset.TargetProtocolRange }),
-      version: asset.Version,
-    },
-    asset.ReleaseMetadataSignature,
-    publicKeyPem
-  );
-}
-
 export function isRecoverableFullAsset(
   asset: FeedAsset,
-  installedShape: string,
-  options: { publicKeyPem?: string } = {}
+  installedShape: string
 ) {
-  const targetShape = asset.RollbackShape?.toLowerCase() ?? "";
-  const baseValid =
+  return (
     semver.test(asset.Version) &&
     asset.Type === "Full" &&
     asset.PackageId === "LifeApp" &&
@@ -146,26 +47,8 @@ export function isRecoverableFullAsset(
     asset.Size > 0 &&
     hex.test(asset.SHA256.toLowerCase()) &&
     hex.test(installedShape) &&
-    hex.test(targetShape);
-  if (!baseValid) {
-    return false;
-  }
-  const publicKeyPem = releaseMetadataPublicKey(options.publicKeyPem);
-  const protocol = asset.RecoveryProtocol ?? 1;
-  // Whenever signed metadata is present or a pinned release key is configured, verify authenticity first.
-  const hasSignedMetadata =
-    asset.ReleaseMetadataSignature !== undefined || publicKeyPem !== undefined;
-  const authenticated = hasSignedMetadata
-    ? verifyFeedAssetMetadata(asset, publicKeyPem)
-    : false;
-  if (hasSignedMetadata && !authenticated) {
-    return false;
-  }
-  // Cross-shape schema-changing upgrades require authenticated protocol v2+ release metadata.
-  if (targetShape !== installedShape) {
-    return protocol >= 2 && authenticated;
-  }
-  return true;
+    hex.test(asset.RollbackShape?.toLowerCase() ?? "")
+  );
 }
 
 /** Builds the exact PowerShell watcher argv used by `armRecovery`, carrying installed shape, target shape and protocol. */
@@ -178,7 +61,6 @@ export function recoveryWatcherArgsOf(input: {
   asset: FeedAsset;
 }): string[] {
   const targetShape = input.asset.RollbackShape ?? input.installedShape;
-  const recoveryProtocol = input.asset.RecoveryProtocol ?? 2;
   return [
     "-NoProfile",
     "-NonInteractive",
@@ -205,7 +87,7 @@ export function recoveryWatcherArgsOf(input: {
     "-TargetShape",
     targetShape,
     "-RecoveryProtocol",
-    String(recoveryProtocol),
+    "2",
     "-ParentId",
     String(input.parentId),
   ];
@@ -217,26 +99,6 @@ function readSmall<T>(file: string) {
     ? readJson<T>(file)
     : undefined;
 }
-
-const isWindowsRenameBusy = (error: unknown): boolean =>
-  error instanceof Error &&
-  "code" in error &&
-  (error.code === "EPERM" || error.code === "EBUSY" || error.code === "EACCES");
-
-// Concurrent Windows readers briefly block atomic renameSync with EPERM/EBUSY.
-const writeJsonRetried = (path: string, value: unknown): void => {
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      writeJson(path, value);
-      return;
-    } catch (error) {
-      if (attempt >= 5 || !isWindowsRenameBusy(error)) {
-        throw error;
-      }
-      Bun.sleepSync(20 * (attempt + 1));
-    }
-  }
-};
 
 export function takeDecision(folder: string, id: string, now: number) {
   const file = join(folder, `decision-${id}.json`);
@@ -366,10 +228,34 @@ export function outcome(folder = dir) {
   }
 }
 
+/** Whether the recovery script holds an update now, and so starts Life itself: a journal whose script died doesn't. */
+export function isRecoveryRunning(folder = dir): boolean {
+  const t = transaction(folder);
+  return (
+    t !== undefined &&
+    "watcher" in t &&
+    outcome(folder)?.phase === "checking" &&
+    isProcessAlive(t.watcher)
+  );
+}
+
+let installedSize: number | undefined;
+/** The installed app's size on disk; one process runs one install. */
+const installedSizeOf = (): number =>
+  (installedSize ??= readdirSync(current, {
+    recursive: true,
+    withFileTypes: true,
+  }).reduce(
+    (sum, entry) =>
+      entry.isFile()
+        ? sum + lstatSync(join(entry.parentPath, entry.name)).size
+        : sum,
+    0
+  ));
+
 export function mayOffer(asset: FeedAsset) {
   try {
     if (
-      !isRecoveryProven() ||
       !local ||
       !semver.test(windowsVersion) ||
       !["updated", "rolledBack", "failed", undefined].includes(outcome()?.phase)
@@ -407,7 +293,12 @@ export function mayOffer(asset: FeedAsset) {
       return false;
     }
     const disk = statfsSync(root);
-    if (disk.bavail * disk.bsize < asset.Size * 3) {
+    // What `recover-update.ps1` asks for once the package is downloaded: refused there, Life would quit for nothing.
+    const packages = existsSync(join(root, "packages", asset.FileName)) ? 1 : 2;
+    if (
+      disk.bavail * disk.bsize <
+      installedSizeOf() * 3 + asset.Size * packages
+    ) {
       return false;
     }
     const probe = join(root, crypto.randomUUID());
@@ -462,64 +353,24 @@ export function reportHelpers(
   });
 }
 
-const isProcessAlive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-};
+const recoveryScript = join(dir, "recover-update.ps1");
 
-export async function armRecovery(asset: FeedAsset) {
-  if (!mayOffer(asset)) {
-    throw new Error("Windows recovery unavailable");
-  }
-  rmSync(join(dir, "refused.json"), { force: true });
-  const script = join(dir, "recover-update.ps1");
-  if (script.includes('"')) {
-    throw new Error("Invalid Windows recovery script path");
-  }
-  writeWhole(script, readFileSync(recovery));
-  const id = crypto.randomUUID();
-  const powershell = join(
-    process.env.SystemRoot ?? "C:\\Windows",
-    "System32",
-    "WindowsPowerShell",
-    "v1.0",
-    "powershell.exe"
-  );
-  const installedShape = readFileSync(
-    join(current, "resources", "rollback-shape.txt"),
-    "utf-8"
-  ).trim();
-  const watcherArgs = recoveryWatcherArgsOf({
-    asset,
-    attemptId: id,
-    installedShape,
-    previousVersion: windowsVersion,
-    parentId: process.pid,
-    scriptPath: script,
-  }).join(" ");
+/** Starts the recovery script on its own, outliving this supervisor, and returns its process id. */
+function launchWatcher(watcherArgs: string): number {
   // Bun.spawn({ detached: true }) passes DETACHED_PROCESS (no console -> powershell.exe 5.1 exits 0 immediately),
   // while non-detached Bun.spawn terminates the watcher when the supervisor exits for Update.exe.
   // Start-Process -WindowStyle Hidden detaches with a hidden console so the watcher survives supervisor exit.
   const launch = Bun.spawnSync(
-    [
-      powershell,
-      "-NoProfile",
-      "-NonInteractive",
-      "-WindowStyle",
-      "Hidden",
-      "-Command",
+    powershellCommandOf(
       "$p = Start-Process -FilePath $env:LIFE_PS -ArgumentList $env:LIFE_ARGS -WorkingDirectory $env:LIFE_CWD -WindowStyle Hidden -PassThru; [Console]::Out.Write($p.Id)",
-    ],
+      ["-WindowStyle", "Hidden"]
+    ),
     {
       env: {
         ...process.env,
         LIFE_ARGS: watcherArgs,
         LIFE_CWD: dir,
-        LIFE_PS: powershell,
+        LIFE_PS: WINDOWS_POWERSHELL,
       },
       stderr: "pipe",
       stdin: "ignore",
@@ -539,6 +390,54 @@ export async function armRecovery(asset: FeedAsset) {
       `Windows recovery failed to launch (exit ${String(launch.exitCode)}): ${launch.stderr.toString().trim()}`
     );
   }
+  return watcherPid;
+}
+
+/**
+ * An update whose watcher died (its login entry turned off, a power cut) is picked up again at Life's start. The
+ * script's own lock makes a second watcher exit at once; it also moves an unreadable journal aside.
+ */
+export function resumeRecovery(): void {
+  const t = transaction();
+  if (
+    !t ||
+    !existsSync(recoveryScript) ||
+    ("id" in t && outcome()?.phase !== "checking")
+  ) {
+    return;
+  }
+  if (!("id" in t)) {
+    reportUnreadableUpdate("transaction.json", LIFE_STATE_DIR);
+  }
+  launchWatcher(
+    `-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "${recoveryScript}"`
+  );
+}
+
+export async function armRecovery(asset: FeedAsset) {
+  if (!mayOffer(asset)) {
+    throw new Error("Windows recovery unavailable");
+  }
+  rmSync(join(dir, "refused.json"), { force: true });
+  const script = recoveryScript;
+  if (script.includes('"')) {
+    throw new Error("Invalid Windows recovery script path");
+  }
+  writeWhole(script, readFileSync(recovery));
+  const id = crypto.randomUUID();
+  const installedShape = readFileSync(
+    join(current, "resources", "rollback-shape.txt"),
+    "utf-8"
+  ).trim();
+  const watcherArgs = recoveryWatcherArgsOf({
+    asset,
+    attemptId: id,
+    installedShape,
+    previousVersion: windowsVersion,
+    parentId: process.pid,
+    scriptPath: script,
+  }).join(" ");
+  const watcherPid = launchWatcher(watcherArgs);
   const until = realTime() + 300 * SECOND;
   while (isProcessAlive(watcherPid) && realTime() < until) {
     const t = transaction();

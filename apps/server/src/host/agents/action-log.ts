@@ -19,12 +19,12 @@ import {
   refsOfCorrection,
 } from "../../memory/corrections/corrections";
 import type { Deletions } from "../../memory/corrections/deletions";
-import { isCut, isGone } from "../../memory/corrections/deletions";
+import { isCut, isGone, refKeyOf } from "../../memory/corrections/deletions";
 import { readAnsweredCorrectionsPage } from "../../memory/index/answered-checks";
 import {
   INSTRUCTIONS,
   OwnerInstruction,
-} from "../../memory/ledger/instructions";
+} from "../../memory/matters/instructions";
 import { readCardActs } from "../../memory/owner-requests/owner-request-actions";
 import type { CardActRow } from "../../memory/owner-requests/owner-request-store";
 import {
@@ -32,13 +32,15 @@ import {
   CORRECTIONS,
   LEDGER,
 } from "../../memory/store/memory-paths";
+import { turnsWithDeletedTwin } from "../../memory/units/twin-deletions";
 import { clip } from "../../memory/units/units";
 import { AppointmentEvent } from "../../records/appointment-event";
 import { Correction } from "../../records/correction";
 import { isListed, LedgerEntry, stands } from "../../records/ledger-entry";
 import { OwnerChange } from "../../records/owner-change";
 import { AgentChange } from "../../records/registered-agent";
-import { OWNER_CHANGES } from "../settings/owner-changes";
+import { parseTurnRef } from "../../voice-server/voice-turns";
+import { OWNER_CHANGES } from "../health/owner-changes";
 
 // The action log (after Nod's `usage_get`): what Life did on the owner's word, each act with the words of his that
 // allowed it, newest first. Read from the records each act already keeps, never stored again: append-only logs
@@ -150,6 +152,15 @@ function* readReverseGroups<Row extends { at: string }>(
   }
 }
 
+/** Whether he deleted the words of this turn in the other recording of that moment. */
+const isTwinDeleted = (ref: string, deleted: Deletions) => {
+  const jobId = parseTurnRef(ref)?.jobId;
+  return (
+    jobId !== undefined &&
+    turnsWithDeletedTwin([jobId], deleted).has(refKeyOf(ref))
+  );
+};
+
 /** The acts of the ledger: reverse cursor over `LEDGER`; `agent_change` agent service outcomes are joined once for the final page. */
 function* ledgerActsGen(
   before: string | undefined,
@@ -165,6 +176,7 @@ function* ledgerActsGen(
           e.instruction &&
           !isGone(e.instruction.ref, deleted) &&
           !isCut(e.instruction.ref, deleted) &&
+          !isTwinDeleted(e.instruction.ref, deleted) &&
           !isGone(e.id, deleted)
         )
       ) {
@@ -216,7 +228,8 @@ function withAgentChangeOutcomes(
     if (!change) {
       return a;
     }
-    const { action: _, ...rest } = change;
+    // Life's note for the worker is no act, and may restate what he deleted since.
+    const { action: _, context: _note, ...rest } = change;
     const row = agentService.get(a.ref);
     let outcome = "not applied yet";
     if (row) {
@@ -321,7 +334,10 @@ function* instructionActsGen(
       }
       yield {
         act: "instruction",
-        allowedBy: i.said,
+        allowedBy:
+          i.via === "converted"
+            ? "a daily limit he had set, not his words"
+            : i.said,
         at: i.at,
         ref: i.id,
         what: clip(

@@ -1,9 +1,8 @@
-# Messages he asks for, standing asks and the call card [IMPLEMENTING]
+# Messages he asks for, standing asks and the call card [DONE]
 
 Created: 2026-12-22
 Updated: 2026-12-22
-Branch: t3/unblock-authorized-follow-up
-PRs: A messages, B standing asks, C call card (one each, landed in that order; C may land before B)
+PRs: A messages #4617 (landed), C call card #4621 (landed), B standing asks #4619 (landed); follow-ups landed: silent failure notice #4643, prompt trims #4642, two unloaded iPhone views #4645
 
 ## Goal
 
@@ -177,7 +176,8 @@ not seen was added, so no third pass; each PR gets its own independent review.
 ## Milestones
 
 - [x] Plan cleared by an independent review · P01
-- [ ] Messages he asks for landed · A01
-- [ ] Standing asks landed · B01
-- [ ] Call card landed · C01
-- [ ] His existing instruction amended and live behavior read · L01
+- [x] Messages he asks for landed · A01
+- [x] Standing asks landed · B01
+- [x] Call card landed · C01
+- [x] His existing instruction amended and live behavior read · L01
+  - Amended to `direct` on 22 Dec 2026, 20:11, on the released build; a read-only run of `isStandingAskOf` over the stored messages starts work for that person's (chat and voice) and nobody else's. Read live on 23 Dec 2026: that person's real chat messages started agents that checked the facts and put a draft on a card he then reworked; each message he asked for became a card or was sent in the same reply. One fault found and fixed, #5183: a draft he had changed in words was withdrawn when he asked for another message to the same person. Not seen live: #5183 itself, a failed standing ask's notice, the call card in use

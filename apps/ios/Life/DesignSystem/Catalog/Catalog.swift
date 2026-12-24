@@ -30,7 +30,7 @@ struct CatalogView: View {
             ("Building blocks", buildingBlockSamples),
             ("Thread", threadSamples),
             ("Asks", askSamples),
-            ("Settings", settingsSamples),
+            ("Settings", settingsSamples), ("Settings pictures", settingsPictureSamples),
             ("Ask parts", askPartSamples),
             ("Controls", controlSamples),
             ("Setup", setupSamples),
@@ -87,6 +87,10 @@ struct CatalogView: View {
             preconditionFailure("Invalid catalog fixture: \(error)")
         }
     }
+
+    static let organization: Party = fixture(
+        #"{"ref":"organization:north-sails","kind":"organization","name":"North Sails","line":"Sail repairs"}"#
+    )
 
     static let people: [Party] = fixture(
         #"[{"ref":"person:lena","kind":"person","name":"Lena Moreau","line":"From climbing"},{"ref":"person:sara","kind":"person","name":"Sara","line":"Next door"}]"#
@@ -195,7 +199,12 @@ struct CatalogView: View {
                 }
             },
             Sample("ShimmerText") { ShimmerText(text: Text("Looking at your calendar")) },
-            Sample("Face") { Face(party: Self.people[0], size: Metrics.profileFace) },
+            Sample("Face") {
+                HStack(spacing: Metrics.Spacing.l) {
+                    Face(party: Self.people[0], size: Metrics.profileFace)
+                    Face(party: Self.organization, size: Metrics.profileFace)
+                }
+            },
             Sample("FlowLayout") {
                 FlowLayout(spacing: Metrics.Spacing.s) {
                     ForEach(["Sunday", "Saturday", "Neither"], id: \.self) { Text($0) }
@@ -338,6 +347,11 @@ struct CatalogView: View {
                     StepsLine(stage: .queued)
                     StepsLine()
                 }
+                section("After Hey Life: still listening, his voice again, closed") {
+                    HearingLine(line: StepsLine(), isOn: true, level: nil)
+                    HearingLine(line: StepsLine(), isOn: true, level: 0.8)
+                    HearingLine(line: StepsLine(), isOn: false, level: nil)
+                }
                 section("Interrupted") {
                     StepsLine(stage: .reconnecting)
                     StepsLine(stage: .offline)
@@ -360,6 +374,21 @@ struct CatalogView: View {
         ]
     }
 
+    private var trainQuestion: LifeBlock.Question {
+        .init(
+            name: "Train", question: "Which train on Friday?",
+            answers: [
+                .init(answer: "16:40", why: "Arrives 19:55."), .init(answer: "18:40", why: "Arrives 21:55, 24 € less."),
+            ], recommended: "16:40")
+    }
+
+    private var choresQuestion: LifeBlock.Question {
+        .init(
+            name: "Help", question: "What should I take care of?",
+            answers: [.init(answer: "Guest list"), .init(answer: "Cake", why: "Two bakeries can still do Friday.")],
+            isSeveral: true)
+    }
+
     var answerBlockSamples: [Sample] {
         [
             Sample("AskList", model: .items) { items },
@@ -368,13 +397,18 @@ struct CatalogView: View {
                 QuestionBlock(answers: ["Sunday", "Saturday", "Neither"], recommended: "Sunday")
                 QuestionBlock(answers: ["Thanks", "Does the background setting work now?"])
             },
-            Sample("DocumentBlock", route: ("asks", 5), model: .document) {
-                DocumentBlock(title: "Reservation", lines: ["Sunday at 10:00"])
-                DocumentBlock(title: "Invoice 214", lines: ["Physio, 3 sessions"], total: "180 €")
-            },
-            Sample("TableBlock", route: ("asks", 6), model: .table) {
-                TableBlock(columns: ["Day", "Time"], rows: [["Sunday", "10:00"]])
-                TableBlock(columns: ["Bags", "Seed"], rows: [["#420", "3"], ["#455", "4"]], total: "7")
+            Sample("QuestionsBlock", route: ("asks", 2), model: .question) {
+                QuestionsBlock(turn: QuestionTurn(asked: [AskedQuestion(id: 0, question: trainQuestion)]))
+                QuestionsBlock(
+                    turn: QuestionTurn(asked: [
+                        AskedQuestion(id: 0, question: trainQuestion, state: .answered("16:40"), isAlone: false),
+                        AskedQuestion(id: 1, question: choresQuestion, isAlone: false),
+                    ]))
+                QuestionsBlock(
+                    turn: QuestionTurn(asked: [
+                        AskedQuestion(
+                            id: 0, question: trainQuestion, state: .settled(how: "You bought the ticket"))
+                    ]))
             },
             Sample("PhraseBlock", route: ("asks", 7), model: .phrase) {
                 PhraseBlock(text: "Où est la gare ?", mine: "Where is the station?", lang: "fr")
@@ -386,7 +420,6 @@ struct CatalogView: View {
                 PlaceAnswer(place: place).environment(\.isEveryAppInstalled, false)
             },
             Sample("WhichPersonBlock", model: .which_person) { WhichPersonBlock(people: Self.people) },
-            Sample("TimelineBlock", model: .timeline) { timelineSamples },
             Sample("RichVisualView", model: .visual) {
                 RichVisualView(
                     visual: LifeBlock.Visual(
@@ -404,16 +437,12 @@ struct CatalogView: View {
             },
             Sample("SettingRow", model: .settings) { settingRows },
             Sample("SettingName") {
-                SettingName(title: "Ask ahead", info: Self.settingsSample.first?.info)
+                SettingName(title: "Deadline margin", info: Self.settingsSample.first?.info)
             },
             Sample("ChoicePills") {
                 ChoicePills(
-                    choices: ["Everything", "Important", "Only the biggest"], selection: .constant("Important"))
-            },
-            Sample("SettingValueRow") {
-                SettingValueRow(
-                    title: "Draft notifications", choices: ["On", "Quiet", "Off"], selection: "Quiet",
-                    note: "Delivered quietly, with no sound")
+                    choices: ["Only what I ask", "Urgent only", "Life decides"],
+                    selection: .constant("Life decides"))
             },
             Sample("SettingStepper") {
                 SettingStepper(value: .constant(450), range: 200...800, step: 50)
@@ -461,8 +490,7 @@ struct CatalogView: View {
                 AnswerPills(
                     answers: [
                         .init(id: "send", label: "Send to Jonas", disabledReason: "Sending needs your computer."),
-                        .init(
-                            id: "handle", label: "I’ll handle it", effect: "Nothing is sent. Life stops drafting."),
+                        .init(id: "discard", label: "Discard"),
                     ],
                     recommended: "send", sends: "send", laterEffect: "Back tomorrow 9:00", disabled: ["send"])
                 AnswerPills(
@@ -491,7 +519,7 @@ struct CatalogView: View {
             Sample("AskFoot") { AskFoot(text: "Yes: I move the booking to Sunday.") },
             Sample("SaidMessage") { SaidMessage(text: "Les papiers du chat sont prêts.", line: "LINE, Thu 8 Oct") },
             Sample("MessageTranslation") {
-                MessageTranslation(text: "สวัสดีครับ วันนี้เป็นอย่างไรบ้าง", languages: ["en", "fr"], translateInto: "en")
+                TranslationInset(ink: Palette.fg) { Text("Hello, how is it going today?") }
             },
             Sample("PersonCards") { PersonCards(people: Self.people) },
             Sample("PersonChips") { PersonChips(people: Self.people + [.owner]) },
@@ -509,7 +537,7 @@ struct CatalogView: View {
             Sample("RequestCard") {
                 let requestForOwner: RequestForOwner = Self.fixture(
                     String(Self.cardJSON("whatsapp").dropLast())
-                        + #","needs":[{"kind":"amount","line":"180 €","value":"180"}]}"#
+                        + #","needs":[{"kind":"amount","line":"180 €","value":180,"currency":"EUR"}]}"#
                 )
                 RequestCard(requestForOwner: requestForOwner)
             },
@@ -530,6 +558,13 @@ struct CatalogView: View {
                     .init(glyph: .note, text: "Lunch on Sunday"), .init(glyph: .note, text: "10:00 · Café Lune"),
                     .init(glyph: .note, text: "Reminders: 1 h before, 10 min before"),
                 ])
+            },
+            Sample("CallBox") {
+                let needs: [RequestForOwner.Need] = Self.fixture(
+                    #"[{"kind":"call","line":"Call Kit Rowan, +33 1 99 00 12 34","name":"Kit Rowan","number":"+33199001234","role":"Notary","source":"Kit’s mail of 20 Nov"},{"kind":"call","line":"Call Alexandra Featherstonehaugh-Rowan, +33 1 99 00 12 35","name":"Alexandra Featherstonehaugh-Rowan","number":"+33199001235","source":"The letter she sent on 18 Nov"}]"#
+                )
+                ForEach(needs.compactMap(\.call), id: \.url) { CallBox(call: $0) }
+                if let call = needs.first?.call { CallBox(call: call, canCall: false) }
             },
             Sample("PlanSentence") {
                 PlanSentence(
@@ -607,7 +642,7 @@ struct CatalogView: View {
             }
         }
         let bubbles = draft("whatsapp", hasBubbles: true)
-        DraftView(requestForOwner: bubbles, context: .card, edit: sampleTap)
+        DraftView(requestForOwner: bubbles, context: .card, edit: { _ in sampleTap() })
         DraftView(requestForOwner: bubbles, context: .card, delivery: .partlySent(sent: 1, of: 3))
     }
 
@@ -617,11 +652,11 @@ struct CatalogView: View {
     @ViewBuilder private static var draftsByPlace: some View {
         let bubbles = draft("whatsapp", hasBubbles: true)
         ForEach([DraftView.Context.chat, .matter, .notification], id: \.self) { context in
-            DraftView(requestForOwner: bubbles, context: context, edit: sampleTap)
+            DraftView(requestForOwner: bubbles, context: context, edit: { _ in sampleTap() })
         }
         DraftView(requestForOwner: bubbles, context: .card, isRedrafting: true)
         // A draft with a photo: its thumbnail, at its final size while it loads.
-        DraftView(requestForOwner: photoDraft(), context: .card, edit: sampleTap)
+        DraftView(requestForOwner: photoDraft(), context: .card, edit: { _ in sampleTap() })
         DraftView(requestForOwner: mentionedDraft(), context: .card, delivery: .sent)
         // Drafts to copy: Life can't send into the chat, so each bubble (a mail's words) has its copy mark.
         DraftView(requestForOwner: draft("whatsapp", hasBubbles: true, isToCopy: true), context: .card)
@@ -631,8 +666,8 @@ struct CatalogView: View {
     }
 
     private static let barStates: [DraftBarState] = [
-        .open(failure: nil), .open(failure: "Lena wrote since."), .redrafting, .busy(option: "take-over"),
-        .later(until: Date(timeIntervalSinceNow: 3600 * 20)),
+        .writing, .open(failure: nil), .open(failure: "Lena wrote since."), .redrafting, .busy(option: "no-reply"),
+        .sending, .notSent("WhatsApp is down"), .mayHaveGone, .later(until: Date(timeIntervalSinceNow: 3600 * 20)),
     ]
 
     /// One bar state on the chat page, the card and the matter page.
@@ -644,72 +679,50 @@ struct CatalogView: View {
 
     private static func answerBar(_ state: DraftBarState, context: DraftView.Context) -> DraftAnswerBar {
         let tap: () -> Void = { sampleTap() }
-        let change: (() -> Void)? = context == .card ? tap : nil
-        let edits: [String] = context == .card ? ["Warmer", "Shorter"] : []
         return DraftAnswerBar(
             ref: "dec_catalog", context: context,
             answers: DraftAnswers(options: draftOptions, askAgainAt: Date(timeIntervalSinceNow: 3600 * 20)),
-            destination: DraftDestination(name: "Lena", network: "WhatsApp"), state: state, whyNotSend: nil,
-            isHeld: false, quickEdits: edits, now: Date(), pick: { _ in tap() }, later: tap,
-            change: change, openChat: tap)
+            destination: DraftDestination(name: "Lena", network: "WhatsApp"), look: .of("whatsapp"), state: state,
+            namesRecipient: context == .matter, whyNotSend: nil, now: Date(), pick: { _ in tap() }, later: tap,
+            edit: tap, change: tap, stop: tap, check: tap)
     }
 
     /// A sample's tap: the catalog answers nothing.
     static func sampleTap() { _ = () }
 
-    /// A draft's answers as Life marks them: Send, I'll handle it (`take-over`), No reply needed (`closes`).
+    /// A draft's answers as Life marks them: Send, Discard (`discards`), No reply needed (`closes`).
     static let draftOptions: [RequestForOwner.Option] = {
         let json =
-            #"[{"id":"send","label":"Send","outgoing":true},{"id":"take-over","label":"I'll handle it","role":"take-over"},"#
+            #"[{"id":"send","label":"Send","outgoing":true},{"id":"discard","label":"Discard","role":"discard","discards":true},"#
             + #"{"id":"no-reply","label":"No reply needed","role":"no-reply","closes":{"action":"drop","matterOutcome":"no_matter","remainingSteps":0,"steps":[],"todoItems":[]}}]"#
-        do {
-            return try JSONDecoder.wire.decode([RequestForOwner.Option].self, from: Data(json.utf8))
-        } catch {
-            preconditionFailure("the catalog's own options do not decode: \(error)")
-        }
+        return fixture(json)
     }()
 
     /// A draft with a photo of its own (`GET /files/<card>/<n>`), drawn as its thumbnail.
     private static func photoDraft() -> RequestForOwner {
         let json: String =
-            #"{"ref":"dec_catalog_photo","group":"agent question","title":"Reply","question":"Send this?","#
+            #"{"ref":"dec_catalog_photo","cardVersion":"0000000000000000","group":"agent question","title":"Reply","question":"Send this?","#
             + #""asker":"agent_service","options":[],"clips":[],"likelyPeople":[],"links":[],"#
             + #""draft":{"to":"Lena","channel":"whatsapp","text":"Here's the view from the terrace","#
             + #""files":[{"mime":"image/jpeg","name":"Photo","size":284000}]}}"#
-        do {
-            return try JSONDecoder.wire.decode(RequestForOwner.self, from: Data(json.utf8))
-        } catch {
-            preconditionFailure("the catalog's own photo card does not decode: \(error)")
-        }
+        return fixture(json)
     }
 
     private static func mentionedDraft() -> RequestForOwner {
         let who: String = #""sender":{"kind":"person","name":"Lena Moreau","ref":"person:inf_lena"}"#
         let recent: String = #"[{"at":"2026-11-25T09:00:00.000Z",\#(who),"text":"Are you still coming Sunday?"}]"#
         let json: String =
-            #"{"ref":"dec_catalog_mention","group":"agent question","title":"Reply","question":"Send this?","#
+            #"{"ref":"dec_catalog_mention","cardVersion":"0000000000000000","group":"agent question","title":"Reply","question":"Send this?","#
             + #""asker":"agent_service","options":[],"clips":[],"likelyPeople":[],"links":[],"#
             + #""draft":{"to":"Sunday plans","channel":"whatsapp","text":"Hi @Lena, I'll be there by 10:15!","#
             + #""mentions":[{"name":"Lena"}],"recent":\#(recent)}}"#
-        do {
-            return try JSONDecoder.wire.decode(RequestForOwner.self, from: Data(json.utf8))
-        } catch {
-            preconditionFailure("the catalog's own mention card does not decode: \(error)")
-        }
+        return fixture(json)
     }
 
     private static func draft(
         _ channel: String, isMail: Bool = false, hasBubbles: Bool = false, isToCopy: Bool = false
     ) -> RequestForOwner {
-        // The JSON is this file's own; it decodes or the catalog is wrong.
-        guard
-            let ownerRequest = try? JSONDecoder.wire.decode(
-                RequestForOwner.self,
-                from: Data(cardJSON(channel, isMail: isMail, hasBubbles: hasBubbles, isToCopy: isToCopy).utf8))
-        else {
-            preconditionFailure("the catalog's own card does not decode")
-        }
-        return ownerRequest
+        fixture(cardJSON(channel, isMail: isMail, hasBubbles: hasBubbles, isToCopy: isToCopy))
     }
 
     /// That card's JSON, also a component link's default card (`ComponentLinkView`).
@@ -730,7 +743,7 @@ struct CatalogView: View {
                 ? #"{\#(blocked)"to":"Helene","channel":"mail","from":"me@example.test","subject":"Re: Lease","text":"Signed, attached."}"#
                 : #"{\#(blocked)"to":"Lena","channel":"\#(channel)","text":"Yes, I'll be there by 10:15. Sorry!","recent":\#(recent)}"#
         return
-            #"{"ref":"dec_catalog","group":"\#(group)","title":"Reply","question":"Send this?","asker":"agent_service","#
+            #"{"ref":"dec_catalog","cardVersion":"0000000000000000","group":"\#(group)","title":"Reply","question":"Send this?","asker":"agent_service","#
             + #""options":[],"clips":[],"likelyPeople":[],"links":[],"draft":\#(draft)}"#
     }
 
@@ -748,11 +761,11 @@ struct CatalogView: View {
         let json = #"""
             {"sections":[{"id":"general","title":"General"}],"settings":[
             {"key":"a","label":"Interrupt level","section":"general","control":{"kind":"pills"},"default":"medium",
-             "value":"high","isChanged":true,"rules":[],"choices":[{"label":"Everything","value":"low"},
-             {"label":"Important","value":"medium"},{"label":"Only the biggest","value":"high"}],
-             "info":{"title":"Interrupt level","what":"What may push.","effect":"Fewer pushes.","default":"Important."}},
-            {"key":"b","label":"Ask ahead","caption":"Days before a step is due","section":"general",
-             "control":{"kind":"stepper","min":0,"max":30},"default":3,"value":3,"isChanged":false,"rules":[]},
+             "value":"high","isChanged":true,"rules":[],"choices":[{"label":"Only what I ask","value":"asked"},
+             {"label":"Urgent only","value":"high"},{"label":"Life decides","value":"medium"}],
+             "info":{"title":"Interrupt level","what":"What may push.","effect":"Fewer pushes.","default":"Life decides."}},
+            {"key":"b","label":"Deadline margin","caption":"Hours before a deadline","section":"general",
+             "control":{"kind":"stepper","min":0,"max":48},"default":3,"value":3,"isChanged":false,"rules":[]},
             {"key":"c","label":"Update checks","section":"general","control":{"kind":"switch"},"default":true,
              "value":true,"isChanged":false,"rules":[]},
             {"key":"d","label":"Mail to","section":"general","control":{"kind":"text"},"value":"sam@example.com",

@@ -2,9 +2,9 @@ import { clock, HOUR, isMeasuredCopy, MIN } from "../../core/clock";
 import { log } from "../../core/log";
 import { errorOf } from "../../core/log-line";
 import { TEST } from "../../core/paths";
-import { isMac, isOwnLife } from "../../core/platform";
+import { isOwnLife } from "../../core/platform";
 import { setSettings, settings } from "../../core/settings";
-import { recordSignIns } from "../../memory/owner-requests/fix-owner-requests";
+import { sweepSendFiles } from "../../memory/owner-requests/send-files";
 import { writePersonPictures } from "../../memory/people/person-pictures";
 import { readSearchedTexts } from "../../memory/search/index-writer";
 import { embedderNow, embedNew } from "../../memory/search/vectors";
@@ -12,15 +12,19 @@ import { processingSince } from "../../memory/store/memory-lock";
 import { readySources, SOURCES } from "../../memory/units/sources";
 import { isModelProviderReachable } from "../../models/llm";
 import { matrixService } from "../../sources/matrix/matrix-service";
-import { voiceServerMissing } from "../../sources/voice-server/voice-server-call";
+import { voiceServerMissing } from "../../voice-server/voice-server-call";
+import { afterLinked } from "../bridges/bridges";
 import { hasPairedPhone } from "../connector/oauth-store";
+import type { JobName } from "../health/job-status";
+import { supervisedJob } from "../health/job-status";
+import { recordSignIns, wantsSignIn } from "../health/networks-to-sign-in";
 import { offerPausedImportReports } from "../integrations/paused-import-requests";
 import {
   deliverExactAlertPush,
   pollExactAlerts,
 } from "../matters/exact-alerts";
 import { lookForMatterWaits } from "../matters/matter-waits";
-import { afterLinked } from "../messaging/bridges";
+import { chatFoldReader } from "../messaging/chat-fold";
 import { syncAppointments } from "../outputs/appointments-calendar";
 import { lockReport, sendReport } from "../outputs/report";
 import {
@@ -40,11 +44,18 @@ import {
 import { rotateProcessLogs } from "../processes/process-logs";
 import { hasVoiceJobs, voiceStart } from "../processes/voice";
 import { isSetUp } from "../setup/init";
-import { announceHostUpdate } from "../status/host-update-push";
-import { reportHostUpdate } from "../status/host-update-report";
-import { chatFilterReader } from "./chat-filter-reader";
+import { announceHostUpdate } from "../updates/host-update-push";
+import {
+  reportHostUpdate,
+  reportUnreadableUpdate,
+} from "../updates/host-update-report";
+import { clearParkedUpdate } from "../updates/parked-update";
+import { chatFilterDepsNow, chatFilterReader } from "./chat-filter-reader";
 import { describePhotos } from "./describe-photos";
-import { supervisedJob } from "./job-status";
+import {
+  messageTranslator,
+  messageTranslatorDepsNow,
+} from "./message-translator";
 import { sampleResources } from "./resource-sample";
 import { STYLE_REFRESH_EVERY, styleRefresher } from "./style-refresh";
 import { readTodoListEachMinute } from "./todo-list-read";
@@ -191,7 +202,12 @@ export const runExactAlertsJob = (
 ) => pollExactAlerts({ push: deliverExactAlertPush, ...opts });
 
 const refreshStyles = styleRefresher();
-const readChatFilters = chatFilterReader();
+/** The watcher's one chat fold: every chat of every source, kept once for its jobs. */
+const watchedChats = chatFoldReader();
+const readChatFilters = chatFilterReader(chatFilterDepsNow(watchedChats));
+export const receivedMessages = messageTranslator(
+  messageTranslatorDepsNow(watchedChats)
+);
 
 let embedderSyncInFlight: Promise<void> | undefined;
 
@@ -241,7 +257,7 @@ async function syncEmbedderModelOnce(deps: {
   const isEligible =
     deps.isEligible ??
     (() =>
-      !hostPlatform.windows &&
+      hostPlatform.runsEmbedder &&
       !TEST &&
       !isMeasuredCopy() &&
       isSetUp() &&
@@ -304,7 +320,7 @@ async function syncEmbedderModelOnce(deps: {
 /** Named jobs retain their original startup order and individual cadence. */
 const WATCH_JOB_DEFINITIONS: {
   every: number;
-  name: string;
+  name: JobName;
   run: () => unknown;
   timeout?: number;
 }[] = [
@@ -323,7 +339,7 @@ const WATCH_JOB_DEFINITIONS: {
   {
     every: MIN,
     name: "watch.sign-back-in",
-    run: () => signBackIn(afterLinked),
+    run: () => signBackIn(afterLinked, wantsSignIn),
   },
   { every: MIN, name: "watch.sign-ins", run: recordSignIns },
   {
@@ -344,7 +360,10 @@ const WATCH_JOB_DEFINITIONS: {
     every: MIN,
     // Our lock-screen rule without its plug-in would let an empty password in: checked every minute, whatever the switch.
     name: "watch.unlock-repair",
-    run: () => (isMac && !TEST ? repairUnlockIfNeeded() : undefined),
+    run: () =>
+      hostPlatform.unlocksFromPhone && !TEST
+        ? repairUnlockIfNeeded()
+        : undefined,
   },
   {
     every: MIN,
@@ -369,12 +388,17 @@ const WATCH_JOB_DEFINITIONS: {
     run: async () => {
       if (isOwnLife() && !TEST) {
         reportHostUpdate();
+        reportUnreadableUpdate("transaction.json.unreadable");
+        if (hostPlatform.watcherClearsParkedUpdate) {
+          clearParkedUpdate(process.env.LIFE_VERSION ?? "");
+        }
         await announceHostUpdate();
       }
     },
   },
   appointments,
   { every: HOUR, name: "watch.draft-files", run: sweepDraftFiles },
+  { every: HOUR, name: "watch.send-files", run: sweepSendFiles },
   {
     every: HOUR,
     name: "watch.paused-imports",

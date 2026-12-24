@@ -11,6 +11,7 @@ import { asDataOf } from "../../core/data-tag";
 import { log } from "../../core/log";
 import { errorOf } from "../../core/log-line";
 import { ownerWorkSince, requestedWorkSince } from "../../core/settings";
+import { lap } from "../../core/trace";
 import {
   callFilterOf,
   callMatchableOf,
@@ -36,7 +37,7 @@ import type { People } from "../../memory/people/read-people";
 import { readPeople } from "../../memory/people/read-people";
 import { MAX_PAGE } from "../../memory/store/page-cursor";
 import { readySources } from "../../memory/units/sources";
-import { WATCH } from "../../sources/voice-server/voice-store";
+import { WATCH } from "../../voice-server/voice-store";
 import type { AgentService } from "../store/agent-service-writes";
 import { queue, saveCursor } from "../store/agent-service-writes";
 import type { ReadPeople } from "./event-queue";
@@ -139,13 +140,16 @@ export async function pollMessages(
     }
     return true;
   }
+  lap("assignments", assignments.length);
   const people = await readPeopleNow();
+  lap("people");
   const matchers = assignments.flatMap((a) =>
     filtersOf(a).flatMap((f) => {
       const isMatch = matcherOf(f, people);
       return isMatch ? [{ id: a.id, isMatch, since: a.opened_at }] : [];
     })
   );
+  lap("filters", matchers.length);
   const read = await readMessageEvents(
     readCursor(db, MESSAGE_RECEIVED),
     MAX_PAGE,
@@ -196,6 +200,7 @@ export async function pollMessages(
     queue(db, MESSAGE_RECEIVED, wakes);
     saveCursor(db, MESSAGE_RECEIVED, read.cursor);
   })();
+  lap("queue_messages", wakes.length);
   return !read.hasMore;
 }
 
@@ -313,7 +318,15 @@ export async function pollChannels(
     try {
       const events = await c.read(t, naming, people);
       reads.set(c.name, { at: t });
-      const wakes = agentWakesOf(db, assignments, people, events);
+      const refs = new Map(events.map((e) => [e.eventId, e.ref]));
+      const wakes = agentWakesOf(db, assignments, people, events).filter(
+        (w) =>
+          !isEventHandedToAssignment(
+            db,
+            refs.get(w.eventId) ?? w.eventId,
+            w.assignment
+          )
+      );
       queue(db, c.event, wakes);
     } catch (error) {
       const why = errorOf(error);

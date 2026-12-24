@@ -17,14 +17,15 @@ public enum NotificationRoute: Sendable, Equatable {
     case hostUpdate
     /// A Pendant alert the phone posted itself (`IncidentNotifier`, `route` `pendant`): a tap opens the Pendant.
     case pendant
-    /// Cards that left Life's inbox (answered anywhere, withdrawn, lapsed): their `pushId`s, a background push never
+    /// Cards that closed (answered anywhere, withdrawn, lapsed): their `pushId`s, a background push never
     /// shown, so never tapped (`kind` `requestsForOwner.removed`). Their notifications are removed.
     case removed(Set<String>)
-    /// A new request in Life's inbox (`kind` `requestForOwner.new`): its `pushId`, beside `aps` (`host/owner-request-push.ts`),
+    /// A new request (`kind` `requestForOwner.new`): its `pushId`, beside `aps` (`host/owner-request-push.ts`),
     /// and the request as the service extension kept it (JSON, under `requestForOwner`: `OwnerRequestNotification.userInfoKey`)
     /// with the Life it was read from (`requestForOwnerLife`, `requestForOwnerClient`), so a tap shows it before any read only under
-    /// that exact pairing.
-    case requestForOwner(String, requestForOwner: String?, life: String?, client: String? = nil)
+    /// that exact pairing. `draftFor`: who its chat draft is for, read off the title shown.
+    case requestForOwner(
+        String, requestForOwner: String?, life: String?, client: String? = nil, draftFor: String? = nil)
     /// Life's thread targeting a specific spoken/thread exchange (`thread.heard`, `thread.answered`, `thread.failed`).
     /// Preserves `pushId`, the extension-resolved `entryId`, and pairing stamp.
     case thread(pushId: String? = nil, entryId: Int? = nil, life: String? = nil, client: String? = nil)
@@ -33,11 +34,12 @@ public enum NotificationRoute: Sendable, Equatable {
     public static let pendantRoute: String = "pendant"
 
     /// The push id a card's notification carries: what `removed` names.
-    public var pushId: String? { if case .requestForOwner(let id, _, _, _) = self { id } else { nil } }
+    public var pushId: String? { if case .requestForOwner(let id, _, _, _, _) = self { id } else { nil } }
 
     /// The server sends `kind` and `pushId`, or `removed`, beside `aps`. A push that names nothing to open
     /// (`voice.waiting`, `voice.ready`) reads as nil: it opens the app as it was.
-    public init?(userInfo: [AnyHashable: Any]) {
+    /// `title`: the notification's, as shown.
+    public init?(userInfo: [AnyHashable: Any], title: String = "") {
         let kind: String? = userInfo["kind"] as? String
         if let removed = userInfo["removed"] as? [String] {
             self = .removed(Set(removed))
@@ -71,7 +73,8 @@ public enum NotificationRoute: Sendable, Equatable {
                 id,
                 requestForOwner: userInfo[OwnerRequestNotification.userInfoKey] as? String,
                 life: userInfo[OwnerRequestNotification.lifeKey] as? String,
-                client: userInfo[OwnerRequestNotification.pairingKey] as? String)
+                client: userInfo[OwnerRequestNotification.pairingKey] as? String,
+                draftFor: DraftReadyNotification.name(inTitle: title))
         } else {
             return nil
         }

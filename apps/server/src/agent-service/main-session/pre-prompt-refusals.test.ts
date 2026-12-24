@@ -6,7 +6,7 @@ import * as reporting from "../../core/developer-reporting";
 import * as lifeLog from "../../core/log";
 import { AGENT_SERVICE_STORE } from "../../core/paths";
 import { setSettings } from "../../core/settings";
-import { readLifeConversation } from "../../host/owner-requests/life-thread";
+import { readLifeConversation } from "../../host/life-thread/life-thread";
 import type { Runtime } from "../runtimes/contract";
 import { T3CallFailed } from "../runtimes/t3/t3-client";
 import { t3RuntimesOf } from "../runtimes/t3/t3-runtime";
@@ -30,7 +30,7 @@ afterAll(() => setSettings({ agentService: null }));
 
 const LIFE_SETTINGS = {
   hostedWebSearchOffThreads: ["life-reads-"],
-  personalHooksAndPlugins: false,
+  personalConfig: false,
   toolHooks: [{ argv: ["guard"], event: "preToolUse" }],
 };
 
@@ -174,7 +174,7 @@ test("p0-1-classified-pre-prompt-refusals: every reason shows its fixed line, ac
     expect(mismatch).toMatchObject({
       action: "open_agents_settings",
       kind: "error",
-      what: "Ask Life is set to a different account than this session. Choose one in Settings › Agents.",
+      what: "Ask Life is set to a different account than this session. Choose one in Settings › AI usage.",
     });
     expect("code" in mismatch ? mismatch.code : undefined).toBeUndefined();
     expect(reports.mock.calls.at(-1)?.[1]).toBe("ask_refused_account_mismatch");

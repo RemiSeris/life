@@ -23,8 +23,9 @@ import { placed } from "../../memory/pages/page-format";
 import { forReaders } from "../../memory/pages/status-inputs";
 import { pagedNow } from "../../memory/people/closeness";
 import { readPeople } from "../../memory/people/read-people";
+import { inBatches, readsOf } from "../../memory/runs/run";
 import { runId } from "../../memory/runs/run-ids";
-import { scheduleAt } from "../../memory/runs/schedule";
+import { recordState, scheduleAt } from "../../memory/runs/schedule";
 import {
   EXTRACTED,
   OBSERVATIONS,
@@ -43,7 +44,14 @@ import {
   readRequestsForNightReport,
   whatIsNew,
 } from "./night-reads";
-import { dropOld, isBackfillTurn, runNight } from "./nightly";
+import {
+  dayPass,
+  dropOld,
+  isBackfillTurn,
+  memoryTurn,
+  runNight,
+} from "./nightly";
+import { PROCESSING_STEPS } from "./processing-steps";
 
 // Quota is a provider boundary; these tests exercise the night without invoking an installed CLI.
 const quota = spyOn(PROVIDERS.claude, "quota").mockResolvedValue(undefined);
@@ -217,7 +225,7 @@ it("the night skips publishUnits when a source failed and publishes before episo
 });
 
 it("checks that cannot be read are logged and the report has none: the night is not failed", async (): Promise<void> => {
-  const mods = await import("../../memory/owner-requests/owner-request-model");
+  const mods = await import("../../memory/needs-owner/owner-request-model");
   const broke = spyOn(mods, "readRequestsForOwner").mockRejectedValue(
     new Error("boom")
   );
@@ -237,7 +245,7 @@ it("checks that cannot be read are logged and the report has none: the night is 
 
 // His word of 16 Nov 2026: "is this done?" is load. The email never asks an ending check; every other check stays.
 it("the report's checks leave out the ending checks, keep every other one", async (): Promise<void> => {
-  const mods = await import("../../memory/owner-requests/owner-request-model");
+  const mods = await import("../../memory/needs-owner/owner-request-model");
   const of = (kind: "ending" | "person", ref: string) =>
     ({ group: kind, guess: ref, kind, ref }) as never;
   const listed = spyOn(mods, "readRequestsForOwner").mockResolvedValue([
@@ -308,11 +316,11 @@ it("a night with no source runs clean", (): void => {
   }
 }, 60_000);
 
-it("case night-order, look-2-lone-step-never-read: held arrivals and the sweep run after extract and before the matters are read, the lock let go meanwhile", async (): Promise<void> => {
+it("case night-order, look-2-lone-step-never-read: the owner step look, held arrivals and the sweep run after extract and before the matters are read, the lock let go meanwhile", async (): Promise<void> => {
   const [lock, mods] = [
     await import("../../memory/store/memory-lock"),
     {
-      arrival: await import("../../memory/matters/matter-arrival"),
+      arrival: await import("../../memory/observer/matter-arrival"),
       contacts: await import("../../memory/people/contact-people-writer"),
       episodes: await import("../../memory/episodes/episodes"),
       extract: await import("../../memory/observations/extract"),
@@ -321,10 +329,11 @@ it("case night-order, look-2-lone-step-never-read: held arrivals and the sweep r
       log: await import("../../core/log"),
       matters: await import("../../memory/matters/matters"),
       models: await import("../../models/llm"),
+      ownerSteps: await import("../../memory/observer/owner-step-look"),
       projects: await import("../../memory/pages/project-situations"),
       recorded: await import("../../memory/units/recorded-days-writer"),
       settings: await import("../../core/settings"),
-      sweep: await import("../../memory/matters/matter-sweep"),
+      sweep: await import("../../memory/observer/matter-sweep"),
       who: await import("../../memory/people/read-people"),
       writer: await import("../../memory/units/unit-writer"),
     },
@@ -335,6 +344,13 @@ it("case night-order, look-2-lone-step-never-read: held arrivals and the sweep r
     return Promise.resolve({ failed: 0, items: 0 } as never);
   };
   const logged = spyOn(mods.log, "log");
+  const held = spyOn(mods.arrival, "runMatterArrival").mockImplementation(() =>
+    at("held")
+  );
+  const ownerSteps = spyOn(
+    mods.ownerSteps,
+    "lookAtOwnerSteps"
+  ).mockImplementation(() => at("owner steps"));
   const spies = [
     spyOn(mods.settings, "settings").mockReturnValue({
       agentService: {},
@@ -349,10 +365,9 @@ it("case night-order, look-2-lone-step-never-read: held arrivals and the sweep r
     ),
     spyOn(mods.episodes, "episodes").mockImplementation(() => at("episodes")),
     spyOn(mods.extract, "extract").mockImplementation(() => at("extract")),
-    spyOn(mods.arrival, "runMatterArrival").mockImplementation(() =>
-      at("held")
-    ),
+    held,
     spyOn(mods.sweep, "sweepMatters").mockImplementation(() => at("sweep")),
+    ownerSteps,
     spyOn(mods.matters, "readMatterRecords").mockImplementation(() => {
       at("read records");
       return Promise.resolve({} as never);
@@ -385,6 +400,7 @@ it("case night-order, look-2-lone-step-never-read: held arrivals and the sweep r
     expect(order).toStrictEqual([
       "episodes:locked",
       "extract:locked",
+      "owner steps:free",
       "held:free",
       "sweep:free",
       "read records:locked",
@@ -393,6 +409,10 @@ it("case night-order, look-2-lone-step-never-read: held arrivals and the sweep r
       "read records:locked",
       "icons:locked",
     ]);
+    // Each on a gate of its own: held arrivals never use up the look's calls, nor it theirs.
+    expect(ownerSteps.mock.calls[0]?.[0].mayStart).not.toBe(
+      held.mock.calls[0]?.[2].mayStart
+    );
     // The records and the icons' book were read cleanly: no error logged for either.
     const failedSteps = logged.mock.calls
       .filter(([event]) => event === "run.error")
@@ -535,6 +555,166 @@ it("whatisnew-same-as-before: the night's new observations, key lines, retiremen
     rmSync(EXTRACTED, { force: true });
     rmSync(SUPERSESSIONS, { force: true });
   }
+});
+
+describe("dayPass", (): void => {
+  const tick = scheduleAt(new Date("2026-11-05T14:00:00Z"), "UTC");
+  /** One pass with every step replaced: which ran, in order, and `during` one of them. */
+  const passed = async (
+    during: Record<string, () => Promise<unknown>> = {},
+    turn: () => Promise<unknown> = () => dayPass(7, tick)
+  ) => {
+    const gathering = await import("../../memory/units/gather");
+    const ran: string[] = [];
+    // No source is on in a test: the real gathering reads nothing.
+    const gathered = spyOn(gathering, "gather");
+    const spies = [
+      gathered,
+      ...PROCESSING_STEPS.map((s) =>
+        spyOn(s, "run").mockImplementation(async () => {
+          ran.push(s.name);
+          await during[s.name]?.();
+          return { failed: 0 };
+        })
+      ),
+    ];
+    try {
+      await turn();
+      return { ran, window: gathered.mock.calls[0]?.[0] };
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+    }
+  };
+  const ALL = [
+    "units",
+    "episodes",
+    "extract",
+    "index",
+    "project-situations",
+    "situations",
+    "matter-episodes",
+    "first-message",
+  ];
+
+  it("runs what says what is true now over the night's week, after a good night only", async (): Promise<void> => {
+    recordState(tick, false);
+    expect((await passed()).ran).toStrictEqual([]);
+    recordState(tick, true);
+    expect(await passed()).toStrictEqual({
+      ran: ALL,
+      window: { from: "2026-10-30", to: "2026-11-05" },
+    });
+  });
+
+  it("night-cut-short-holds-no-page: a due night starts after the pages and the first message", async (): Promise<void> => {
+    const dawn = scheduleAt(new Date("2026-11-06T06:00:00Z"), "UTC");
+    recordState(tick, true);
+    const reachable = spyOn(
+      await import("../../models/llm"),
+      "isModelProviderReachable"
+    ).mockResolvedValue(false);
+    try {
+      const { ran } = await passed({}, () => memoryTurn(7, dawn, false));
+      expect(ran.slice(0, ALL.length)).toStrictEqual(ALL);
+      expect(ran.indexOf("matters")).toBeGreaterThanOrEqual(ALL.length);
+      const forced = await passed({}, () => memoryTurn(7, dawn, true));
+      expect(forced.ran.filter((s) => s === "units")).toHaveLength(1);
+    } finally {
+      reachable.mockRestore();
+    }
+  });
+
+  it("night-cut-short-is-mailed: jobs that keep stopping are mailed before a due night starts, no other card", async (): Promise<void> => {
+    const dawn = scheduleAt(new Date("2026-11-06T06:00:00Z"), "UTC");
+    const report = await import("../outputs/report");
+    const card = {
+      group: "capture",
+      headline: "",
+      name: "Life",
+      tone: "bad",
+    } as const;
+    const spies = [
+      spyOn(await import("../status/snapshot"), "snapshot").mockResolvedValue([
+        { ...card, id: "background-tasks", word: "failed" },
+        { ...card, id: "whatsapp", word: "not polling" },
+      ]),
+      spyOn(
+        await import("../../models/llm"),
+        "isModelProviderReachable"
+      ).mockResolvedValue(false),
+    ];
+    let startedAfterMail = false;
+    const sent = spyOn(report, "sendReport").mockResolvedValue(null);
+    try {
+      await passed(
+        {
+          units: () => {
+            startedAfterMail = sent.mock.calls.length === 1;
+            return Promise.resolve();
+          },
+        },
+        () => memoryTurn(7, dawn, false)
+      );
+      expect(startedAfterMail).toBe(true);
+      expect(sent.mock.calls[0]?.[0]).toHaveLength(1);
+      expect(String(sent.mock.calls[0]?.[0])).toContain("background-tasks");
+    } finally {
+      for (const spy of [...spies, sent]) {
+        spy.mockRestore();
+      }
+    }
+  });
+
+  it("a step that fails stops no other and never fails the tick", async (): Promise<void> => {
+    recordState(tick, true);
+    const boom = () => Promise.reject(new Error("provider down"));
+    expect((await passed({ episodes: boom })).ran).toStrictEqual(ALL);
+  });
+
+  it("memory is free while a model is asked, held while a step writes, and one call goes at a time", async (): Promise<void> => {
+    recordState(tick, true);
+    const lock = await import("../../memory/store/memory-lock");
+    const { begin } = await import("../../memory/runs/run");
+    const llm = await import("../../models/llm");
+    const seen: string[] = [];
+    let open = 0;
+    const asked = spyOn(llm, "askOnce").mockImplementation(async () => {
+      open += 1;
+      seen.push(`asked:${open}:${lock.isLocked() ? "held" : "free"}`);
+      await Bun.sleep(5);
+      open -= 1;
+      return "";
+    });
+    try {
+      await passed({
+        situations: async () => {
+          const step = await begin("situation", "main", {
+            prompt: "memory-situation.v6",
+          });
+          await inBatches([1, 2], step, async (_b, dir) => {
+            await step.ask({
+              dir,
+              input: {},
+              prompt: "memory-situation.v6",
+              reads: readsOf([]),
+            });
+            seen.push(`wrote:${lock.isLocked() ? "held" : "free"}`);
+          });
+        },
+      });
+    } finally {
+      asked.mockRestore();
+    }
+    expect(seen).toStrictEqual([
+      "asked:1:free",
+      "wrote:held",
+      "asked:1:free",
+      "wrote:held",
+    ]);
+    expect(lock.isLocked()).toBe(false);
+  });
 });
 
 describe("isBackfillTurn", (): void => {

@@ -8,6 +8,9 @@ import Lottie
 import SwiftUI
 import UIKit
 
+/// A sticker (D10, §10.4): no bubble, `Metrics.Chat.sticker` square, drawn by its format. An image from its full bytes
+/// (animated by ImageIO), a video sticker as a muted loop, a Lottie one by lottie-ios, each read once; its alt emoji when
+/// the format is unknown or its form fails to load, parse or play.
 struct StickerView: View {
     /// The form the phone asks for, set by the Mac from the file's type.
     let format: Sticker.Format
@@ -15,29 +18,29 @@ struct StickerView: View {
     let alt: String
     /// The file's token: its page's temp file for a video sticker.
     let token: String
-    /// "21:04" in its corner, as `MediaTime`, just outside the sticker's box; nil shows none.
-    var time: String? = nil
     /// Reads one form of the file (`full`, `playable`, `lottie`).
     let read: (ChatFileForm) async throws -> Data
 
     @Environment(\.pageID) private var pageID
     @Environment(\.accessibilityPlayAnimatedImages) private var playsAnimated
+    @Environment(\.isInSight) private var isInSight
+    private var plays: Bool { playsAnimated && isInSight }
     @State private var shown: Shown?
 
     private enum Shown {
         /// Its bytes, and its first frame decoded off the main actor.
-        case image(Data, UIImage?), video(URL), lottie(LottieAnimation), alt
+        case image(Data, UIImage), video(URL), lottie(LottieAnimation), alt
     }
 
     var body: some View {
         ZStack {
             switch shown {
             case .image(let data, let still):
-                AnimatedImage(data: data, still: still, plays: playsAnimated).transition(.opacity)
+                AnimatedImage(data: data, still: still, plays: plays).transition(.opacity)
             case .video(let url): LoopingVideo(url: url).transition(.opacity)
             case .lottie(let animation):
                 LottieView(animation: animation)
-                    .playbackMode(playsAnimated ? .playing(.toProgress(1, loopMode: .loop)) : .paused(at: .progress(0)))
+                    .playbackMode(plays ? .playing(.toProgress(1, loopMode: .loop)) : .paused(at: .progress(0)))
                     .transition(.opacity)
             case .alt: altView.transition(.opacity)
             case nil: Color.clear
@@ -49,7 +52,6 @@ struct StickerView: View {
         .motion(Motion.standard, value: shown == nil)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Sticker \(alt)")
-        .overlay(alignment: .bottomTrailing) { if let time { MediaTime(time: time).padding(-Metrics.Spacing.s) } }
         .task(id: token) { shown = await load() }
     }
 
@@ -67,7 +69,9 @@ struct StickerView: View {
             switch format {
             case .image:
                 let data = try await read(.full)
-                return .image(data, await Self.decoded(data))
+                // One that can't be decoded is its alt, never an empty box.
+                guard let still = await Self.decoded(data) else { return .alt }
+                return .image(data, still)
             case .lottie: return .lottie(try LottieAnimation.from(data: try await read(.lottie)))
             case .video:
                 guard let pageID else { return .alt }

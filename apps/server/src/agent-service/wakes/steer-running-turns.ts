@@ -14,11 +14,11 @@ import type { IsHeld } from "../../agent-service-reads/requested-work";
 import {
   hasSubjectChanged,
   isClosedSubject,
-  isHisOwn,
   readIsHeld,
   requestedWakeOf,
   wakingEventsOf,
 } from "../../agent-service-reads/requested-work";
+import { isHisOwn } from "../../agent-service-reads/wake-policy";
 import { clock } from "../../core/clock";
 import { log } from "../../core/log";
 import { requestedWorkSince } from "../../core/settings";
@@ -131,7 +131,7 @@ async function leaveOutStrangers<
     return [...told];
   }
   const powers = await Promise.all(
-    told.map(async ({ events, s }) => await readAssignmentPower(s, events))
+    told.map(async ({ events, s }) => await readAssignmentPower(db, s, events))
   );
   return told.filter((_, i) => powers[i] === "full");
 }

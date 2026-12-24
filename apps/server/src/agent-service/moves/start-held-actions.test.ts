@@ -4,9 +4,9 @@ import { rm } from "node:fs/promises";
 import { assignmentOf } from "../../agent-service-reads/agent-service-read";
 import { AGENT_SERVICE_ID } from "../../core/life-names";
 import { ASK_TOLD } from "../../events/events";
+import { ask as recordAsk } from "../../host/acts/asks";
 import { readActionLog } from "../../host/agents/action-log";
 import { listedActionsForNight } from "../../host/night/night-reads";
-import { ask as recordAsk } from "../../host/owner-requests/asks";
 import { readLedger } from "../../memory/ledger/read-ledger";
 import type { MatterRecords } from "../../memory/matters/matter-steps";
 import { matterReadingsOf } from "../../memory/matters/matter-steps";
@@ -25,9 +25,9 @@ import {
   register,
   tellAssignment,
 } from "../assignments/assignment-writes";
-import { readForwardedOwnerAsk } from "../assignments/forwarded-ask";
 import { receiveSpokenAndForwardedOwnerAsks } from "../main-session/spoken-and-told-ask-intake";
 import type { AgentService } from "../store/agent-service-writes";
+import { readForwardedOwnerAsk } from "../store/forwarded-ask-reads";
 import { setup } from "../test-support/test-agent-service";
 import { startOnHisWords } from "./agent-changes";
 

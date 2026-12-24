@@ -30,8 +30,6 @@ public struct UpdateStatus: Codable, Sendable {
     public var reason: String?
     public var requiredBytes: Int64?
     public var dataState: String?
-    public var targetProtocolRange: String?
-    public var targetPhoneProtocolRange: String?
     public var capabilities: [String]? = ["check"]
     public var recoveryOfferId: String?
     public var lastCheckedAt: Int64?
@@ -53,8 +51,6 @@ public struct UpdateStatus: Codable, Sendable {
         reason: String? = nil,
         requiredBytes: Int64? = nil,
         dataState: String? = nil,
-        targetProtocolRange: String? = nil,
-        targetPhoneProtocolRange: String? = nil,
         capabilities: [String]? = ["check"],
         recoveryOfferId: String? = nil,
         lastCheckedAt: Int64? = nil,
@@ -75,8 +71,6 @@ public struct UpdateStatus: Codable, Sendable {
         self.reason = reason
         self.requiredBytes = requiredBytes
         self.dataState = dataState
-        self.targetProtocolRange = targetProtocolRange
-        self.targetPhoneProtocolRange = targetPhoneProtocolRange
         self.capabilities = capabilities
         self.recoveryOfferId = recoveryOfferId
         self.lastCheckedAt = lastCheckedAt
@@ -178,6 +172,12 @@ public struct MigrationProgress: Codable, Equatable, Sendable {
         self.at = at
         self.error = error
     }
+}
+
+/// The release that failed here, kept once its parked record is cleared (`clearParkedUpdate`, the server's).
+public struct RefusedRelease: Codable, Sendable {
+    public let old: String
+    public let target: String
 }
 
 /// Persisted Mac update recovery transaction journal shared by LifeApp and LifeRecovery.

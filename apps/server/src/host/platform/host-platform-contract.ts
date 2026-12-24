@@ -1,5 +1,7 @@
-import type { AccessStatuses } from "../../memory/asks/access";
+import type { LifeCommand } from "../../core/life-processes";
+import type { AccessStatus, AccessStatuses } from "../../memory/asks/access";
 import type { MacStep } from "../../wire/settings/mac-step-catalog";
+import type { SpeechMode } from "./computer-facts";
 
 /** What the host's power reads now; null where the OS gave no answer. */
 export interface PowerNow {
@@ -24,29 +26,89 @@ export interface HostPower {
   /** Removes the admin rule after lifting (setting off or uninstall). */
   revoke: () => Promise<void>;
   sleepNow: () => Promise<void>;
+  /** Keeps the Mac from sleeping by itself while its lid is open, without the admin rule; nothing on Windows, which needs none. */
+  stayAwake: (isOn: boolean) => void;
 }
+
+/** How Claude Code is installed and signed in to on a host. */
+export interface ClaudeSignIn {
+  /** Whether a program must answer `auth status` before it counts as installed: an npm shim or an app alias can't sign in. */
+  checksProgram: boolean;
+  installArgs: string[];
+  /** Whether the sign-in names Life's Claude login folder (`readClaudeLoginDir`); else Claude Code's own default. */
+  isLoginDirNamed: boolean;
+  /** Whether Claude Code's sign-in page is caught through `BROWSER` (a shell script), for setup to open and reopen. */
+  isPageCaught: boolean;
+  /** What `auth login` takes besides. */
+  loginArgs: string[];
+  /** A line the login printed: the page to open, and why it failed. None: its output is not read. */
+  readLine?: (line: string) => { page?: string; problem?: string };
+  stdin: "ignore" | "pipe";
+}
+
+/** The permissions behind his computer's screen on his phone, and his side of a call. */
+export type ScreenCheck = "accessibility" | "microphone" | "screen_recording";
 
 /** Host operations whose implementation belongs to the operating system. */
 export interface HostPlatform {
-  bridgeProblem?: { message: string; refusal: string };
-  bridges: boolean;
+  /** Whether this computer's apps are read only once he gives Life Full Disk Access, in System Settings. */
+  asksFullDiskAccess: boolean;
+  /**
+   * The messaging programs: their suffix and the Python scripts folder in his data folder, whether a running one can be
+   * replaced, the homeserver's version here, and the `uv` that installs it.
+   */
+  bridgeFiles: {
+    canReplaceRunning: boolean;
+    exe: string;
+    scripts: string;
+    synapse: string;
+    uv: string;
+  };
+  /** `life-listen`, which hears his calls (`host/processes/call-sound.ts`); undefined where this install has none. */
+  callListener: () => string | undefined;
+  /** Why calls can't be heard while this computer refuses Life its sound, and where he allows it. */
+  callsNotAllowed: string;
+  /** Whether this computer can recognize a voice, transcribing or not. */
+  canRecognizeHere: () => boolean;
+  /** Installing Claude Code and signing in to it (`setup/provider-sign-in.ts`). */
+  claudeSignIn: ClaudeSignIn;
   cloudFolders: (
     home: string,
     env: Record<string, string | undefined>
   ) => { name: string; path: string }[];
+  /** What Life calls this computer on screen: "this Mac", "this PC". */
+  computerWord: "Mac" | "PC";
+  /** Ties what this process starts to its own life: however it ends, they end with it. False where that can't be had. */
+  containChildren: () => boolean;
   defaultArgs: (args: string[]) => string[];
-  installClaudeArgs: string[];
+  /** Whether this computer can transcribe by itself: what every language and transcription choice reads. */
   isCapableHere: () => boolean;
-  /** Whether Claude Code's sign-in page is caught through `BROWSER` (a shell script), for setup to open and reopen. */
-  isClaudePageCaught: boolean;
+  /** Whether this computer hears his dictation itself, so it keeps full speech even while the cloud transcribes. */
+  hearsDictation: boolean;
   keepAppsOpen: () => Promise<void>;
-  launchd: typeof import("./launchd-mac").MAC_JOBS;
+  /** Who keeps the voice server running: launchd's jobs, or the host's own supervisor (`supervised`). */
+  keepsVoice: "launchd" | "supervisor";
+  launchd: Omit<typeof import("./launchd-mac").MAC_JOBS, "keepRunning"> & {
+    /** `signal` ends the wait where keeping a job means waiting for it. */
+    keepRunning: (
+      job: string,
+      dir: string,
+      args: string[],
+      signal?: AbortSignal
+    ) => Promise<void>;
+  };
   listenForWhatsapp: (arrived: () => void) => (() => Promise<void>) | undefined;
+  /** Whether local transcription waits for the languages he speaks to be written down. */
+  localSpeechNeedsLanguages: boolean;
   localVoiceLaunch: <T>(make: () => T) => T | undefined;
+  /** Whether Life's window here can import recordings: Windows' is a web page, which gives no folder, so its tray's Imports asks for it. */
+  importsRecordings: boolean;
   openSetup: (step: MacStep, access?: AccessStatuses) => Promise<void>;
   /** Never sleep and Sleep now (`never-sleep.ts`). */
   power: HostPower;
   pairAddress: <T>(read: () => Promise<T>) => Promise<T | undefined>;
+  /** Whether a phone here needs a public HTTPS address or the phone link; else it pairs over the Mac link. */
+  phoneNeedsReachableAddress: boolean;
   readBackupPassword: (command: string) => Promise<string | undefined>;
   /** The clipboard's text (a copied request the bridge sign-in reads). */
   readClipboard: () => Promise<string>;
@@ -63,6 +125,8 @@ export interface HostPlatform {
         localLanguages: string[];
         suggestedName?: string;
       }>;
+  /** Whether the session is locked now; null when the OS gives no answer (never taken for unlocked). */
+  readIsLocked: () => Promise<boolean | null>;
   resources: (helpers: string) => string;
   resticPlatform: "win32" | "darwin";
   runChild: (
@@ -70,17 +134,29 @@ export interface HostPlatform {
     args: string[],
     env: Record<string, string>
   ) => Promise<number>;
+  /** Whether searching by meaning runs here, on a model of its own (`syncEmbedderModel`). */
+  runsEmbedder: boolean;
   sampleResources: boolean;
+  /** What the screen on his phone and his calls need from him here: read silently, and the one to turn on shown to him. */
+  screenAccess: {
+    ask: (check: ScreenCheck) => Promise<void>;
+    read: () => Promise<Record<ScreenCheck, AccessStatus>>;
+  };
+  /** `life-screen`, the computer's screen on his phone; undefined where this install has none. */
+  screenHelper: () => string | undefined;
   sectionTitle: (id: string, title: string) => string;
   /** The terminal shows what he types again (`true`) or hides it (a pasted secret). */
   setTerminalEcho: (isOn: boolean) => void;
   setupPage: (page: string) => boolean;
+  /** Whether Life's sign-in browser runs here (`site-sign-in/site-sign-in.ts`). */
+  signsInToSites: boolean;
+  /** The speech service, where it is a download Life installs. */
   speech?: {
     bundled: () => boolean;
     install: (model: string, report: (step: string) => void) => Promise<void>;
-    installed: () =>
-      | { binary: string; env: Record<string, string> }
-      | undefined;
+    installed: (
+      mode: SpeechMode
+    ) => { binary: string; env: Record<string, string> } | undefined;
   };
   startVoice: (
     job: string,
@@ -99,11 +175,19 @@ export interface HostPlatform {
   supervise: (runWindows: () => Promise<number>) => Promise<number>;
   supervised: (host: {
     agentService: boolean;
+    callSound?: boolean;
     canRunVoiceServer: boolean;
-    useLocalSpeech?: boolean;
-  }) => string[][];
+    /** Messaging is set up here: its homeserver has a config. */
+    hasHomeserver?: boolean;
+    speechMode?: SpeechMode;
+  }) => LifeCommand[];
   /** Compiled Life helper executable (`life` on macOS, `life.exe` on Windows), also used via `BUN_BE_BUN=1` to run the bundled voice server. */
   lifeExecutable: string;
+  /** Whether his phone can unlock this computer (`mac-unlock`). */
+  unlocksFromPhone: boolean;
+  /** Whether Life's own start clears an update that was parked (`clearParkedUpdate`); else the host's supervisor does, and knows as soon. */
+  watcherClearsParkedUpdate: boolean;
+  /** Which host this is, for picking the other one's answers in a test. A behaviour gets its own member instead. */
   windows: boolean;
   words: (text: string) => string;
 }

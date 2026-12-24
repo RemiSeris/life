@@ -87,8 +87,8 @@
         "properties": {
           "codec": {
             "type": "string",
-            "enum": ["limitless", "omi"],
-            "description": "How the bytes read: a Limitless `StorageBufferMsg` or an Omi ring record"
+            "enum": ["computer", "limitless", "omi"],
+            "description": "How the bytes read: a Limitless `StorageBufferMsg`, an Omi ring record, or a computer's 20 ms mono Opus packets, each after its length (two bytes, big-endian). A `computer:` source takes `computer` alone, and no other source does"
           },
           "pages": {
             "type": "array",
@@ -106,7 +106,7 @@
                 },
                 "startMs": {
                   "type": "integer",
-                  "description": "Capture placement, epoch ms; left out for an Omi record (the server places it from its stamp)"
+                  "description": "Capture placement, epoch ms: where a computer's page plays, required there; when a Limitless page opened, by the phone's record of setting the Pendant's clock (left out, the page's own clock places it); left out for an Omi record (the server places it from its stamp)"
                 }
               },
               "required": ["index", "length"]
@@ -142,6 +142,7 @@
               "page_conflict",
               "payload_too_large",
               "search_unavailable",
+              "send_whole",
               "transcription_failed",
               "transcription_off"
             ]
@@ -594,7 +595,7 @@
           "recording",
           "recordingKnownAt"
         ],
-        "description": "The Pendant as the phone last saw it; null before any heartbeat"
+        "description": "The Pendant as the phone that last knew it saw it; null before any heartbeat"
       },
       "Heartbeat": {
         "allOf": [
@@ -602,7 +603,7 @@
             "$ref": "#/components/schemas/HeartbeatUpload"
           },
           {
-            "type": ["object", "null"],
+            "type": "object",
             "properties": {
               "receivedAt": {
                 "type": "string",
@@ -611,8 +612,7 @@
             },
             "required": ["receivedAt"]
           }
-        ],
-        "description": "The phone's last heartbeat, from whichever iPhone spoke last; null before any"
+        ]
       },
       "Pipeline": {
         "type": "object",
@@ -722,13 +722,17 @@
             "$ref": "#/components/schemas/IdentityStatus"
           },
           "mac": {
-            "description": "The Mac helper, live or as it last left"
+            "description": "Whether model calls run on this computer now, and why not"
           },
           "pendant": {
             "$ref": "#/components/schemas/PendantStatus"
           },
-          "phoneHeartbeat": {
-            "$ref": "#/components/schemas/Heartbeat"
+          "phoneHeartbeats": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Heartbeat"
+            },
+            "description": "Each phone's last heartbeat of the last day, by model, newest first; none in a day, the last one there is"
           },
           "phones": {
             "type": "array",
@@ -756,7 +760,7 @@
               },
               "required": ["build", "model", "runningSince", "seenAt"]
             },
-            "description": "Each iPhone heard from in the last 30 days, by model, newest first"
+            "description": "Each phone heard from in the last 30 days, by model, newest first"
           },
           "pipeline": {
             "$ref": "#/components/schemas/Pipeline"
@@ -777,7 +781,7 @@
           "backup",
           "identity",
           "pendant",
-          "phoneHeartbeat",
+          "phoneHeartbeats",
           "phones",
           "pipeline",
           "transcription"
@@ -1362,6 +1366,11 @@
           "state": {
             "type": "string",
             "enum": ["ready", "needed", "unavailable", "retry", "busy"]
+          },
+          "takesRecordings": {
+            "type": "boolean",
+            "enum": [false],
+            "description": "false where the voice can't be learned from a recording, only from turns already heard"
           }
         },
         "required": ["exemplars", "state"]
@@ -1387,9 +1396,23 @@
                 "turnIndex": {
                   "type": "integer",
                   "minimum": 0
+                },
+                "reason": {
+                  "type": "string",
+                  "enum": [
+                    "too_short",
+                    "overlap",
+                    "media",
+                    "someone_else",
+                    "quiet",
+                    "no_audio",
+                    "answered",
+                    "model_unavailable",
+                    "identity_unavailable"
+                  ]
                 }
               },
-              "required": ["jobId", "turnIndex"]
+              "required": ["jobId", "turnIndex", "reason"]
             }
           }
         },
@@ -1440,6 +1463,15 @@
         },
         "required": ["end", "start", "text"]
       },
+      "OwnerVoiceClip": {
+        "type": "object",
+        "properties": {
+          "wav": {
+            "type": "string"
+          }
+        },
+        "required": ["wav"]
+      },
       "OwnerVoiceConfirm": {
         "type": "object",
         "properties": {
@@ -1452,7 +1484,6 @@
               "someone_else",
               "quiet",
               "no_audio",
-              "too_recent",
               "answered",
               "model_unavailable",
               "identity_unavailable",
@@ -1565,14 +1596,32 @@
         },
         "required": ["durationMs", "text", "words"]
       },
-      "DictationWords": {
+      "HeyLifeLiveWords": {
         "type": "object",
         "properties": {
           "text": {
             "type": "string"
+          },
+          "words": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "end": {
+                  "type": "number"
+                },
+                "start": {
+                  "type": "number"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": ["end", "start", "text"]
+            }
           }
         },
-        "required": ["text"]
+        "required": ["text", "words"]
       },
       "HeyLifeVerifiedWords": {
         "type": "object",
@@ -1586,13 +1635,31 @@
               "no_speech_service",
               "no_speech",
               "no_wake",
+              "short_greeting",
               "words_outside_turns",
               "no_clean_sample",
               "language",
               "no_profile",
               "not_his",
+              "unsure_voice",
               "held"
             ]
+          }
+        },
+        "required": ["text"]
+      },
+      "DictationWords": {
+        "type": "object",
+        "properties": {
+          "held": {
+            "type": "integer"
+          },
+          "text": {
+            "type": "string"
+          },
+          "unsure": {
+            "type": "boolean",
+            "enum": [true]
           }
         },
         "required": ["text"]
@@ -2382,8 +2449,15 @@
                 "wakeRange": {
                   "type": ["object", "null"],
                   "properties": {
+                    "closed": {
+                      "type": "boolean"
+                    },
                     "end": {
                       "type": "string",
+                      "format": "date-time"
+                    },
+                    "speechEnd": {
+                      "type": ["string", "null"],
                       "format": "date-time"
                     },
                     "start": {
@@ -2391,8 +2465,8 @@
                       "format": "date-time"
                     }
                   },
-                  "required": ["end", "start"],
-                  "description": "Matched on-device wake detector interval when a live wake mark covered this job"
+                  "required": ["closed", "end", "speechEnd", "start"],
+                  "description": "Matched on-device wake detector interval when a live wake mark covered this job; `speechEnd`, when his speech after it ended as his phone heard it; `closed`, that his request ended there: nothing starting later joins it"
                 }
               },
               "required": [
@@ -2410,18 +2484,11 @@
           "mac": {
             "type": "object",
             "properties": {
-              "dictatingSince": {
-                "type": ["string", "null"],
-                "format": "date-time"
-              },
               "llm": {
                 "$ref": "#/components/schemas/MacLlm"
-              },
-              "watch": {
-                "$ref": "#/components/schemas/MacWatch"
               }
             },
-            "required": ["dictatingSince", "llm", "watch"]
+            "required": ["llm"]
           },
           "more": {
             "type": "boolean",
@@ -2455,7 +2522,7 @@
               },
               "required": ["id", "pressedAt", "readyAt", "sourceId"]
             },
-            "description": "Settled live short button presses: instants and ids only, emitted once audio and Mac proof cover pressedAt"
+            "description": "Settled live short button presses: instants and ids only, emitted once audio covers pressedAt"
           },
           "pushTokenRegistered": {
             "type": "boolean",
@@ -2676,26 +2743,6 @@
         },
         "required": ["able", "reason"]
       },
-      "MacWatch": {
-        "type": ["object", "null"],
-        "properties": {
-          "asleep": {
-            "type": "boolean",
-            "description": "The Mac was going to sleep: nothing could be dictated to it from then on"
-          },
-          "heardAt": {
-            "type": "string",
-            "format": "date-time",
-            "description": "When the server last heard from the Mac"
-          },
-          "watchedThrough": {
-            "type": "string",
-            "format": "date-time",
-            "description": "Every dictation before this is already a quiet range: now while the Mac's socket is open and nothing is pending, else the last time it was heard"
-          }
-        },
-        "required": ["asleep", "heardAt", "watchedThrough"]
-      },
       "QuietRange": {
         "type": "object",
         "properties": {
@@ -2795,6 +2842,10 @@
                 "type": "string",
                 "description": "What every reader calls it: the person's name, else \"Speaker N\" in its conversation, as the summaries do"
               },
+              "isNoOne": {
+                "type": "boolean",
+                "description": "The owner's answer names no one, or the voice sounds like one called a stranger: no guess may name it"
+              },
               "isOwner": {
                 "type": "boolean"
               },
@@ -2813,6 +2864,7 @@
             "required": [
               "basis",
               "displayName",
+              "isNoOne",
               "isOwner",
               "label",
               "personId",
@@ -2861,7 +2913,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 200,
-            "description": "The dictating app's bundle id, or \"playback\" or \"dictation\" from the phone"
+            "description": "\"playback\" or \"dictation\", from the phone"
           },
           "startedAt": {
             "type": "string",
@@ -2956,7 +3008,7 @@
             "properties": {
               "blockedBy": {
                 "type": ["string", "null"],
-                "enum": ["mac_away", "transcription_off", null]
+                "enum": ["transcription_off", null]
               },
               "gatheringSeconds": {
                 "type": "number"
@@ -4063,7 +4115,7 @@
     },
     "/notifications/push-token": {
       "put": {
-        "description": "The app's push token (hex), for silent pushes and alerts. A push names its kind and ids, never words. Sent by the app's sync runs until this server has it; replaces the one before.",
+        "description": "The app's push token (Apple's, hex, or Google's), for silent pushes and alerts. A push names its kind and ids, never words. Sent by the app's sync runs until this server has it; replaces the one before.",
         "requestBody": {
           "required": true,
           "content": {
@@ -4072,8 +4124,16 @@
                 "type": "object",
                 "properties": {
                   "token": {
-                    "type": "string",
-                    "pattern": "^[0-9a-f]{16,512}$"
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{16,512}$"
+                      },
+                      {
+                        "type": "string",
+                        "pattern": "^[\\w-]{10,64}:[\\w-]{20,512}$"
+                      }
+                    ]
                   }
                 },
                 "required": ["token"]
@@ -4215,9 +4275,9 @@
         "x-scope": "life"
       }
     },
-    "/notifications/hey-life": {
+    "/notifications/live-activity": {
       "post": {
-        "description": "Life's state of a Hey Life ask, for its Live Activity on the phone: answering (its step), the answer's first line, or its end, with the words he asked. The one push that carries words (the owner's ruling of 21 Dec 2026). Sent to the activity of the ask holding the wake that started at `wakeStart`, at priority 10, or kept until the phone hands its token over. `stored` is true once nothing more is owed here (sent, kept for the token, or the activity gone); false when Apple couldn't take it now, so Life tries again.",
+        "description": "What Life says of an ask, for its Live Activity on the phone: where it stands (answering and its step, the answer's first line, or its end), the words asked, what needs the owner and the agents at work. The one push that carries words (the owner's rulings of 21 and 22 Dec 2026). `ask` names one by voice by the start of a wake it holds, one typed in the app by the phone's id. Sent to the ask's activities, or kept until the phone hands a token over. `isEnd` ends it (one by voice once no follow-up can still join); `isNews` false lets Apple hold it. `stored` is true once nothing more is owed here (sent, kept for the token, or the activity gone); false when Apple couldn't take it now, so Life tries again.",
         "requestBody": {
           "required": true,
           "content": {
@@ -4225,36 +4285,106 @@
               "schema": {
                 "type": "object",
                 "properties": {
-                  "asked": {
-                    "type": "string",
-                    "maxLength": 4000
+                  "around": {
+                    "type": "object",
+                    "properties": {
+                      "agentCount": {
+                        "type": "integer",
+                        "minimum": 0
+                      },
+                      "agents": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "properties": {
+                            "doing": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 80
+                            },
+                            "done": {
+                              "type": "integer",
+                              "minimum": 0
+                            },
+                            "isSilent": {
+                              "type": "boolean"
+                            },
+                            "provider": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 40
+                            },
+                            "title": {
+                              "type": "string",
+                              "minLength": 1,
+                              "maxLength": 80
+                            },
+                            "total": {
+                              "type": "integer",
+                              "exclusiveMinimum": 0
+                            }
+                          },
+                          "required": ["isSilent"],
+                          "additionalProperties": false
+                        },
+                        "maxItems": 3
+                      },
+                      "agentsLead": {
+                        "type": "boolean"
+                      },
+                      "needs": {
+                        "type": "string",
+                        "enum": ["faceID"]
+                      }
+                    },
+                    "required": ["agentCount", "agents", "agentsLead"],
+                    "additionalProperties": false
                   },
-                  "phase": {
+                  "ask": {
                     "anyOf": [
                       {
                         "type": "object",
                         "properties": {
-                          "listening": {
-                            "type": "object",
-                            "properties": {},
-                            "additionalProperties": false
+                          "wakeStart": {
+                            "type": "string",
+                            "format": "date-time"
                           }
                         },
-                        "required": ["listening"],
+                        "required": ["wakeStart"],
                         "additionalProperties": false
                       },
                       {
                         "type": "object",
                         "properties": {
-                          "transcribing": {
-                            "type": "object",
-                            "properties": {},
-                            "additionalProperties": false
+                          "askedAt": {
+                            "type": "string",
+                            "format": "date-time"
+                          },
+                          "id": {
+                            "type": "string",
+                            "format": "uuid"
                           }
                         },
-                        "required": ["transcribing"],
+                        "required": ["askedAt", "id"],
                         "additionalProperties": false
-                      },
+                      }
+                    ]
+                  },
+                  "asked": {
+                    "type": "string",
+                    "maxLength": 4000
+                  },
+                  "isDeleted": {
+                    "type": "boolean"
+                  },
+                  "isEnd": {
+                    "type": "boolean"
+                  },
+                  "isNews": {
+                    "type": "boolean"
+                  },
+                  "phase": {
+                    "anyOf": [
                       {
                         "type": "object",
                         "properties": {
@@ -4328,13 +4458,9 @@
                         "additionalProperties": false
                       }
                     ]
-                  },
-                  "wakeStart": {
-                    "type": "string",
-                    "format": "date-time"
                   }
                 },
-                "required": ["phase", "wakeStart"],
+                "required": ["around", "ask", "isEnd", "isNews", "phase"],
                 "additionalProperties": false
               }
             }
@@ -4369,7 +4495,18 @@
     },
     "/notifications": {
       "post": {
-        "description": "A push to the phone that another app of the owner's asks for (Life: each card, the cards that left its inbox, an appointment it added, each voice ask it heard). Ids only, never a word, a name or a count: a `kind` from `apps/push-relay/push.ts` (Life's contract) and its `pushId`, 16 hex, which the phone routes on and rewrites the notification from; `level` is Apple's interruption level (`passive` makes no sound). Words and a badge are refused. Sent once, recorded as an `apns.*` event of kind `notice`; `stored` is true even when no push is sent; `sent` says whether Apple took it.",
+        "description": "A push to the phone that another app of the owner's asks for (Life: each card, the cards no longer open, an appointment it added, each voice ask it heard). Ids only, never a word, a name or a count: a `kind` from `apps/push-relay/push.ts` (Life's contract) and its `pushId`, 16 hex, which the phone routes on and rewrites the notification from; `level` is Apple's interruption level (`passive` makes no sound). Words and a badge are refused. `except`, a comma list of push token digests, leaves out phones that need none (`reason` `excepted` when none is left). Sent once, recorded as an `apns.*` event of kind `notice`; `stored` is true even when no push is sent; `sent` says whether Apple or Google took it.",
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "maxLength": 2000
+            },
+            "required": false,
+            "name": "except",
+            "in": "query"
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -4506,6 +4643,17 @@
                     "properties": {
                       "kind": {
                         "type": "string",
+                        "enum": ["notifications.test"]
+                      }
+                    },
+                    "required": ["kind"],
+                    "additionalProperties": false
+                  },
+                  {
+                    "type": "object",
+                    "properties": {
+                      "kind": {
+                        "type": "string",
                         "enum": ["voice.waiting"]
                       }
                     },
@@ -4577,7 +4725,7 @@
     },
     "/status": {
       "get": {
-        "description": "How capture and processing are doing, for the owner's own sessions: the archive's invariants, the Pendant and phone as last reported, the Mac helper, the backups, transcription latency, where audio and summaries are (`pipeline`), and the last day's problems and chain steps. It scans the last day: call it on demand, poll `/status/live`. Spending is not here.",
+        "description": "How capture and processing are doing, for the owner's own sessions: the archive's invariants, the Pendant and phone as last reported, the model calls, the backups, transcription latency, where audio and summaries are (`pipeline`), and the last day's problems and chain steps. It scans the last day: call it on demand, poll `/status/live`. Spending is not here.",
         "responses": {
           "200": {
             "description": "Status",
@@ -4962,7 +5110,7 @@
             }
           }
         },
-        "x-scope": "device"
+        "x-scope": "life"
       },
       "post": {
         "description": "Save an owner reference from a confirmed Ogg Opus recording of 8 to 20 seconds. Adds a sample when the owner already has evidence; an identical retry adds nothing. Audio is processed locally and discarded.",
@@ -5004,7 +5152,7 @@
     },
     "/owner-voice/candidates": {
       "post": {
-        "description": "Validate candidate turns (missed wakes joined with recent uncertain-owner turns of the last 30 days), ranked by recency then length, capped at 2 per conversation and 8 total. With exact: true (up to 50 turns), evaluates only the requested turns with no recent-guess union or caps and also returns definitively ineligible turns in unavailable (leaving transient or budget-exhausted turns unlisted). Playable via GET /transcripts/{jobId}/audio.",
+        "description": "Validate candidate turns (missed wakes joined with recent uncertain-owner turns of the last 30 days), ranked by recency then length, capped at 2 per conversation and 8 total. With exact: true (up to 50 turns), evaluates only the requested turns with no recent-guess union or caps and also returns definitively ineligible turns, each with its reason, in unavailable (leaving transient or budget-exhausted turns unlisted). Playable via GET /transcripts/{jobId}/audio.",
         "requestBody": {
           "required": true,
           "content": {
@@ -5051,7 +5199,55 @@
             }
           }
         },
-        "x-scope": "device"
+        "x-scope": "life"
+      }
+    },
+    "/owner-voice/clip": {
+      "get": {
+        "description": "The clip of one turn that passes the exact candidate lookup's stored rules, and nothing else of its recording: the server works out the range. The speaker model is not asked, so a turn whose embedding failed still plays; the confirm checks it. 16 kHz mono 16-bit WAV in base64, because macOS 14 plays no Ogg Opus. 404 for a turn that fails those rules.",
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "required": true,
+            "name": "jobId",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": ["integer", "null"],
+              "minimum": 0
+            },
+            "required": false,
+            "name": "turnIndex",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The offered clip",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerVoiceClip"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such job or transcript",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "x-scope": "life"
       }
     },
     "/owner-voice/confirm": {
@@ -5098,7 +5294,7 @@
             }
           }
         },
-        "x-scope": "device"
+        "x-scope": "life"
       }
     },
     "/owner-voice/wake-seeds": {
@@ -5174,10 +5370,10 @@
             "schema": {
               "type": "string",
               "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9:._-]{1,128}$",
-              "description": "A Pendant's deviceID, or import:<oldId>"
+              "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>"
             },
             "required": true,
-            "description": "A Pendant's deviceID, or import:<oldId>",
+            "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>",
             "name": "sourceId",
             "in": "path"
           },
@@ -5215,10 +5411,10 @@
             "schema": {
               "type": "string",
               "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9:._-]{1,128}$",
-              "description": "A Pendant's deviceID, or import:<oldId>"
+              "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>"
             },
             "required": true,
-            "description": "A Pendant's deviceID, or import:<oldId>",
+            "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>",
             "name": "sourceId",
             "in": "path"
           },
@@ -5377,78 +5573,9 @@
         "x-scope": "corrections"
       }
     },
-    "/dictation/composer/remote": {
-      "post": {
-        "description": "Life composer (Remote Microsoft MAI via OpenRouter on Azure, zero data retention, data collection denied, no redirects). Authorized only when LIFE_REMOTE_DICTATION_GRANTED=1 and OPENROUTER_API_KEY are set, independent of Pendant cloud transcription. Shares MAI slots at interactive priority. Final recording only (no live preview). Device token only.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "audio/ogg": {
-              "schema": {
-                "type": "string",
-                "format": "binary"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Its words; empty when nothing was heard",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DictationWords"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Not Ogg Opus, or longer than 10 minutes",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "413": {
-            "description": "Over 16 MB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "502": {
-            "description": "Some of its words are missing: say it again",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Not now, nothing charged: say it again",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "x-scope": "device"
-      }
-    },
     "/dictation/hey-life": {
       "post": {
-        "description": "A \"Hey Life\" ask's live words while he speaks: the pendant's Ogg Opus from `from` to `to` (trimmed to the wake pre-roll through the newest frame), heard as a preview by the Mac's local Parakeet, never MAI. Any text before the matched greeting is stripped, and an absent, clipped, or bare greeting withholds text (returns empty `text`). The real ask still comes the normal way; these words are only shown on his phone. Held (503 `held`) while any of it may be his dictation to the Mac (a quiet range, or past what the Mac vouches for once asked for fresh proof), and refused (503 `transcription_off`) while Hey Life or transcription is off. Nothing is kept. Device token only.",
+        "description": "A \"Hey Life\" ask's live words while he speaks: the pendant's Ogg Opus from `from` to `to` (trimmed to the wake pre-roll through the newest frame), heard as a preview by the Mac's local Parakeet, never MAI. Any text before the matched greeting is stripped, and an absent or bare greeting withholds text (returns empty `text`). The real ask still comes the normal way; these words are only shown on his phone. Held (503 `held`) while a stretch to leave out touches it (a quiet range), and refused (503 `transcription_off`) while Hey Life or transcription is off. Nothing is kept. `words` are the pieces `text` is made of, each with its `start` and `end` in seconds from the start of this request's audio: from the greeting on, or all of them with `continuation=1`. Device token only.",
         "parameters": [
           {
             "schema": {
@@ -5495,7 +5622,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DictationWords"
+                  "$ref": "#/components/schemas/HeyLifeLiveWords"
                 }
               }
             }
@@ -5531,7 +5658,7 @@
             }
           },
           "503": {
-            "description": "No words this time, nothing kept: `held` (it may be dictation to the Mac, or its audio runs past from..to), `transcription_off`, or `identity_busy` (no local speech service)",
+            "description": "No words this time, nothing kept: `held` (a stretch to leave out touches it, or its audio runs past from..to), `transcription_off`, or `identity_busy` (no local speech service)",
             "content": {
               "application/json": {
                 "schema": {
@@ -5546,7 +5673,7 @@
     },
     "/dictation/hey-life/verified": {
       "post": {
-        "description": "A \"Hey Life\" ask's words verified as his, for his phone to send by itself at his speech end: the pendant's Ogg Opus from `from` (the wake, with any opening tail) to `to`, held like the preview (his dictation to the Mac, Hey Life or transcription off). The Mac's local speech service hears its speaker turns and words, never MAI; every turn holding words in the submitted audio (including any preamble) is embedded on the Mac (the Mac's dictation checked again first) and judged by the spoken path's owner rule. `text` returns only from the single anchored Life wake by name onward when words follow it and every turn holding words is a clean sample of his voice; else `text` is null with `why`, and the pendant's ask stays his ask. Nothing is kept: the server logs a reason, counts and times, never words. Device token only.",
+        "description": "A \"Hey Life\" ask's words verified as his, for his phone to send by itself at his speech end: the pendant's Ogg Opus from `from` (the wake, with any opening tail) to `to`, held like the preview (a stretch to leave out, Hey Life or transcription off). The Mac's local speech service hears its speaker turns and words, never MAI; every turn holding words in the submitted audio (including any preamble) is embedded on the Mac (quiet ranges checked again first) and judged by the spoken path's owner rule. `text` returns only from the single anchored Life wake by name onward when words follow it, from turns that are clean samples of his voice: after the greeting a turn clearly someone else's is left out, and an unsure or too short one gives none; else `text` is null with `why`, and the pendant's ask stays his ask. Nothing is kept: the server logs a reason, counts and times, never words. Device token only.",
         "parameters": [
           {
             "schema": {
@@ -5619,7 +5746,7 @@
             }
           },
           "503": {
-            "description": "Not now, nothing kept: `held` (it may be dictation to the Mac, or its audio runs past from..to), `transcription_off`, or `identity_busy`",
+            "description": "Not now, nothing kept: `held` (a stretch to leave out touches it, or its audio runs past from..to), `transcription_off`, or `identity_busy`",
             "content": {
               "application/json": {
                 "schema": {
@@ -5634,7 +5761,7 @@
     },
     "/dictation/composer": {
       "post": {
-        "description": "Life composer (Mac host mode). Streaming previews (`X-Preview: 1`) always use loopback Parakeet Ultra with full voice-pipeline priority and no cloud fallback. Finals follow the `hybrid` boundary when both `voice.transcriber` and `LIFE_CLOUD_SPEECH_SCOPE` are `hybrid` (Parakeet locally; MAI via OpenRouter on Azure only for identified nonlocal turns of at least one second); otherwise finals stay on loopback Parakeet Ultra with clip-level language checks. Device token only.",
+        "description": "A dictation the phone doubted (Ogg Opus, at most 10 minutes), heard ahead of all other work. What it sends while he speaks (`X-Preview: 1`) is heard by loopback Parakeet Ultra alone, never the cloud. A final stays on it too, heard on from the last preview, unless `voice.transcriber` and `LIFE_CLOUD_SPEECH_SCOPE` both say `hybrid` and a stretch is in a language Parakeet doesn't have (MAI through OpenRouter on Azure, zero data retention requested and data collection denied, hears only identified nonlocal turns of at least one second), or both say `mai` (MAI hears it whole). `unsure`: Parakeet kept a stretch in a language it doesn't have, so some words may be wrong. 503 when nothing was billed, 502 when MAI failed or left a turn without words. No audio or words are kept past the retry. Device token only. A request may carry only what is new: with `X-Recording` (an id for one recording), `X-Kept` (how many of its first bytes this computer holds) and `X-Sha256` (of the whole recording so far), the body is the bytes after those. A preview's `held` says how many are now kept, in memory, until the final or a minute of silence. 409 `send_whole` when what is kept doesn't match: nothing was heard, send it all.",
         "requestBody": {
           "required": true,
           "content": {
@@ -5667,67 +5794,8 @@
               }
             }
           },
-          "413": {
-            "description": "Over 16 MB",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "502": {
-            "description": "Some of its words are missing: say it again",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Not now, nothing billed: say it again",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        },
-        "x-scope": "device"
-      }
-    },
-    "/dictation/transcript": {
-      "post": {
-        "description": "A field's dictation from the phone (Ogg Opus, at most 10 minutes): its words, heard ahead of all other work. In `local` or `hybrid` mode the local speech service hears the dictation, and in `hybrid` mode MAI through OpenRouter on Azure hears identified nonlocal turns of at least one second; whole recordings go to MAI only when explicitly set to `mai`. The voice server keeps no audio and no words, only operational events (its length, route, billable seconds, turns left unheard and MAI's outcome). Requests to OpenRouter pin Microsoft MAI on Azure with zero data retention requested and data collection denied. The words are whole or not given. 503 when the speech service is busy or unavailable, transcription is off, or MAI takes nothing now or no slot frees: nothing was billed. 502 when MAI failed or left any routed turn without words: the owner says it again. The device token only.",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "audio/ogg": {
-              "schema": {
-                "type": "string",
-                "format": "binary"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Its words; empty when nothing was heard",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DictationWords"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Not Ogg Opus, or longer than 10 minutes",
+          "409": {
+            "description": "`send_whole`: the earlier part isn't kept here",
             "content": {
               "application/json": {
                 "schema": {
@@ -5757,7 +5825,7 @@
             }
           },
           "503": {
-            "description": "Not now, nothing billed: say it again",
+            "description": "Not now, nothing charged: say it again",
             "content": {
               "application/json": {
                 "schema": {
@@ -5778,10 +5846,10 @@
             "schema": {
               "type": "string",
               "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9:._-]{1,128}$",
-              "description": "A Pendant's deviceID, or import:<oldId>"
+              "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>"
             },
             "required": true,
-            "description": "A Pendant's deviceID, or import:<oldId>",
+            "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>",
             "name": "sourceId",
             "in": "path"
           }
@@ -5803,16 +5871,16 @@
     },
     "/sources/{sourceId}/pages/{firstPage}": {
       "put": {
-        "description": "Upload raw pages exactly as the phone stored them, contiguous from `firstPage`, in index order. Idempotent: a page already stored with the same bytes is accepted and kept once. Any 200 means every page of the batch is with the server. The server decides what gets transcribed: it labels the speech of an Omi source's pages and cuts it into speech fragments itself, as the iPhone would.",
+        "description": "Upload raw pages exactly as the phone stored them, contiguous from `firstPage`, in index order. Idempotent: a page already stored with the same bytes is accepted and kept once. Any 200 means every page of the batch is with the server. The server decides what gets transcribed: it labels the speech of an Omi source's pages and cuts it into speech fragments itself, as the iPhone would, and a computer's the same way. Life's token uploads to a `computer:` source alone.",
         "parameters": [
           {
             "schema": {
               "type": "string",
               "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9:._-]{1,128}$",
-              "description": "A Pendant's deviceID, or import:<oldId>"
+              "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>"
             },
             "required": true,
-            "description": "A Pendant's deviceID, or import:<oldId>",
+            "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>",
             "name": "sourceId",
             "in": "path"
           },
@@ -5889,7 +5957,7 @@
             }
           }
         },
-        "x-scope": "device"
+        "x-scope": "life"
       }
     },
     "/backup/packs/{sourceId}/{name}": {
@@ -5909,10 +5977,10 @@
             "schema": {
               "type": "string",
               "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9:._-]{1,128}$",
-              "description": "A Pendant's deviceID, or import:<oldId>"
+              "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>"
             },
             "required": true,
-            "description": "A Pendant's deviceID, or import:<oldId>",
+            "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>",
             "name": "sourceId",
             "in": "path"
           },
@@ -5996,10 +6064,10 @@
             "schema": {
               "type": "string",
               "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9:._-]{1,128}$",
-              "description": "A Pendant's deviceID, or import:<oldId>"
+              "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>"
             },
             "required": true,
-            "description": "A Pendant's deviceID, or import:<oldId>",
+            "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>",
             "name": "sourceId",
             "in": "path"
           },
@@ -6083,10 +6151,10 @@
             "schema": {
               "type": "string",
               "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9:._-]{1,128}$",
-              "description": "A Pendant's deviceID, or import:<oldId>"
+              "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>"
             },
             "required": true,
-            "description": "A Pendant's deviceID, or import:<oldId>",
+            "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>",
             "name": "sourceId",
             "in": "path"
           }
@@ -6741,7 +6809,7 @@
     },
     "/quiet-ranges": {
       "post": {
-        "description": "A stretch to leave out of transcription, from the phone (its device token): `source` \"playback\" while it plays a recording out loud. (The Mac's dictation ranges come on its socket.) Words already bought inside it are hidden. Idempotent by id: a retry returns the range as stored.",
+        "description": "A stretch to leave out of transcription, from the phone (its device token): `source` \"playback\" while it plays a recording out loud. Words already bought inside it are hidden. Idempotent by id: a retry returns the range as stored.",
         "requestBody": {
           "required": true,
           "content": {
@@ -7274,10 +7342,10 @@
             "schema": {
               "type": "string",
               "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9:._-]{1,128}$",
-              "description": "A Pendant's deviceID, or import:<oldId>"
+              "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>"
             },
             "required": true,
-            "description": "A Pendant's deviceID, or import:<oldId>",
+            "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>",
             "name": "sourceId",
             "in": "path"
           }
@@ -7333,16 +7401,16 @@
     },
     "/sources/{sourceId}/wakes/speech-end": {
       "post": {
-        "description": "His speech after the wake marked at `start` ended at `speechEnd`, as the phone's live loudness heard it: the cut closes the wake's block at the fragment reaching it, without waiting for a pause the phone's sent-through proves. Only for the wake the server holds now (`start` as posted). Not accepted while the `heyLife` switch is off.",
+        "description": "His speech after the wake marked at `start` ended at `speechEnd`, as the phone's live loudness heard it: the cut closes the wake's block at the fragment reaching it, without waiting for a pause the phone's sent-through proves. `closed`: his request ended there for good (he turned to something else), so nothing said later joins his ask. Only for a wake the server still holds (`start` as posted). Not accepted while the `heyLife` switch is off.",
         "parameters": [
           {
             "schema": {
               "type": "string",
               "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9:._-]{1,128}$",
-              "description": "A Pendant's deviceID, or import:<oldId>"
+              "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>"
             },
             "required": true,
-            "description": "A Pendant's deviceID, or import:<oldId>",
+            "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>",
             "name": "sourceId",
             "in": "path"
           }
@@ -7354,6 +7422,9 @@
               "schema": {
                 "type": "object",
                 "properties": {
+                  "closed": {
+                    "type": "boolean"
+                  },
                   "speechEnd": {
                     "type": "string",
                     "format": "date-time"
@@ -7479,16 +7550,16 @@
     },
     "/sources/{sourceId}/presses": {
       "post": {
-        "description": "Record a live short button press on a wearable: requests immediate Mac ordered proof, accelerates block closure through `pressedAt`, and emits the press on `/changes` once audio and proof through `pressedAt` have settled. Idempotent by `id`.",
+        "description": "Record a live short button press on a wearable: accelerates block closure through `pressedAt`, and emits the press on `/changes` once audio through `pressedAt` has settled. Idempotent by `id`.",
         "parameters": [
           {
             "schema": {
               "type": "string",
               "pattern": "^(?!\\.{1,2}$)[A-Za-z0-9:._-]{1,128}$",
-              "description": "A Pendant's deviceID, or import:<oldId>"
+              "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>"
             },
             "required": true,
-            "description": "A Pendant's deviceID, or import:<oldId>",
+            "description": "A Pendant's deviceID, import:<oldId>, or computer:<id>",
             "name": "sourceId",
             "in": "path"
           }

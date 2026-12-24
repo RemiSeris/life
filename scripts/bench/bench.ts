@@ -20,7 +20,7 @@ import {
   OWNER_DATA_DIR,
 } from "@life/server/src/core/paths";
 import { exec, execOk } from "@life/server/src/core/proc";
-import { spendGuard } from "@life/server/src/host/status/spending";
+import { spendGuard } from "@life/server/src/host/health/spending";
 import { answeredFactChecks } from "@life/server/src/memory/corrections/corrections";
 import { episodes } from "@life/server/src/memory/episodes/episodes";
 import { endStepsOnRecords } from "@life/server/src/memory/matters/matter-controls";
@@ -35,7 +35,7 @@ import { gather } from "@life/server/src/memory/units/gather";
 import { publishUnits } from "@life/server/src/memory/units/unit-writer";
 import { llmFor, llmSpec } from "@life/server/src/models/llm";
 import { add, NONE } from "@life/server/src/models/model-call";
-import { newestTurn } from "@life/server/src/sources/voice-server/voice-store";
+import { newestTurn } from "@life/server/src/voice-server/voice-store";
 
 import type { timelineScore } from "../evals/timeline";
 import { TruthSet } from "../evals/timeline";

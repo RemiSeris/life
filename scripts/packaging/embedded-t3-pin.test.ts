@@ -32,13 +32,15 @@ describe("the pin", () => {
       "0006-personal-config-off.patch",
       "0007-add-provider-account.patch",
       "0008-reasoning-role.patch",
-      "0009-codex-primary-home.patch",
+      "0009-codex-account-local-files.patch",
       "0010-prompt-suggestions-allowlist.patch",
       "0011-background-compaction-codex-only.patch",
       "0012-resolve-model-selection.patch",
       "0013-claude-browser-code.patch",
       "0014-pi-openrouter-flash.patch",
       "0015-warm-host-mcp-gateway.patch",
+      "0016-host-instructed-threads.patch",
+      "0017-longer-idle-by-thread.patch",
     ]);
   });
 

@@ -12,7 +12,7 @@ import Wire
         NotificationRoute(userInfo: ["aps": ["alert": ["title": "Open Life", "body": "Audio waiting."]]]) == nil)
 }
 
-@Test func aNewCardOpensItsCardAndSeveralOpenTheInbox() {
+@Test func aNewCardOpensItsCard() {
     // As `apns.ts` sends it: the kind, the card's id, and no count (the badge is the phone's own read).
     let one: [AnyHashable: Any] = [
         "aps": [
@@ -34,7 +34,7 @@ import Wire
     #expect(NotificationRoute(userInfo: ["aps": ["thread-id": "life-requests-for-owner"]]) == nil)
 }
 
-@Test func cardsThatLeftTheInboxAreRemoved() {
+@Test func cardsNoLongerOpenAreRemoved() {
     let gone: [AnyHashable: Any] = [
         "aps": ["content-available": 1], "kind": "requestsForOwner.removed",
         "removed": ["9f2c41d07ab35e68", "0123456789abcdef"],
@@ -141,6 +141,7 @@ import Wire
         "calendar.added": .appointment("0123456789abcdef", kept: nil),
         "exactAlert.matched": .exactAlert(pushId: "0123456789abcdef", life: nil, client: nil),
         "hostUpdate.available": .hostUpdate,
+        "notifications.test": nil,
         "requestForOwner.new": .requestForOwner("9f2c41d07ab35e68", requestForOwner: nil, life: nil),
         "requestsForOwner.removed": .removed(["9f2c41d07ab35e68", "0123456789abcdef"]),
         "thread.answered": .thread(pushId: "0123456789abcdef", entryId: nil, life: nil, client: nil),
@@ -149,8 +150,9 @@ import Wire
         "voice.ready": nil,
         "voice.waiting": nil,
     ]
-    // `heyLife.activity` goes to ActivityKit, never a notification: `HeyLifePushContractTests` decodes it.
-    #expect(Set(payloads.keys).subtracting(["heyLife.activity"]) == Set(expected.keys))
+    // The Live Activity's go to ActivityKit, never a notification: `LifeActivityPushContractTests` decodes them.
+    let activities: Set<String> = ["heyLife.activity", "liveActivity", "liveActivity.typed"]
+    #expect(Set(payloads.keys).subtracting(activities) == Set(expected.keys))
     for (kind, route) in expected {
         let userInfo: [AnyHashable: Any] = try #require(payloads[kind])
         #expect(NotificationRoute(userInfo: userInfo) == route, "\(kind)")
@@ -187,4 +189,15 @@ import Wire
             "aps": ["alert": ["title": "Life update ready"]], "kind": "hostUpdate.available",
         ]) == .hostUpdate)
     #expect(NotificationRoute.hostUpdate.pushId == nil)
+}
+
+/// A chat draft's tap knows who it is for from the title he tapped; any other card's names no one.
+@Test func aDraftReadyTapSaysWhoItIsFor() {
+    let push: [AnyHashable: Any] = ["kind": "requestForOwner.new", "pushId": "9f2c41d07ab35e68"]
+    #expect(
+        NotificationRoute(userInfo: push, title: "Draft for Mai is ready")
+            == .requestForOwner("9f2c41d07ab35e68", requestForOwner: nil, life: nil, draftFor: "Mai"))
+    #expect(
+        NotificationRoute(userInfo: push, title: "Confirm the Friday table?")
+            == .requestForOwner("9f2c41d07ab35e68", requestForOwner: nil, life: nil))
 }

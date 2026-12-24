@@ -1,3 +1,4 @@
+import LifeMessaging
 import LifeWire
 import LifeUI
 import SwiftUI
@@ -15,12 +16,13 @@ struct ForwardSheet: View {
     /// Closes the sheet once it went.
     let close: () -> Void
     @Environment(LifeStore.self) private var life
+    @Environment(MessagingStore.self) private var messaging
     @Environment(OutsideThreadDoor.self) private var door
     @State private var query = ""
 
     /// His chats by name; a person's merged chats forward into the one he wrote in last.
     private var chats: [(row: ChatRow, into: ChatRef)] {
-        life.messaging.list.rows.compactMap { row in
+        messaging.list.rows.compactMap { row in
             guard query.isEmpty || row.name.localizedStandardContains(query),
                 let into = row.ref ?? row.merged?.max(by: { $0.last.at < $1.last.at })?.ref
             else { return nil }
@@ -33,8 +35,9 @@ struct ForwardSheet: View {
             List {
                 ForEach(chats, id: \.into) { chat in
                     NavigationLink(value: chat.into) {
-                        ChatSearchRow(
-                            faces: ChatFace.of(chat.row.picture, name: chat.row.name).faces, network: chat.into.source,
+                        ForwardRow(
+                            faces: ChatFace.of(chat.row.picture, name: chat.row.name, kind: chat.row.partyKind).faces,
+                            network: chat.into.source,
                             name: chat.row.name)
                     }
                     .listRowBackground(Palette.bg)
@@ -56,10 +59,14 @@ struct ForwardSheet: View {
     }
 
     @ViewBuilder private var empty: some View {
-        if life.isOutOfReach, life.messaging.list.rows.isEmpty {
+        if life.isOutOfReach, messaging.list.rows.isEmpty {
             MessagingOutOfReach().padding(Metrics.gutter)
-        } else if life.messaging.list.rows.isEmpty {
-            Spinner()
+        } else if messaging.list.rows.isEmpty, case .failed(let why) = messaging.list.read.phase {
+            PageLoadNotice.failed(why) { Task { await messaging.list.refresh() } }
+                .padding(.horizontal, Metrics.Spacing.l)
+                .frame(maxHeight: .infinity, alignment: .top)
+        } else if messaging.list.rows.isEmpty {
+            PageLoading()
         } else {
             ChatListEmpty(title: "No chat named “\(query)”", message: "Try another name", mark: .search)
         }
@@ -73,9 +80,10 @@ private struct ForwardStep: View {
     let name: String
     let close: () -> Void
     @Environment(LifeStore.self) private var life
+    @Environment(MessagingStore.self) private var messaging
     /// The chat's newest second, newest first, read as the preview opens: nil while it is read, empty for a chat with
     /// none.
-    private var newest: [ChatMessage]? { life.messaging.forwardReads[into.description].value }
+    private var newest: [ChatMessage]? { messaging.forwardReads[into.description].value }
     @State private var refusal: String?
     @State private var isSending = false
 
@@ -88,7 +96,7 @@ private struct ForwardStep: View {
                     words: message.text.isEmpty ? nil : message.text,
                     files: message.files.map { $0.name ?? ChatPage.word(of: $0.kind) }, look: .of(into.source),
                     refusal: refusal, isSending: isSending,
-                    canSend: life.messaging.canSend(in: .chat(into), through: into.source), send: send)
+                    canSend: messaging.canSend(in: .chat(into), through: into.source), send: send)
             }
             .padding(.horizontal, Metrics.gutter).padding(.vertical, Metrics.Spacing.m)
         }
@@ -106,7 +114,7 @@ private struct ForwardStep: View {
     }
 
     private func readNewest() async {
-        switch await life.messaging.newestSecond(in: into) {
+        switch await messaging.newestSecond(in: into) {
         case .success: break
         case .failure(let error): refusal = error.reason
         case nil: break
@@ -119,7 +127,7 @@ private struct ForwardStep: View {
         refusal = nil
         Task {
             defer { isSending = false }
-            let end = await life.messaging.forward(message, into: into, seen: newest)
+            let end = await messaging.forward(message, into: into, seen: newest)
             if let why = end.whyNotSent {
                 refusal = why
                 await readNewest()

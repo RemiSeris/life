@@ -7,7 +7,7 @@ import { requestAnswerEventIdOf } from "../../events/events";
 import {
   LATER,
   liftLaterOf,
-} from "../../memory/owner-requests/answer-owner-request";
+} from "../../memory/needs-owner/answer-owner-request";
 import {
   actUndoRefusalOf,
   unsendDraft,
@@ -25,19 +25,16 @@ import {
   eventIdsOf,
   MARKS,
 } from "../../memory/owner-requests/submitted-request-events";
-import {
-  actDueOf,
-  isTakenOverOf,
-} from "../../memory/owner-requests/submitted-request-state";
+import { actDueOf } from "../../memory/owner-requests/submitted-request-state";
 import { agentQuestionsNow } from "../../memory/owner-requests/submitted-requests";
 import { undoMoveEnd } from "../matters/correct-matter";
+import { closeSignInSession } from "../site-sign-in/sign-in-by-his-word";
 import {
   forgetTaps,
   forgetWithdrawnInFlight,
   oneAnswerAtATime,
 } from "./answer-result";
 import { removeEventByHisWord } from "./owner-request-event-calendar";
-import { closeSignInSession } from "./sign-in-by-his-word";
 
 // After his answer to a card (`answer_request_for_owner`'s `undo` and `rate`): his Undo, which takes the answer back while it did
 // nothing outside Life, and his mark on how Life did. One answer or Undo on a card at a time (`oneAnswerAtATime`).
@@ -77,7 +74,6 @@ export function undoOf(d: SubmittedRequestForOwner, now = clock()) {
     d.state !== "answered" ||
     isRunning ||
     d.end ||
-    (d.matter !== undefined && isTakenOverOf(d)) ||
     (d.added && !isRemovableOf(d)) ||
     d.doneSeen
   ) {

@@ -54,6 +54,7 @@ targetTemplates:
         excludes:
           - Info.plist
           - Life.entitlements
+          - README.md
       # Palette and Metrics are LifeUI's.
       - path: Shared
         excludes: [Palette.swift, Metrics.swift]
@@ -87,6 +88,8 @@ targetTemplates:
         product: AudioPipeline
       - package: LifeKit
         product: HeyLife
+      - package: LifeKit
+        product: Sharing
       - package: LifeKit
         product: Library
       - package: LifeKit
@@ -164,7 +167,7 @@ targetTemplates:
         INFOPLIST_KEY_NSLocationAlwaysAndWhenInUseUsageDescription: Life notes where you were every few minutes, also while the app is closed, so your days and conversations show where they happened.
         INFOPLIST_KEY_NSPhotoLibraryUsageDescription: Life shows the photos and screenshots you took during a conversation beside what was said. They stay in your library.
         INFOPLIST_KEY_NSFocusStatusUsageDescription: Life holds what can wait while you are in a Focus or on a call.
-        INFOPLIST_KEY_NSMicrophoneUsageDescription: Life writes what you say into the field you are in.
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Life writes down what you say to it, and learns your voice when you teach it.
         # Dictation runs on Apple's on-device SpeechAnalyzer (FieldDictation); App Store Connect refuses the build without it (ITMS-90683).
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Life turns what you say into text, on this iPhone.
         INFOPLIST_KEY_NSPhotoLibraryAddUsageDescription: Life saves a payee's QR code to your photos, so your bank app can read it.
@@ -203,6 +206,7 @@ targets:
       - target: LifeWatch
       - target: LifeNotificationService
       - target: LifeNotificationContent
+      - target: LifeShare
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(PHONE_BUNDLE_ID)
@@ -215,9 +219,11 @@ targets:
         LifeAppGroup: group.$(PHONE_BUNDLE_ID)
         # The app's own bundle id, which names its Keychain service in every target that reads it (`Keychain.app`, Kit MacLink).
         LifeBundleID: $(PHONE_BUNDLE_ID)
+        # Asked at his first alarm (`ReminderAlarms.swift`).
+        NSAlarmKitUsageDescription: Life rings the reminders you asked to be alarms, through silent mode and Focus.
         # remote-notification: the server's silent push when a transcript or summary is ready.
         UIBackgroundModes: [bluetooth-central, processing, audio, remote-notification]
-        # A "Hey Life" ask on the Lock Screen and the Dynamic Island (`HeyLifeLiveActivity`): started by the app in
+        # What Life is doing, on the Lock Screen and the Dynamic Island (`LifeActivityHost`): started by the app in
         # front, else by the Mac's push, which moves it on at priority 10 at each change of state. Frequent updates
         # raise that hourly budget; he can turn them off in Settings.
         NSSupportsLiveActivities: true
@@ -245,18 +251,24 @@ targets:
     sources:
       - Widgets
       - Shared
+      # A face's app, drawn as in the app, and Life's type (`assets/fonts`), for the Home Screen widget.
+      - Life/DesignSystem/NetworkMark.swift
+      - Life/Marks.xcassets
+      - ../../assets/fonts/DMSans.ttf
       # Required-reason APIs: UserDefaults (the app group's defaults). The app's own is Life/PrivacyInfo.xcprivacy.
       - Privacy/PrivacyInfo.xcprivacy
     dependencies:
       - package: LifeWire
         product: Wire
+      - package: LifeWire
+        product: LifeWire
       - package: LifeKit
         product: CaptureTypes
       - package: LifeKit
         product: Incidents
       - package: LifeKit
         product: Glance
-      # "Hey Life"'s mark (`HeyLifeMark`), the same view the app draws.
+      # The Live Activity's views, with the marks and rings the app draws.
       - target: LifeUI
         embed: false
     settings:
@@ -273,6 +285,7 @@ targets:
         # The app group, read at run time (Shared/AppGroup.swift).
         LifeAppGroup: group.$(PHONE_BUNDLE_ID)
         CFBundleDevelopmentRegion: en
+        UIAppFonts: [DMSans.ttf]
         # The build's date, passed by the scripts that build (`CURRENT_PROJECT_VERSION=YYYYMMDD.HHMM`); left as a variable so it is never baked in.
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         # Only HTTPS/TLS, the Mac link's iroh (QUIC/TLS) and CryptoKit: exempt, so App Store Connect asks nothing.
@@ -373,6 +386,8 @@ targets:
       - package: LifeWire
         product: LifeWire
         embed: false
+      # Linked by name: the import alone uses no symbol, so the linker drops it and iOS crashes the extension as it opens.
+      - sdk: UserNotificationsUI.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(PHONE_BUNDLE_ID).notification-content
@@ -394,13 +409,65 @@ targets:
           NSExtensionPointIdentifier: com.apple.usernotifications.content-extension
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationViewController
           NSExtensionAttributes:
-            UNNotificationExtensionCategory: [life.requestForOwner, life.requestForOwner.send, life.requestForOwner.who, life.requestForOwner.signin]
+            UNNotificationExtensionCategory: [life.requestForOwner, life.requestForOwner.send, life.requestForOwner.who, life.requestForOwner.signin, life.requestForOwner.fix]
             UNNotificationExtensionDefaultContentHidden: true
             UNNotificationExtensionInitialContentSizeRatio: 0.35
             # The chat's head, copy buttons and links are interactive right inside the expanded notification.
             UNNotificationExtensionUserInteractionEnabled: true
     entitlements:
       path: NotificationContent/NotificationContent.entitlements
+      properties:
+        com.apple.security.application-groups: [group.$(PHONE_BUNDLE_ID)]
+  # Life in the share sheet: puts what he shares in the app group and opens Life, whose composer takes it.
+  LifeShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Share
+      - Shared/AppGroup.swift
+      # Life's type, one copy for every app (`assets/fonts`).
+      - ../../assets/fonts/DMSans.ttf
+      - ../../assets/fonts/DMSans-Italic.ttf
+      # Required-reason APIs: UserDefaults (the app group's defaults). The app's own is Life/PrivacyInfo.xcprivacy.
+      - Privacy/PrivacyInfo.xcprivacy
+    dependencies:
+      - target: LifeUI
+        embed: false
+      - package: LifeKit
+        product: Glance
+      - package: LifeKit
+        product: Sharing
+      - package: LifeWire
+        product: Wire
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(PHONE_BUNDLE_ID).share
+        PRODUCT_NAME: LifeShare
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Life
+    info:
+      path: Share/Info.plist
+      properties:
+        # The app group, read at run time (Shared/AppGroup.swift).
+        LifeAppGroup: group.$(PHONE_BUNDLE_ID)
+        CFBundleDevelopmentRegion: en
+        UIAppFonts: [DMSans.ttf, DMSans-Italic.ttf]
+        # The build's date, passed by the scripts that build (`CURRENT_PROJECT_VERSION=YYYYMMDD.HHMM`); left as a variable so it is never baked in.
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Only HTTPS/TLS, the Mac link's iroh (QUIC/TLS) and CryptoKit: exempt, so App Store Connect asks nothing.
+        ITSAppUsesNonExemptEncryption: false
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            # Anything that is data: pictures, movies, documents, contacts, links, words. iOS's own counted rule left
+            # Life out for a PDF shown in Safari, whose one item holds several kinds at once.
+            NSExtensionActivationRule: >-
+              SUBQUERY(extensionItems, $item, SUBQUERY($item.attachments, $attachment,
+              ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.data").@count > 0).@count > 0
+    entitlements:
+      path: Share/Share.entitlements
       properties:
         com.apple.security.application-groups: [group.$(PHONE_BUNDLE_ID)]
   # The Watch: the glance the iPhone relays (`WatchRelay`), as complications and a remote (Record/Pause, Split).
@@ -414,6 +481,7 @@ targets:
       - Watch/Shared
       # The design library's shared words (`UICopy`): the Watch links no LifeUI.
       - LifeUI/UICopy.swift
+      - Life/DesignSystem/Spinner.swift
       - Shared/AppGroup.swift
       - Shared/AccessoryTypography.swift
       - Shared/Metrics.swift

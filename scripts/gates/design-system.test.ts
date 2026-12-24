@@ -22,9 +22,8 @@ const DATED_RECORD = /^\d{4}-\d{2}-\d{2}$/;
 const IOS = "apps/ios";
 const APP = `${IOS}/Life`;
 const NOTIFICATION_CONTENT = `${IOS}/NotificationContent`;
-// The system is scanned with full styling rules below; only token owners and debug fixtures are exempt.
+// The system is scanned with full styling rules below; only token owners are exempt.
 const SYSTEM_DIRS = [`${APP}/DesignSystem/`, `${IOS}/LifeUI/`];
-const EXEMPT_DIRS = [`${APP}/Fixtures/`];
 const TOKEN_FILES = new Set([
   "Palette.swift",
   "Metrics.swift",
@@ -39,12 +38,8 @@ const EXTRA_DIRS = [
   `${IOS}/NotificationService`,
   "apps/mac/Sources",
 ];
-// The two drawings that paint the pendant (AGENTS.md's colour exception) and the previews.
-const EXEMPT_FILES = new Set([
-  "HALLens.swift",
-  "LightGuide.swift",
-  "PendantPreviews.swift",
-]);
+// The drawing that paints the pendant (AGENTS.md's colour exception) and the previews.
+const EXEMPT_FILES = new Set(["LightGuide.swift", "PendantPreviews.swift"]);
 
 const NUMBER = String.raw`-?\d+(?:\.\d+)?`;
 const RULES: Record<string, RegExp> = {
@@ -87,14 +82,8 @@ const CAPS: Record<string, Record<string, number>> = {
   "Messaging/ChatListRow.swift": {
     capsule: 1,
   },
-  "Messaging/ChatListSkeleton.swift": {
-    capsule: 1,
-  },
   "Messaging/ChatPage.swift": {
     sleep: 2,
-  },
-  "Messaging/DateSeparator.swift": {
-    capsule: 1,
   },
   "Messaging/NewMessagesPill.swift": {
     capsule: 1,
@@ -111,17 +100,11 @@ const CAPS: Record<string, Record<string, number>> = {
   "NotificationService/NotificationService.swift": {
     sleep: 1,
   },
-  "Onboarding/OnboardingProgressIndicator.swift": {
-    capsule: 1,
-  },
   "Pendant/CaptureStore.swift": {
     sleep: 2,
   },
   "Pendant/Permissions.swift": {
     sleep: 1,
-  },
-  "Root/CompactTabBar.swift": {
-    capsule: 2,
   },
   "Root/LaunchSplashView.swift": {
     sleep: 3,
@@ -135,7 +118,7 @@ const CAPS: Record<string, Record<string, number>> = {
   "Settings/PairingCard.swift": {
     blockRadius: 1,
   },
-  "Thread/LinkCard.swift": {
+  "Items/LinkCard.swift": {
     blockRadius: 1,
     colour: 2,
   },
@@ -144,7 +127,6 @@ const CAPS: Record<string, Record<string, number>> = {
   },
   "Watch/App/LifeWatchApp.swift": {
     sleep: 1,
-    spinner: 1,
   },
   "Watch/App/PhoneLink.swift": {
     sleep: 1,
@@ -239,7 +221,6 @@ listedTest(
     ).filter(
       (path) =>
         !(
-          EXEMPT_DIRS.some((d) => path.startsWith(d)) ||
           SYSTEM_DIRS.some((d) => path.startsWith(d)) ||
           TOKEN_FILES.has(basename(path)) ||
           EXEMPT_FILES.has(basename(path))
@@ -317,6 +298,46 @@ test("phone-haptics: every haptic of the phone goes through LifeUI's Haptics", (
   expect(raw).toEqual([HAPTICS_DOOR]);
 });
 
+// One loading look (the owner, 22 Dec 2026): Life's `Spinner`, never the system's, and never made-up content standing in
+// for what is still being read. Settings' updates page waits for its own rework; the list only shrinks.
+const LOADING_LOOKS: Record<string, { allowed: string[]; pattern: RegExp }> = {
+  "a system spinner or bar (Spinner, ProgressBar)": {
+    allowed: [`${APP}/Settings/UpdatesPage.swift`],
+    pattern: /\bProgressView\s*[({]/,
+  },
+  "a system pull to refresh (.refreshes)": {
+    allowed: [`${APP}/DesignSystem/View+refreshes.swift`],
+    pattern: /\.refreshable\b/,
+  },
+  "made-up content while loading (PageLoading)": {
+    allowed: [],
+    pattern: /\.redacted\s*\(|\bstruct \w*Skeleton\b/,
+  },
+};
+const loadingLooksIn = (text: string) =>
+  Object.entries(LOADING_LOOKS)
+    .filter(([, { pattern }]) => pattern.test(swiftCodeOf(text)))
+    .map(([look]) => look);
+
+test("one-loading-look: the phone and the Watch wait with Life's spinner, never the system's or made-up content", () => {
+  expect(loadingLooksIn('ProgressView("Checking…")')).toHaveLength(1);
+  expect(loadingLooksIn("ProgressView { Text(words) }")).toHaveLength(1);
+  expect(loadingLooksIn(".refreshable { await read() }")).toHaveLength(1);
+  expect(loadingLooksIn(".redacted(reason: .placeholder)")).toHaveLength(1);
+  expect(loadingLooksIn("struct RowSkeleton: View {}")).toHaveLength(1);
+  expect(
+    loadingLooksIn("Spinner() ProgressBar(value: 0.4) .refreshes { read() }")
+  ).toEqual([]);
+  const files = repoFiles(LIFE_CODE_DIR, [IOS], [".swift"]).map((path) => ({
+    code: swiftCodeOf(readFileSync(join(LIFE_CODE_DIR, path), "utf8")),
+    path,
+  }));
+  for (const [look, { allowed, pattern }] of Object.entries(LOADING_LOOKS)) {
+    const found = files.filter((f) => pattern.test(f.code)).map((f) => f.path);
+    expect({ found: found.toSorted(), look }).toEqual({ found: allowed, look });
+  }
+});
+
 // The design system's parts, one file each. A part is shared by several screens; a piece one screen uses belongs in its
 // feature folder. Adding one is the builder's call, made here in the diff; its gallery sample is checked by
 // catalog-gallery.test.ts.
@@ -327,15 +348,21 @@ const APPLE_PRIMITIVES = new Set([
   "CheckLines",
   "Components",
   "CountBadge",
-  "Field",
   "FieldBar",
   "GroupedRowStyle",
+  "ItemDisc",
   "NetworkMark",
+  "NoticeBlock",
+  "OptionCard",
+  "OutOfReachNotice",
   "PageLoadNotice",
-  "PageLoadingSkeleton",
+  "PageLoading",
   "PageShell",
   "PillStyle",
+  "ProgressBar",
   "QuietChip",
+  "RatingRow",
+  "ReactionMark",
   "Row",
   "RowButton",
   "RowGroup",
@@ -346,16 +373,22 @@ const APPLE_PRIMITIVES = new Set([
   "SentLine",
   "Sheets",
   "Spinner",
+  "SpringPressStyle",
   "StateDot",
   "StateGlyph",
   "StateMark",
+  "StepsLine",
+  "StillRing",
   "Surface",
   "TapLine",
   "TextLink",
+  "ThreadItemRow",
   "TintPill",
   "View+box",
   "View+groupedRow",
+  "View+identified",
   "View+readingWidth",
+  "View+refreshes",
 ]);
 const nonPrivateViews = (text: string) =>
   [...text.matchAll(NON_PRIVATE_VIEW)].length;

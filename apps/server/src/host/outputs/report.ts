@@ -22,15 +22,16 @@ import {
   time,
 } from "../../memory/time/zone-store";
 import { when } from "../../memory/time/zone-time";
-import type { Digest, Section } from "../../memory/units/email";
-import { LIFE_MAIL, renderHtml } from "../../memory/units/email";
+import { LIFE_MAIL } from "../../memory/units/life-mail";
 import type { describeFiles } from "../../memory/units/message-files";
 import { enabledSources, listening } from "../../memory/units/sources";
 import type { LedgerEntry } from "../../records/ledger-entry";
 import { entryLine } from "../../records/ledger-entry";
-import type { Card } from "../status/card";
-import { isCrashLoopCard } from "../status/crash-card";
-import { isWatcherPolling, readWatcherHealth } from "../watcher/watcher-health";
+import type { Card } from "../health/card";
+import { isCrashLoopCard } from "../health/crash-card";
+import { isWatcherPolling, readWatcherHealth } from "../health/watcher-health";
+import type { Digest, Section } from "./report-mail";
+import { renderHtml } from "./report-mail";
 
 // The nightly report: one HTML email (with a plain-text alternative) to the owner's own address, composed by code from the steps' summaries
 // (no model). `sendReport` also carries the alerts (a failed action or delivery, the lock, a card in red).
@@ -72,7 +73,7 @@ export interface Night {
   paged: Result<typeof pages> | null;
   /** His engine's quota as the night ended (`quotaLine`), when it has one. */
   quota?: string;
-  /** What waits on his word (`readRequestsForNightReport`: all but the ending checks), in his inbox's order (`inboxOrderOf`): every one, none left out. */
+  /** What waits on his word (`readRequestsForNightReport`: all but the ending checks), in their order (`requestOrderOf`): every one, none left out. */
   requestsForOwner: RequestForOwner[];
   /** Observations retired since the last good night: hand runs' included. */
   retired: number;
@@ -350,6 +351,25 @@ export const actFailedReport = (a: LedgerEntry) =>
     subject: `could not ${a.kind}: ${a.after.title ?? a.target}`,
     verdict: "FAILED",
   });
+
+/** The alert for to-dos a deletion could not take off his list, each by its title and why: the deletion stands, so he takes them off by hand. */
+export const todosLeftReport = (
+  at: string,
+  left: readonly { error: string; title: string }[]
+) => {
+  const count = `${left.length} to-do${left.length === 1 ? "" : "s"}`;
+  return alert(at, "Life action", {
+    failure: {
+      error: left.map((l) => `“${l.title}”: ${l.error}`).join("\n"),
+      step: "take to-dos off your list",
+    },
+    notes: ["The deletion is done. Take these off your list by hand."],
+    preheader: `Still on your list: ${left.map((l) => l.title).join(", ")}`,
+    stats: [{ label: "at", value: time(at) }],
+    subject: `${count} still on your list after a deletion`,
+    verdict: "FAILED",
+  });
+};
 
 /**
  * The cards in red, something of Life's broken now: the alert mails them (`redReport`); amber and idle don't. A crash

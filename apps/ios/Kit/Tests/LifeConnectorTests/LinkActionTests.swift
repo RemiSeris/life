@@ -24,6 +24,9 @@ import Testing
         LinkAction(url: URL(string: "life://open?screen=thread")!, isPairLink: false, isPairing: false)
             == .screen(.thread))
     #expect(
+        LinkAction(url: URL(string: "life://open?screen=share")!, isPairLink: false, isPairing: false)
+            == .screen(.share))
+    #expect(
         LinkAction(url: URL(string: "life://open?screen=pendant")!, isPairLink: false, isPairing: false)
             == .screen(.pendant))
     #expect(
@@ -50,4 +53,13 @@ import Testing
         LinkAction(
             url: URL(string: "life://open?ref=dec_0123456789ab&screen=pendant")!, isPairLink: false, isPairing: false)
             == .open("dec_0123456789ab"))
+}
+
+@Test func everyScreenHasItsLink() {
+    let screens: [(String, ScreenLink)] = [
+        ("pendant/pair", .pendantPair), ("pendant/light", .pendantLight), ("agent-work", .agentWork),
+        ("computer-screen", .computerScreen), ("settings/privacy/about-you", .settings("privacy/about-you")),
+    ]
+    for (name, screen) in screens { #expect(ScreenLink(name) == screen) }
+    #expect(ScreenLink("pendant/other") == nil)
 }

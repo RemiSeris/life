@@ -31,7 +31,7 @@ const WITH_PARTS = [
   "memory-chat-style.v1",
   "memory-communication-style.v3",
   "memory-conversation-summary.v2",
-  "memory-episodes.v11",
+  "memory-episodes.v12",
   "memory-extract.v11",
   "memory-history-month.v1",
   "memory-mentions.v2",
@@ -67,19 +67,20 @@ const BRIEFS = new Set([
   "ask-account-page.v2",
   "ask-access-page.v3",
   "answer-first.v3",
-  "ask-pages.v9",
-  "ask-push-page.v1",
+  "ask-pages.v10",
+  "ask-push-page.v2",
   "owner-request-rules.v7",
   "owner-request-self-check.v2",
-  "agent-service-brief.v18",
+  "agent-service-brief.v19",
   "first-turn.v8",
+  "host-access.v1",
   "life-voice.v1",
   "move-lines.v1",
   "main-session-carried.v2",
   "main-session-steer.v2",
-  "main-session.v24",
+  "main-session.v34",
   "setup-interview.v3",
-  "send-guard-t3-refusal.v1",
+  "send-guard-t3-refusal.v2",
   "spending-stop.v2",
   "spending-stop-waiting.v2",
   "worker-brief.v1",
@@ -113,7 +114,7 @@ it("no prompt names the owner by a pronoun or as the owner: {{owner}} is his nam
 });
 
 /** The readings written for his own screen (.claude/rules/models-and-prompts.md: they address him as "you"); every other stored line keeps his name. */
-const TO_HIM = ["memory-project-situation.v2", "memory-situation.v5"];
+const TO_HIM = ["memory-project-situation.v3", "memory-situation.v6"];
 const SAYS_YOU =
   /saying "you" and "your" for \{\{owner\}\},\s+never\s+\{\{owner\}\}'s name/;
 
@@ -189,7 +190,7 @@ it("a stored name made under any variant of a prompt is its version", () => {
 // situation-says-you: the owner rule told the situations to name him while their own text said "you"; the rule now
 // gives way to a prompt that writes to him.
 it("case situation-says-you: the two situations write to the owner as you, and the owner rule gives way to them", () => {
-  for (const prompt of ["memory-situation.v5", "memory-project-situation.v2"]) {
+  for (const prompt of ["memory-situation.v6", "memory-project-situation.v3"]) {
     const text = promptText(prompt);
     expect(text).toContain('write to Test as "you": then always "you"');
     expect(file(prompt)).toContain('"you"');
@@ -249,8 +250,8 @@ it("his words on what Life may keep switch on one sentence per prompt, and a nam
 });
 
 it("the situation prompt has the mayKeep sentence only when it is given", () => {
-  expect(promptText("memory-situation.v5")).not.toContain("must not keep");
-  expect(promptText("memory-situation.v5", [MAY_KEEP])).toContain(
+  expect(promptText("memory-situation.v6")).not.toContain("must not keep");
+  expect(promptText("memory-situation.v6", [MAY_KEEP])).toContain(
     "must not keep"
   );
 });
@@ -323,7 +324,7 @@ it("extract-3-pledge-not-promise: the facts prompt keeps a pledge about his beha
 });
 
 it("an agent service brief starts with who {{owner}} is and names him, filled", () => {
-  const brief = briefText("main-session.v24", [], {
+  const brief = briefText("main-session.v34", [], {
     answerFirst: "",
     blockGuide: "",
     designHelper: "",
@@ -336,17 +337,17 @@ it("an agent service brief starts with who {{owner}} is and names him, filled", 
   expect(brief).not.toContain("{{");
 });
 
-it("main-session.v24 states the inline-vs-worker latency tradeoff while keeping authority and Matter contracts", () => {
-  const brief = briefText("main-session.v24", [], {
+it("main-session.v34 keeps what the owner wants to know inline and gives what is to be made to a worker, while keeping authority and Matter contracts", () => {
+  const brief = briefText("main-session.v34", [], {
     answerFirst: "",
     blockGuide: "",
     designHelper: "",
     developerContact: "",
     recipientRule: "",
   });
-  expect(brief).toContain("quick 1–2 tool lookups are faster done inline");
-  expect(brief).toContain("waiting more than 15–20 seconds");
-  expect(brief).toContain("Agents bar");
+  expect(brief).toContain("found by you in this turn");
+  expect(brief).toContain("always done by a worker");
+  expect(brief).toContain("`to` its `assignment` from the receipt");
   expect(brief).toContain("`sendNow`");
   expect(brief).toContain("`forward_owner_ask_to_agent`");
   expect(brief).toContain("Always-on pendant wakes");

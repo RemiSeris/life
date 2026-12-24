@@ -2,8 +2,8 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
 import { writeWhole } from "../../core/files";
-import { readPhoneZone } from "../../sources/voice-server/voice-server-status";
 import { voiceServer } from "../../test-data/store-fixtures";
+import { readPhoneZone } from "../../voice-server/voice-server-status";
 import { ZONES } from "../store/memory-paths";
 import { noteZone, noteZones } from "./note-zones";
 import {
@@ -65,7 +65,7 @@ test("where he is now: the phone's latest zone, whatever its age; the Mac's only
   // The same through the voice server's real status read: a failed request (no route, 404) and an answer it can't read.
   const failing: Record<string, () => unknown>[] = [
     {},
-    { "/status/live": () => ({ phoneHeartbeat: "not a heartbeat" }) },
+    { "/status/live": () => ({ phoneHeartbeats: "not a heartbeat" }) },
   ];
   for (const routes of failing) {
     const server = voiceServer(routes);

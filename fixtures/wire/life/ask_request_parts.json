@@ -42,9 +42,9 @@
         "takes": null
       },
       {
-        "id": "take-over",
-        "label": "I'll handle it",
-        "takesOver": true,
+        "discards": true,
+        "id": "discard",
+        "label": "Discard",
         "takes": null
       },
       {
@@ -61,7 +61,7 @@
     "revised": null,
     "revision": null,
     "visual": null,
-    "openingPart": "now",
+    "isWaitingOnOwner": true,
     "pushId": "push-dec_000000000001",
     "question": "Do it?",
     "ref": "dec_000000000001",
@@ -110,9 +110,9 @@
         "takes": null
       },
       {
-        "id": "take-over",
-        "label": "I'll handle it",
-        "takesOver": true,
+        "discards": true,
+        "id": "discard",
+        "label": "Discard",
         "takes": null
       },
       {
@@ -129,7 +129,7 @@
     "revised": null,
     "revision": null,
     "visual": null,
-    "openingPart": "now",
+    "isWaitingOnOwner": true,
     "pushId": "push-dec_000000000002",
     "question": "Do it?",
     "ref": "dec_000000000002",
@@ -201,7 +201,7 @@
     "revised": null,
     "revision": null,
     "visual": null,
-    "openingPart": "now",
+    "isWaitingOnOwner": true,
     "pushId": "push-dec_000000000003",
     "question": "Do it?",
     "ref": "dec_000000000003",
@@ -267,7 +267,7 @@
     "revised": null,
     "revision": null,
     "visual": null,
-    "openingPart": "now",
+    "isWaitingOnOwner": true,
     "pushId": "push-dec_000000000004",
     "question": "Do it?",
     "ref": "dec_000000000004",
@@ -331,7 +331,7 @@
     "revised": null,
     "revision": null,
     "visual": null,
-    "openingPart": "now",
+    "isWaitingOnOwner": true,
     "pushId": "push-dec_000000000005",
     "question": "Sign in to get the invoice?",
     "ref": "dec_000000000005",
@@ -380,9 +380,9 @@
         "takes": null
       },
       {
-        "id": "take-over",
-        "label": "I'll handle it",
-        "takesOver": true,
+        "discards": true,
+        "id": "discard",
+        "label": "Discard",
         "takes": null
       },
       {
@@ -399,7 +399,7 @@
     "revised": null,
     "revision": null,
     "visual": null,
-    "openingPart": "now",
+    "isWaitingOnOwner": true,
     "pushId": "push-dec_000000000006",
     "question": "Do it?",
     "ref": "dec_000000000006",
@@ -448,9 +448,9 @@
         "takes": null
       },
       {
-        "id": "take-over",
-        "label": "I'll handle it",
-        "takesOver": true,
+        "discards": true,
+        "id": "discard",
+        "label": "Discard",
         "takes": null
       },
       {
@@ -471,7 +471,7 @@
       "words": "Shorter, please"
     },
     "visual": null,
-    "openingPart": "now",
+    "isWaitingOnOwner": true,
     "pushId": "push-dec_000000000007",
     "question": "Do it?",
     "ref": "dec_000000000007",
@@ -520,9 +520,9 @@
         "takes": null
       },
       {
-        "id": "take-over",
-        "label": "I'll handle it",
-        "takesOver": true,
+        "discards": true,
+        "id": "discard",
+        "label": "Discard",
         "takes": null
       },
       {
@@ -542,7 +542,7 @@
     },
     "revision": null,
     "visual": null,
-    "openingPart": "now",
+    "isWaitingOnOwner": true,
     "pushId": "push-dec_000000000008",
     "question": "Do it?",
     "ref": "dec_000000000008",
@@ -594,7 +594,7 @@
     "revised": null,
     "revision": null,
     "visual": null,
-    "openingPart": "now",
+    "isWaitingOnOwner": true,
     "pushId": "push-dec_000000000009",
     "question": "Confirm it's you?",
     "ref": "dec_000000000009",
@@ -646,10 +646,67 @@
     "revised": null,
     "revision": null,
     "visual": null,
-    "openingPart": "now",
+    "isWaitingOnOwner": true,
     "pushId": "push-dec_000000000010",
     "question": "Unlock your computer?",
     "ref": "dec_000000000010",
     "title": "Unlock your computer"
+  },
+  {
+    "about": [],
+    "agent": null,
+    "asker": "planner",
+    "at": "2026-11-18T10:00:00.000Z",
+    "cardVersion": "0000000000000011",
+    "clips": [],
+    "context": "The booking page asks if you are human.",
+    "deadline": "2026-11-18T10:00:00.000Z",
+    "draft": null,
+    "group": "agent question",
+    "isPlan": false,
+    "kind": "agent question",
+    "likelyPeople": [],
+    "links": [],
+    "onMatters": [],
+    "onSilence": null,
+    "ask": "Solve the check on your computer",
+    "changed": null,
+    "doneSeen": null,
+    "doneSeenBy": "tap",
+    "edits": null,
+    "gathered": null,
+    "needs": [],
+    "notSent": null,
+    "options": [
+      {
+        "id": "see",
+        "label": "See my computer",
+        "showsComputer": true,
+        "takes": null
+      },
+      {
+        "id": "done",
+        "label": "Done",
+        "takes": null
+      },
+      {
+        "icon": "drop",
+        "id": "drop",
+        "label": "Drop",
+        "plainNo": true,
+        "takes": null
+      }
+    ],
+    "plan": null,
+    "recommended": null,
+    "replaces": null,
+    "revised": null,
+    "revision": null,
+    "visual": null,
+    "isWaitingOnOwner": true,
+    "pushId": "push-dec_000000000011",
+    "question": "Solve the check so the booking can go on?",
+    "ref": "dec_000000000011",
+    "title": "Your computer needs you"
   }
 ]

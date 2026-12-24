@@ -12,111 +12,74 @@ import Observation
 public final class ComposerStore<Attachment: Equatable> {
     private var slots: [ChatPageTarget: Slot] = [:]
 
-    @ObservationIgnored private var translations: [ChatPageTarget: Task<TranslationIssue?, Never>] = [:]
-    @ObservationIgnored private var rewordings: [ChatPageTarget: Task<MCPError?, Never>] = [:]
-    private let sleep: @Sendable (Duration) async throws -> Void
-    public private(set) var rewording: Set<ChatPageTarget> = []
-    public enum TranslationIssue: Equatable, Sendable { case missing(from: String, to: String) }
+    @ObservationIgnored private var translations: [ChatPageTarget: Task<MCPError?, Never>] = [:]
 
     @preconcurrency
-    public init(sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
-        self.sleep = sleep
+    public init() {}
+
+    /// Where the words being translated are: a chat's own, or those of the draft he edits there.
+    public struct Words {
+        let read: @MainActor () -> [ComposerBubble]
+        let write: @MainActor (Int, ComposerBubble) -> Void
+        @preconcurrency
+        public init(
+            read: @escaping @MainActor () -> [ComposerBubble], write: @escaping @MainActor (Int, ComposerBubble) -> Void
+        ) { (self.read, self.write) = (read, write) }
+    }
+    private func own(_ chat: ChatPageTarget) -> Words {
+        Words(read: { self[chat].bubbles }, write: { self[chat].bubbles[$0] = $1 })
     }
 
-    /// One translation per composer, superseded by its next words or pairing. The platform translator is injected.
+    /// Translates each message whose words changed, for his review of what goes: one run per composer, superseded by the
+    /// next or by a pairing. A message already translated keeps it, so a second look opens at once; words already in the
+    /// chat's language go as typed.
     @preconcurrency
     public func translate(
-        in chat: ChatPageTarget, into language: String, his: String,
-        using translate: @escaping @MainActor (String, String, String) async throws -> String
-    ) async -> TranslationIssue? {
+        in chat: ChatPageTarget, of edited: Words? = nil, into language: String,
+        using translate: @escaping @MainActor (String) async -> Result<TranslatedText, MCPError>
+    ) async -> MCPError? {
         translations[chat]?.cancel()
-        let work = Task { [self] () -> TranslationIssue? in
-            do { try await sleep(.milliseconds(350)) } catch { return nil }
-            for (index, bubble) in self[chat].bubbles.enumerated() where !bubble.words.isEmpty {
-                guard !Task.isCancelled else { return nil }
-                let source = ChatLanguage.detect(bubble.words)
-                let from: String
-                let to: String
-                let text: String
-                let isBack: Bool
-                if bubble.translatedFrom != bubble.words, let source, ChatLanguage.isSame(source, language) {
-                    update(bubble, at: index, in: chat) {
-                        $0.translated = bubble.words; $0.translatedFrom = bubble.words; $0.isReworded = false
-                    }
-                    continue
-                }
-                if bubble.translatedFrom != bubble.words {
-                    (from, to, text, isBack) = (source ?? his, language, bubble.words, false)
-                } else if bubble.isReworded, bubble.backTranslation == nil, let translated = bubble.translated {
-                    (from, to, text, isBack) = (language, his, translated, true)
+        let words = edited ?? own(chat)
+        let work = Task { [self] () -> MCPError? in
+            for (index, bubble) in words.read().enumerated()
+            where !bubble.words.isEmpty && bubble.translatedFrom != bubble.words {
+                let made: TranslatedText
+                if ChatLanguage.isWritten(bubble.words, in: language) {
+                    made = TranslatedText(text: bubble.words, back: bubble.words)
                 } else {
-                    continue
-                }
-                do {
-                    let made = try await translate(text, from, to)
-                    guard !Task.isCancelled else { return nil }
-                    update(bubble, at: index, in: chat) {
-                        if isBack {
-                            $0.backTranslation = made
-                        } else {
-                            $0.translated = made; $0.translatedFrom = bubble.words; $0.isReworded = false
-                        }
+                    switch await translate(bubble.words) {
+                    case .success(let answer): made = answer
+                    case .failure(let error): return Task.isCancelled ? nil : error
                     }
-                } catch { return Task.isCancelled ? nil : .missing(from: from, to: to) }
+                }
+                guard !Task.isCancelled else { return nil }
+                update(bubble, at: index, in: words) {
+                    ($0.translated, $0.translatedFrom) = (made.text, bubble.words)
+                    ($0.backTranslation, $0.differs) = (made.back, made.differs)
+                }
             }
             return nil
         }
         translations[chat] = work
-        let issue = await withTaskCancellationHandler(
-            operation: {
-                await work.value
-            }, onCancel: work.cancel)
+        let error = await withTaskCancellationHandler(operation: { await work.value }, onCancel: work.cancel)
         if translations[chat] == work { translations[chat] = nil }
-        return issue
-    }
-
-    /// Better wording shares the composer's lifetime and never writes over words changed during the request.
-    @preconcurrency
-    public func betterWording(
-        in chat: ChatPageTarget,
-        using reword: @escaping @MainActor (String) async -> Result<String, MCPError>
-    ) async -> MCPError? {
-        guard !rewording.contains(chat) else { return nil }
-        rewording.insert(chat)
-        let work = Task { [self] () -> MCPError? in
-            for (index, bubble) in self[chat].bubbles.enumerated() where !bubble.words.isEmpty {
-                let result = await reword(bubble.words)
-                guard !Task.isCancelled else { return nil }
-                switch result {
-                case .success(let better):
-                    update(bubble, at: index, in: chat) {
-                        $0.translated = better; $0.translatedFrom = bubble.words; $0.isReworded = true;
-                        $0.backTranslation = nil
-                    }
-                case .failure(let error): return error
-                }
-            }
-            return nil
-        }
-        rewordings[chat] = work
-        let error = await work.value
-        if rewordings[chat] == work { rewordings[chat] = nil; rewording.remove(chat) }
         return error
     }
 
     /// By position, not words: two bubbles can hold the same words. Words changed there since: nothing to update.
     private func update(
-        _ bubble: ComposerBubble, at index: Int, in chat: ChatPageTarget, _ change: (inout ComposerBubble) -> Void
+        _ bubble: ComposerBubble, at index: Int, in words: Words, _ change: (inout ComposerBubble) -> Void
     ) {
-        guard self[chat].bubbles.indices.contains(index), self[chat].bubbles[index].words == bubble.words else {
-            return
-        }
-        change(&self[chat].bubbles[index])
+        let now = words.read()
+        guard now.indices.contains(index), now[index].words == bubble.words else { return }
+        var changed = now[index]
+        change(&changed)
+        words.write(index, changed)
     }
 
     /// One chat's composer.
     public struct Slot: Equatable {
-        /// The bubbles he sends, in order: the rows above the field (a draft's), then the field's own words, the last.
+        /// The bubbles he sends, in order: the rows above the field (Sends given back), then the field's own words, the last.
         public var bubbles: [ComposerBubble] = []
         /// Each carries its own upload's state (going, sent, failed).
         public var attachments: [Attachment] = []
@@ -222,7 +185,6 @@ public final class ComposerStore<Attachment: Equatable> {
     /// Another Life, or none: nothing of the last one's composers stays.
     public func startOver() {
         translations.values.forEach { $0.cancel() }
-        rewordings.values.forEach { $0.cancel() }
-        translations = [:]; rewordings = [:]; rewording = []; slots = [:]
+        translations = [:]; slots = [:]
     }
 }

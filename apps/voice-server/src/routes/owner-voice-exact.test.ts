@@ -110,11 +110,15 @@ const ExactReply = z.object({
     })
   ),
   unavailable: z.array(
-    z.object({ jobId: z.uuid(), turnIndex: z.int().min(0) })
+    z.object({
+      jobId: z.uuid(),
+      reason: z.string(),
+      turnIndex: z.int().min(0),
+    })
   ),
 });
 
-function buildApp(vouchedAt?: Date) {
+function buildApp() {
   const cfg = testConfig("http://localhost:1", {
     IDENTITY_SECRET: secret,
     IDENTITY_URL: worker.url.href,
@@ -122,14 +126,6 @@ function buildApp(vouchedAt?: Date) {
   return createApp(
     services(cfg, env.db, {
       audio,
-      ...(vouchedAt
-        ? {
-            mac: {
-              ...services(cfg, env.db).mac,
-              vouchedThrough: () => vouchedAt,
-            },
-          }
-        : {}),
       queue: {
         invalidateStale: () => undefined,
         items: () => [],
@@ -261,8 +257,8 @@ test("exact: true returns all 3 refusals in one conversation (and >8 total) with
   const truncatedAudio = seedJob({ at: NOW - 12 * MIN, bytes: oggOpus(3) });
   const missingJobId = crypto.randomUUID();
 
-  // Transiently ineligible turn (< 2 min old) -> must appear in NEITHER list so client retries.
-  const tooRecent = seedJob({ at: NOW - 30_000, turns: [turn(0, 6)] });
+  // Just said: a turn asked for by name has no age rule.
+  const justSaid = seedJob({ at: NOW - 30_000, turns: [turn(0, 6)] });
 
   const app = buildApp();
   const res = await post(app, {
@@ -277,13 +273,13 @@ test("exact: true returns all 3 refusals in one conversation (and >8 total) with
       { jobId: quiet.jobId, turnIndex: 0 },
       { jobId: truncatedAudio.jobId, turnIndex: 0 },
       { jobId: missingJobId, turnIndex: 0 },
-      { jobId: tooRecent.jobId, turnIndex: 0 },
+      { jobId: justSaid.jobId, turnIndex: 0 },
     ],
   });
   expect(res.status).toBe(200);
   const body = ExactReply.parse(await res.json());
 
-  expect(body.candidates).toHaveLength(10);
+  expect(body.candidates).toHaveLength(11);
   expect(
     body.candidates
       .filter((c) => c.jobId === sameConv.jobId)
@@ -293,20 +289,18 @@ test("exact: true returns all 3 refusals in one conversation (and >8 total) with
   expect(body.candidates.some((c) => c.jobId === maybeYou.jobId)).toBe(false);
 
   const unavailableKeys = new Set(
-    body.unavailable.map((u) => `${u.jobId}:${u.turnIndex}`)
+    body.unavailable.map((u) => `${u.jobId}:${u.turnIndex} ${u.reason}`)
   );
   expect(unavailableKeys).toEqual(
     new Set([
-      `${tooShort.jobId}:0`,
-      `${media.jobId}:0`,
-      `${quiet.jobId}:0`,
-      `${truncatedAudio.jobId}:0`,
-      `${missingJobId}:0`,
+      `${tooShort.jobId}:0 too_short`,
+      `${media.jobId}:0 media`,
+      `${quiet.jobId}:0 quiet`,
+      `${truncatedAudio.jobId}:0 no_audio`,
+      `${missingJobId}:0 no_audio`,
     ])
   );
-  // tooRecent is neither candidate nor unavailable.
-  expect(body.candidates.some((c) => c.jobId === tooRecent.jobId)).toBe(false);
-  expect(body.unavailable.some((u) => u.jobId === tooRecent.jobId)).toBe(false);
+  expect(body.candidates.some((c) => c.jobId === justSaid.jobId)).toBe(true);
 
   // Input > 50 turns rejected with 400 when exact: true (allowed in default mode up to 500).
   const fiftyOne = Array.from({ length: 51 }, () => ({
@@ -322,7 +316,7 @@ test("exact: true returns all 3 refusals in one conversation (and >8 total) with
   ).toBe(false);
 });
 
-test("exact: true leaves turns unlisted when identity/model is down, busy, or unvouched, and when embed budget runs out", async () => {
+test("exact: true leaves turns unlisted when identity/model is down, or busy, and when embed budget runs out", async () => {
   seedOwner();
   const fast = seedJob({ at: NOW - 10 * MIN });
   const slow = seedJob({ at: NOW - 11 * MIN });
@@ -355,22 +349,11 @@ test("exact: true leaves turns unlisted when identity/model is down, busy, or un
   });
   expect(ExactReply.parse(await busyRes.json())).toEqual({
     candidates: [],
-    unavailable: [{ jobId: short.jobId, turnIndex: 0 }],
+    unavailable: [{ jobId: short.jobId, reason: "too_short", turnIndex: 0 }],
   });
 
-  // 3. Unvouched Mac watermark -> turn is unlisted (transient), not unavailable.
   embedAnswer = defaultEmbedAnswer;
-  const unvouchedApp = buildApp(new Date(NOW - 20 * MIN));
-  const unvouchedRes = await post(unvouchedApp, {
-    exact: true,
-    turns: [{ jobId: fast.jobId, turnIndex: 0 }],
-  });
-  expect(ExactReply.parse(await unvouchedRes.json())).toEqual({
-    candidates: [],
-    unavailable: [],
-  });
-
-  // 4. Shared embed budget exhaustion -> fast is returned, short is unavailable, slow is unlisted (neither list).
+  // 3. Shared embed budget exhaustion -> fast is returned, short is unavailable, slow is unlisted (neither list).
   let calls = 0;
   embedAnswer = async (ranges) => {
     calls += 1;
@@ -390,7 +373,6 @@ test("exact: true leaves turns unlisted when identity/model is down, busy, or un
       config: cfg,
       db: env.db,
       embedBudgetMs: 120,
-      mac: { vouchedThrough: () => new Date(NOW + DAY) },
     },
     [
       { jobId: fast.jobId, turnIndex: 0 },
@@ -401,7 +383,9 @@ test("exact: true leaves turns unlisted when identity/model is down, busy, or un
   );
   expect(performance.now() - started).toBeLessThan(350);
   expect(result.candidates.map((c) => c.jobId)).toEqual([fast.jobId]);
-  expect(result.unavailable).toEqual([{ jobId: short.jobId, turnIndex: 0 }]);
+  expect(result.unavailable).toEqual([
+    { jobId: short.jobId, reason: "too_short", turnIndex: 0 },
+  ]);
   expect(result.candidates.some((c) => c.jobId === slow.jobId)).toBe(false);
   expect(result.unavailable.some((u) => u.jobId === slow.jobId)).toBe(false);
   expect(env.db.select().from(voiceSamples).all()).toHaveLength(0);

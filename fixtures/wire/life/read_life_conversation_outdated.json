@@ -68,11 +68,11 @@
             "role": "put-off"
           },
           {
-            "id": "take-over",
-            "label": "I'll handle it",
-            "takesOver": true,
+            "discards": true,
+            "id": "discard",
+            "label": "Discard",
             "takes": null,
-            "role": "take-over"
+            "role": "discard"
           },
           {
             "icon": "drop",
@@ -131,12 +131,14 @@
       "timeZone": "Africa/Lagos"
     }
   ],
-  "opening": {
-    "asks": [],
-    "greeting": "Hi",
-    "parts": [],
-    "subtitle": "Nothing's waiting on you."
-  },
+  "openQuestions": [],
+  "setupTurnedOff": [
+    "fix:signed-out/instagram",
+    "fix:signed-out/messenger",
+    "fix:signed-out/telegram",
+    "fix:signed-out/linkedin",
+    "fix:broken/google"
+  ],
   "askJoinGapMs": 15000,
   "version": "fixed"
 }

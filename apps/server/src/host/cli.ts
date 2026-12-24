@@ -1,42 +1,34 @@
 import { randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 
 import { ProtocolError } from "@modelcontextprotocol/server";
 import { Command, CommanderError } from "commander";
 
 import { drainReporting } from "../core/developer-reporting";
+import { ENGINE_CHOICES } from "../core/engine";
 import { ROLE_ASKERS } from "../core/life-names";
 import { log, tendHeap } from "../core/log";
 import { errorOf } from "../core/log-line";
 import { off } from "../core/outputs";
 import { loadSignInKeys, writeSecret } from "../core/secret";
-import { settings } from "../core/settings";
+import { settings, usesLocalSpeech } from "../core/settings";
 import { OWNER_WRITES, UNDER_AGENT_ENV } from "../core/write-allowlists";
 import { PollParams } from "../events/events";
 import { integrity, loadTruth } from "../memory/identity/read-truth";
-import {
-  dryImportFolder,
-  exportSourceOf,
-  isMemoryImport,
-  keepExport,
-  NOT_AN_EXPORT,
-} from "../memory/intake/imports";
 import { dayRange } from "../memory/time/zone-store";
 import { entryLine } from "../records/ledger-entry";
 import { checks } from "../todo-list/backend";
 import type { SettingChange } from "../wire/settings/setting-definitions";
+import { timings } from "./acts/asks";
 import {
   changeDirectoryEntry,
   DirectoryEntryChange,
 } from "./acts/change-directory-entry";
 import { AskedChange, changeAskedTodoItem } from "./acts/change-todo-item";
 import { stage } from "./backups/export";
-import { importData } from "./backups/import-data";
-import { restore } from "./backups/restore";
 import { buildArchiveCommand } from "./commands/archive-command";
 import { buildBackupCommand } from "./commands/backup-command";
 import { buildBridgeCommand } from "./commands/bridge-command";
+import { buildCallSoundCommand } from "./commands/call-sound-command";
 import { buildChatMarksCommand } from "./commands/chat-marks-command";
 import { buildChatSyncCommand } from "./commands/chat-sync-command";
 import type { ExitSlot } from "./commands/cli-output";
@@ -47,14 +39,16 @@ import {
   setExit,
 } from "./commands/cli-output";
 import { buildComputerCommand } from "./commands/computer-command";
+import { buildComputerScreenCommand } from "./commands/computer-screen-command";
 import { buildDesignCommand } from "./commands/design-command";
 import {
   addPairedAppsSubcommands,
   buildAgentsCommand,
 } from "./commands/grants-command";
 import { buildImessageAutomationCommand } from "./commands/imessage-automation-command";
+import { IMPORT_OPTIONS, importCommand } from "./commands/import-command";
 import { buildInstructionsCommand } from "./commands/instructions-command";
-import { buildMemoryCommand, runLockedStep } from "./commands/memory-command";
+import { buildMemoryCommand } from "./commands/memory-command";
 import { buildSettingsCommand } from "./commands/settings-command";
 import { buildSignInCommand } from "./commands/sign-in-command";
 import { buildVoiceCommand, voiceCommand } from "./commands/voice-command";
@@ -64,14 +58,12 @@ import {
   connectorOrigin,
   phonePairProblemOf,
 } from "./connector/connector-http";
-import { waitForEvents } from "./connector/event-poll";
 import { gateway } from "./gateway";
+import { waitForEvents } from "./http/event-poll";
 import { macLinkAddress } from "./http/mac-link";
 import { pair } from "./http/oauth";
-import { connect } from "./http/tailscale";
 import { askLifeMainSession } from "./http/tools/agent-tools";
 import { duration } from "./outputs/report";
-import { timings } from "./owner-requests/asks";
 import { hostPlatform } from "./platform/host-platform";
 import {
   mintVoiceSecrets,
@@ -85,17 +77,16 @@ import {
   connectGoogle,
 } from "./setup/connect-google";
 import {
-  ENGINE_CHOICES,
   engineChangesOf,
   init,
   initialChangesOf,
-  isSetUp,
   normalizePhone,
 } from "./setup/init";
 import { setupLanguages } from "./setup/setup-languages";
 import { appAnswer } from "./status/app-answer";
 import { lifeStatus } from "./status/life";
-import { runStartupAdmission } from "./status/startup-admission";
+import { isBeforeWriteBoundary } from "./updates/recovery-handshake";
+import { runStartupAdmission } from "./updates/startup-admission";
 import { superviseCommand } from "./windows/supervise";
 
 class OwnerWriteRefusedError extends Error {
@@ -233,6 +224,21 @@ function buildPairCommand(slot: ExitSlot): Command {
   return addPairedAppsSubcommands(cmd, slot);
 }
 
+/** What leads an update to its write boundary, or answers while it does. Anything else could convert data too early. */
+const BEFORE_WRITE_BOUNDARY = new Set([
+  "admit",
+  "agent-service migrate",
+  "app",
+  "gateway",
+  "supervise",
+]);
+
+class UpdateStartingError extends Error {
+  constructor() {
+    super("refused: an update is starting, try again in a minute");
+  }
+}
+
 /** Command builders mounted onto the root `life` CLI from a higher layer (the agent service: `agent-service/life-entry.ts`). */
 export type ExtraCommandBuilder = (slot: ExitSlot) => Command;
 
@@ -246,9 +252,6 @@ export function buildProgram(
 ): Command {
   const program = new Command("life");
   program.hook("preAction", (_thisCommand, actionCommand) => {
-    if (!process.env[UNDER_AGENT_ENV]) {
-      return;
-    }
     const chain: string[] = [];
     for (
       let cur: Command | null = actionCommand;
@@ -257,8 +260,17 @@ export function buildProgram(
     ) {
       chain.unshift(cur.name());
     }
-    if (isOwnerWriteOf(chain[0] ?? "", chain[1])) {
+    if (
+      process.env[UNDER_AGENT_ENV] &&
+      isOwnerWriteOf(chain[0] ?? "", chain[1])
+    ) {
       throw new OwnerWriteRefusedError();
+    }
+    if (
+      !BEFORE_WRITE_BOUNDARY.has(chain.join(" ")) &&
+      isBeforeWriteBoundary()
+    ) {
+      throw new UpdateStartingError();
     }
   });
 
@@ -267,9 +279,11 @@ export function buildProgram(
     buildArchiveCommand,
     buildBackupCommand,
     buildBridgeCommand,
+    buildCallSoundCommand,
     buildChatMarksCommand,
     buildChatSyncCommand,
     buildComputerCommand,
+    buildComputerScreenCommand,
     buildDesignCommand,
     buildEventsCommand,
     buildImessageAutomationCommand,
@@ -422,18 +436,6 @@ export function buildProgram(
     { options: ["--check"] }
   );
 
-  addSub(
-    program,
-    "connect",
-    slot,
-    async (opts: { public?: boolean }) => {
-      const origin = await connect(Boolean(opts.public));
-      console.log(`Life: ${origin}/mcp`);
-      return 0;
-    },
-    { options: ["--public"] }
-  );
-
   addSub(program, "connect-google <address>", slot, async (address: string) => {
     try {
       await connectGoogle(address);
@@ -480,45 +482,9 @@ export function buildProgram(
     return 0;
   });
 
-  addSub(
-    program,
-    "import <folder>",
-    slot,
-    async (dir: string, opts: { dry?: boolean }) => {
-      if (existsSync(join(dir, "manifest.json"))) {
-        if (opts.dry) {
-          console.error(
-            "--dry counts an assistant export; a Life export is checked as it is imported"
-          );
-          return 2;
-        }
-        const r = await restore(dir);
-        console.log(
-          `Life: ${r.files} files imported, checked and counted.${typeof r.kept === "string" && r.kept.length > 0 ? ` The archive at ${r.kept} was kept as it was.` : ""}${r.notRestored ? ` Never restored: ${r.notRestored.files} files of ${r.notRestored.folder} (the embedded T3 server's folder).` : ""} Give by hand: ${Object.values(r.leftOut).flat().join("; ")}`
-        );
-        return 0;
-      }
-      const source = exportSourceOf(dir);
-      if (!source) {
-        console.error(NOT_AN_EXPORT);
-        return 2;
-      }
-      if (opts.dry) {
-        return await dryImportFolder(dir, source);
-      }
-      if (!isSetUp()) {
-        console.error(
-          "Start Life first (or import a Life export): an export of his goes into a set-up Life"
-        );
-        return 2;
-      }
-      if (!isMemoryImport(source)) {
-        return (await keepExport(dir, source)).isRefused ? 2 : 0;
-      }
-      return await runLockedStep(() => importData(dir, source));
-    },
-    { options: ["--dry"] }
-  );
+  addSub(program, "import [path]", slot, importCommand, {
+    options: IMPORT_OPTIONS,
+  });
 
   program
     .command("init")
@@ -569,15 +535,21 @@ export function buildProgram(
           });
           const neverSleep =
             v.neverSleep === undefined ? undefined : v.neverSleep === "true";
-          await init({ email: v.email, name: v.name, phone: phones });
+          const leftover = await init({
+            email: v.email,
+            name: v.name,
+            phone: phones,
+          });
           await changeBySetup(
             initialChangesOf(choice, before, v.language, neverSleep, {
               capableLocalVoice:
-                !hostPlatform.windows && hostPlatform.isCapableHere(),
+                !hostPlatform.speech && hostPlatform.isCapableHere(),
             }),
             choice
           );
-          console.log("Life: data ready");
+          console.log(
+            `Life: data ready${leftover === undefined ? "" : `; ${leftover}`}`
+          );
           return 0;
         }
       )
@@ -589,8 +561,14 @@ export function buildProgram(
       if (!speech) {
         throw new Error("This computer has no local speech model to install.");
       }
-      if (settings().voice?.transcriber !== "local") {
-        throw new Error("Choose local transcription first.");
+      const isRecognition = model === "recognition";
+      const transcriber = settings().voice?.transcriber;
+      if (
+        !(isRecognition ? transcriber === "mai" : usesLocalSpeech(transcriber))
+      ) {
+        throw new Error(
+          `Choose ${isRecognition ? "cloud" : "local"} transcription first.`
+        );
       }
       await speech.install(model, (step) => {
         process.stdout.write(`${step}\n`);
@@ -605,7 +583,7 @@ export function buildProgram(
     (raw = "", displayedMode = "") =>
       refusingCommand(() =>
         setupLanguages(raw, displayedMode, () => {
-          if (hostPlatform.windows) {
+          if (hostPlatform.keepsVoice === "supervisor") {
             // The supervisor applies only the new choice after the write.
             mintVoiceSecrets();
             return Promise.resolve(0);
@@ -671,7 +649,10 @@ export async function runCli(
       [...userArgs]
     );
   } catch (error) {
-    if (error instanceof OwnerWriteRefusedError) {
+    if (
+      error instanceof OwnerWriteRefusedError ||
+      error instanceof UpdateStartingError
+    ) {
       console.error(error.message);
       return 2;
     }

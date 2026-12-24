@@ -15,8 +15,8 @@ import Wire
         ```life:items
         ["life:card/a", "life:card/b"]
         ```
-          ~~~life:table extra
-          {"columns":["Who","€"],"from":"life:x","rows":[["Tomas",240],["Nora",12.5]],"total":252.5}
+          ~~~life:question extra
+          {"answers":["Tomas","Nora"],"recommended":"Nora"}
           ~~~
         ```life:unknown
         {}
@@ -31,7 +31,9 @@ import Wire
         parts == [
             .markdown("You owe two."), .block(.items(["card/a", "card/b"])),
             .block(
-                .table(.init(columns: ["Who", "€"], rows: [["Tomas", "240"], ["Nora", "12.5"]], total: "252.5"))),
+                .questions([
+                    .init(answers: [.init(answer: "Tomas"), .init(answer: "Nora")], recommended: "Nora", isPlain: true)
+                ])),
             .markdown("Done."),
         ])
 }
@@ -118,6 +120,128 @@ private func holdReply(_ life: FakeLife) -> (hasStarted: () -> Bool, release: ()
     await warm.value
 }
 
+private let fieldAtRest = ComposerRest(text: "", isFocused: false, isDictating: false, hasAttachments: false)
+
+/// A thread in front with Life in reach, whose every opening Life answers `spoke`.
+@MainActor private func threadInFront(_ life: FakeLife, spoke: Bool = true) -> LifeThread {
+    life.asked = { _ in #"{"done":true,"spoke":\#(spoke)}"# }
+    let thread = LifeThread(api: life)
+    (thread.canReconnect, thread.isOnMainThread) = (true, true)
+    return thread
+}
+
+@MainActor @Test func openingTheAppReadsTheThreadAgainOnlyWhenLifeSpoke() async throws {
+    let life = FakeLife()
+    let thread = threadInFront(life)
+    let reads = Mutex(0)
+    thread.refreshConversation = { reads.withLock { $0 += 1 } }
+    await thread.opened(field: fieldAtRest)
+    #expect(life.askedRequests.withLock { $0 } == [.opened])
+    #expect(reads.withLock { $0 } == 1 && thread.entries.isEmpty)
+    // The view does the jump and clears it.
+    thread.scroll = ThreadScroll()
+    life.asked = { _ in #"{"done":true,"spoke":false}"# }
+    thread.wentToBackground()
+    await thread.opened(field: fieldAtRest)
+    life.asked = { _ in throw MCPError.offline }
+    thread.wentToBackground()
+    await thread.opened(field: fieldAtRest)
+    #expect(life.askedRequests.withLock { $0.count } == 3)
+    #expect(reads.withLock { $0 } == 1 && thread.entries.isEmpty)
+}
+
+/// His last ask is pinned at the top: Life's first message still shows. The thread moves with the message, never before
+/// it, and stays where it is when Life has nothing to say or the read fails.
+@MainActor @Test func lifeSpeakingFirstTakesThePinnedAskOffTheTopOnce() async throws {
+    for (spoke, isRead) in [(true, true), (true, false), (false, true)] {
+        let life = FakeLife()
+        let thread = threadInFront(life, spoke: spoke)
+        thread.keepsBottomOnGrowth = false
+        thread.adopt([try wireEntry(1, words: "Plan my week", answer: "Done.")])
+        let message = try wireEntry(2, words: "", answer: "Your train leaves at six.")
+        var jumpBeforeTheMessage: ThreadScroll.Jump?
+        thread.refreshConversation = {
+            jumpBeforeTheMessage = thread.scroll.jump
+            if isRead { thread.adopt([message]) }
+        }
+        await thread.opened(field: fieldAtRest)
+        #expect(jumpBeforeTheMessage == nil)
+        #expect(thread.scroll.jump?.target == (spoke && isRead ? .firstMessage : nil))
+        // A later read is no first message.
+        thread.scroll = ThreadScroll()
+        thread.adopt([try wireEntry(3, words: "", answer: "Late.")])
+        #expect(thread.scroll.jump == nil)
+    }
+}
+
+@MainActor @Test func lifeSpeakingFirstLeavesAThreadThatMovedMeanwhile() async throws {
+    let moves: [@MainActor @Sendable (LifeThread) -> Void] = [
+        { $0.isAtBottom = false },
+        { $0.scroll.dragged() },
+        { $0.ask("Is it Friday?", screen: MainSessionScreen()) },
+        {
+            // A notification's jump, over before the message is read.
+            $0.scroll.go(.entry(UUID()))
+            if let token = $0.scroll.jump?.token { $0.scroll.clear(token) }
+        },
+    ]
+    for move in moves {
+        let life = FakeLife()
+        let thread = threadInFront(life)
+        let message = try wireEntry(2, words: "", answer: "Your train leaves at six.")
+        thread.refreshConversation = {
+            move(thread)
+            thread.adopt([message])
+        }
+        await thread.opened(field: fieldAtRest)
+        #expect(thread.scroll.jump?.target != .firstMessage)
+    }
+}
+
+@MainActor @Test func onlyALaunchOrAReturnFromTheBackgroundIsAnOpening() async throws {
+    let life = FakeLife()
+    let thread = threadInFront(life, spoke: false)
+    await thread.opened(field: fieldAtRest)
+    // Inactive and active again: Control Center, a system prompt, the app switcher.
+    await thread.opened(field: fieldAtRest)
+    #expect(life.askedRequests.withLock { $0.count } == 1)
+    thread.wentToBackground()
+    await thread.opened(field: fieldAtRest)
+    await thread.opened(field: fieldAtRest)
+    #expect(life.askedRequests.withLock { $0.count } == 2)
+}
+
+@MainActor @Test func anOpeningTellsNothingWhileHeIsDoingSomething() async throws {
+    let busyFields = [
+        ComposerRest(text: "Call", isFocused: false, isDictating: false, hasAttachments: false),
+        ComposerRest(text: "", isFocused: true, isDictating: false, hasAttachments: false),
+        ComposerRest(text: "", isFocused: false, isDictating: true, hasAttachments: false),
+        ComposerRest(text: "", isFocused: false, isDictating: false, hasAttachments: true),
+    ]
+    for field in busyFields {
+        let life = FakeLife()
+        await threadInFront(life).opened(field: field)
+        #expect(life.askedRequests.withLock { $0.isEmpty })
+    }
+    let busyThreads: [@MainActor (LifeThread) -> Void] = [
+        { $0.isOnMainThread = false },
+        { $0.isAtBottom = false },
+        { $0.scroll.go(.entry(UUID())) },
+    ]
+    for become in busyThreads {
+        let life = FakeLife()
+        let thread = threadInFront(life)
+        become(thread)
+        await thread.opened(field: fieldAtRest)
+        #expect(life.askedRequests.withLock { $0.isEmpty })
+        // The opening is used: nothing is told later in the same visit.
+        (thread.isOnMainThread, thread.isAtBottom) = (true, true)
+        thread.scroll = ThreadScroll()
+        await thread.opened(field: fieldAtRest)
+        #expect(life.askedRequests.withLock { $0.isEmpty })
+    }
+}
+
 @MainActor @Test func anAskGetsItsAnswerAndAnOfflineOneWaits() async throws {
     let life = FakeLife()
     life.asked = { progress in
@@ -137,6 +261,40 @@ private func holdReply(_ life: FakeLife) -> (hasStarted: () -> Bool, release: ()
     try await until { thread.entries.last?.phase == .waiting }
     #expect(thread.entries.last?.phase == .waiting)
     #expect(life.askedKeys.withLock { $0.count } == 2)
+}
+
+/// Stop on a draft still waiting for his computer: Life coming back never writes it.
+@MainActor @Test func anAskDroppedWhileItWaitsIsNeverSent() async throws {
+    let life = FakeLife()
+    life.asked = { _ in throw MCPError.offline }
+    let thread = LifeThread(api: life)
+    let id = try #require(thread.ask("Draft a reply", screen: MainSessionScreen()))
+    try await until { thread.entries.last?.phase == .waiting }
+    thread.drop(waiting: id)
+    #expect(thread.entries.last?.phase == .stopped)
+    await thread.sendWaiting(screen: MainSessionScreen())
+    #expect(life.askedKeys.withLock { $0.count } == 1)
+}
+
+@MainActor @Test func aReplyNamesItsAnswerAndLeavesHisWordsAlone() async throws {
+    let life = FakeLife()
+    life.asked = { _ in #"{"kind":"reply","entry":4,"text":"Friday works.","refs":[],"acts":[]}"# }
+    let thread = LifeThread(api: life)
+    let plain = MainSessionScreen(tab: "thread")
+    #expect(thread.replying(on: plain) == plain)
+    thread.ask("Does Friday work?", screen: plain)
+    try await until { thread.entries.first?.phase == .answered }
+    let answered = try #require(thread.entries.first)
+    thread.replyTarget = .init(entry: answered, quote: "Friday works.")
+    thread.ask("Book it", screen: thread.replying(on: plain))
+    try await until { life.askedRequests.withLock { $0.count } == 2 }
+    let sent = try #require(life.askedRequests.withLock { $0.last })
+    #expect(sent.words == "Book it" && sent.screen?.tab == "thread")
+    #expect(sent.screen?.title == "Reply to #4 · Ask: Does Friday work? · Life: Friday works.")
+    #expect(ThreadNotification.replyTitle(entry: 4, words: "Friday?", result: " \n") == "Reply to #4 · Ask: Friday?")
+    // Another Life never gets a reply to this one's answer.
+    thread.startOver()
+    #expect(thread.replyTarget == nil)
 }
 
 /// Each answer to his ask begins once (its haptic), however many words, tools or parts it has, and whole or streamed;
@@ -349,7 +507,7 @@ private func holdReply(_ life: FakeLife) -> (hasStarted: () -> Bool, release: ()
     var setup = Onboarding()
     setup.begin()
     let screen = Onboarding.screen(
-        MainSessionScreen(tab: "thread"), asking: setup.next(known: []), isOpeningShown: true)
+        MainSessionScreen(tab: "thread"), asking: setup.next(known: []), isQuestionShown: true)
     if resumed.ask("I run a shop", screen: screen) != nil, screen.tab == Onboarding.setupInterviewTab {
         setup.answer(.setupInterview, isLeft: false)
     }
@@ -469,10 +627,11 @@ private let replyText = #"{"kind":"reply","entry":4,"text":"Done.","refs":[],"ac
 }
 
 func wireEntry(
-    _ id: Int, words: String, answer: String? = nil, error: String? = nil, at: Date = Date()
+    _ id: Int, words: String, answer: String? = nil, error: String? = nil, at: Date = Date(),
+    handed: [[String: Any]] = []
 ) throws -> ThreadWireEntry {
     var fields: [String: Any] = [
-        "id": id, "at": ISO8601DateFormatter().string(from: at), "words": words, "handed": [], "reactions": [],
+        "id": id, "at": ISO8601DateFormatter().string(from: at), "words": words, "handed": handed, "reactions": [],
         "refs": [],
     ]
     fields["answer"] = answer
@@ -565,12 +724,12 @@ func wireEntry(
     #expect(thread.entries[0].phase == .answered)
     #expect(life.askedRequests.withLock { $0.last?.screen?.tab } == Onboarding.setupInterviewTab)
     life.asked = { _ in throw MCPError.offline }
-    thread.ask("And this one?", screen: MainSessionScreen(open: "matter:mat_a", tab: "inbox"))
+    thread.ask("And this one?", screen: MainSessionScreen(open: "matter:mat_a", tab: "messaging"))
     try await until { thread.entries.last?.phase == .waiting }
     life.asked = { _ in replyText }
     await thread.sendWaiting(screen: MainSessionScreen(tab: "thread"))
     let late = try #require(life.askedRequests.withLock { $0.last })
-    #expect(late.screen == MainSessionScreen(open: "matter:mat_a", tab: "inbox"))
+    #expect(late.screen == MainSessionScreen(open: "matter:mat_a", tab: "messaging"))
     #expect(late.wroteAt == thread.entries.last?.at.formatted(.iso8601))
 }
 
@@ -974,7 +1133,7 @@ func wireEntry(
 
     // Replace the cached value with an empty sentinel for the same key to prove an identical call hits the cache.
     let sentinel = ThreadTimeline(entries: [], lateReplies: { _ in [] }, calendar: calendar)
-    thread.timelineCache = (calendar, hidden, sentinel)
+    thread.timelineCache = (calendar, hidden, [], sentinel)
     let cached = thread.timeline(calendar: calendar, hiding: hidden)
     #expect(cached.lines.isEmpty && cached.latest == nil)
 
@@ -989,7 +1148,7 @@ func wireEntry(
     #expect(restored.latest == secondID)
 
     // Adopting a new entry invalidates the cache even for the same `hiddenIDs`.
-    thread.timelineCache = (calendar, hidden, sentinel)
+    thread.timelineCache = (calendar, hidden, [], sentinel)
     let thirdAt = Date(timeIntervalSince1970: 1_700_000_120)
     thread.adopt([try wireEntry(3, words: "Third", answer: "Three.", at: thirdAt)])
     let thirdID = try #require(thread.entries.first { $0.entry == 3 }?.id)

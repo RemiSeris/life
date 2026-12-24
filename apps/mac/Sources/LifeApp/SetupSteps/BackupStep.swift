@@ -4,24 +4,56 @@ import LifeAppWire
 import LifeWire
 import SwiftUI
 
-/// Step 8, the copy: the cloud folder it goes to, then the recovery key shown once and never again.
+/// Step 8, the copy: the cloud folder it goes to, then the recovery key, shown until he says he saved it.
 struct BackupStep: View {
     let setup: Setup
 
     var body: some View {
         if let key = setup.backupKey {
             saved(key)
+        } else if setup.isKeyUnread {
+            unread
+        } else if let repository = setup.backupRepository, !setup.startingBackup, !setup.isBackupInFlight {
+            kept(in: repository)
         } else {
             choice
+        }
+    }
+
+    /// A key he hasn't saved is on its way, or can't be read yet: no answer says it is done.
+    private var unread: some View {
+        SetupPage(setup: setup, answer: nil, act: {}) {
+            Part(at: 0) { Question("Your recovery key") }
+            Part(at: 1) { Lead("It opens your backup if this Mac is lost. Life shows it until you say you saved it.") }
+            Part(at: 2) {
+                HStack {
+                    Spinner()
+                    if setup.isKeyReadFailed { Sentence("Life couldn’t show your recovery key. Trying again…") }
+                }
+            }
+        }
+    }
+
+    /// Opened again once a backup is set: there is nothing to choose, and a second key would open nothing.
+    private func kept(in repository: String) -> some View {
+        SetupPage(setup: setup, answer: "Continue", act: { setup.advance() }) {
+            Part(at: 0) { Question("Life already keeps a copy") }
+            Part(at: 1) { Lead("Every night, encrypted, so your memory stays safe if this Mac is lost.") }
+            if !setup.hasBackup {
+                Part(at: 2) {
+                    Text("Life can’t open it right now. Check that \(repository) is still there.")
+                        .font(Brand.sans(Brand.TextSize.line)).foregroundStyle(Brand.flag)
+                }
+            }
         }
     }
 
     /// Where the copy goes: the cloud folders this Mac already has, and what macOS may ask on the first night.
     private var choice: some View {
         SetupPage(
-            setup: setup, answer: setup.startingBackup ? "Setting up backup…" : setup.backupAnswer,
-            isAnswerOn: !setup.startingBackup && (setup.folders.isEmpty || !setup.checkingFolders),
-            act: { Task { await setup.submitBackup() } }
+            setup: setup, answer: setup.startingBackup ? "Setting up backup…" : "Back up here",
+            isAnswerOn: setup.canStartBackup,
+            act: { Task { await setup.startBackup() } }
         ) {
             Part(at: 0) { Question("Where should Life keep a copy?") }
             Part(at: 1) { Lead("Every night, encrypted, so your memory stays safe if this Mac is lost.") }
@@ -59,8 +91,8 @@ struct BackupStep: View {
                         }
                     }
                 }
-                Part(at: 4) {
-                    if setup.startingBackup {
+                if setup.startingBackup {
+                    Part(at: 4) {
                         HStack(spacing: Brand.Spacing.row) {
                             Spinner()
                             Text("Creating encrypted backup…")
@@ -69,17 +101,16 @@ struct BackupStep: View {
                             Spacer(minLength: Brand.Size.none)
                             Chip(words: "Stop waiting", small: true) { setup.cancelBackup() }
                         }
-                    } else if setup.isBackupInFlight {
+                    }
+                } else if setup.isBackupInFlight {
+                    Part(at: 4) {
                         HStack(spacing: Brand.Spacing.row) {
                             Text("Backup setup is still running in the background.")
                                 .font(Brand.sans(Brand.TextSize.line))
                                 .foregroundStyle(Brand.muted)
                             Spacer(minLength: Brand.Size.none)
                             Chip(words: "View progress", small: true) { Task { await setup.startBackup() } }
-                            QuietChip(words: "Skip for now") { setup.advance() }
                         }
-                    } else {
-                        Chip(words: "Skip for now") { setup.advance() }
                     }
                 }
                 Part(at: 5) { PrivacyLine("Only a locked copy goes there. Its key stays with you.") }
@@ -104,11 +135,11 @@ struct BackupStep: View {
         }
     }
 
-    /// The key, once: what he copies, and the one sentence saying nobody else can open the copy.
+    /// The key: what he copies, and the one sentence saying nobody else can open the copy.
     private func saved(_ key: String) -> some View {
-        SetupPage(setup: setup, answer: "I saved it", act: { setup.savedKey() }) {
+        SetupPage(setup: setup, answer: "I saved it", act: { Task { await setup.savedKey() } }) {
             Part(at: 0) { Question("Keep this key somewhere safe") }
-            Part(at: 1) { Lead("It opens your backup if this Mac is lost. It is shown only now.") }
+            Part(at: 1) { Lead("It opens your backup if this Mac is lost. Life shows it until you say you saved it.") }
             Part(at: 2) { KeyBlock(key: key) }
             Part(at: 3) {
                 HStack {
@@ -120,12 +151,15 @@ struct BackupStep: View {
             Part(at: 4) {
                 PrivacyLine("Without this key nobody can read the copy: not \(setup.provider), not Life’s developer.")
             }
+            if let why = setup.backupWhy {
+                Part(at: 5) { Text(why).font(Brand.sans(Brand.TextSize.line)).foregroundStyle(Brand.flag) }
+            }
         }
     }
 
     /// The cloud's own name, for the two sentences that name it.
     private var name: String {
-        setup.folder?.name ?? "this folder"
+        setup.folder?.name ?? "the folder you pick"
     }
 
 }

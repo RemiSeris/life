@@ -3,10 +3,13 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
+import type { Server } from "bun";
+
 import { isOn, off } from "../../core/outputs";
 import { LIFE_CODE_DIR } from "../../core/paths";
 import { isOwnLife } from "../../core/platform";
 import { settings } from "../../core/settings";
+import { hostPlatformFor } from "../platform/host-platform";
 
 /** What the pairing link carries for the Mac link. */
 export interface MacLinkAddress {
@@ -29,6 +32,16 @@ export const HEADERS = {
   "x-content-type-options": "nosniff",
 };
 
+const isBunServer = (env: unknown): env is Pick<Server<unknown>, "timeout"> =>
+  typeof env === "object" && env !== null && "timeout" in env;
+
+/** Turns off Bun's idle limit for this request alone, one that streams for as long as it lasts (none on a test's own request). */
+export function liftIdleLimit(c: { env: unknown; req: { raw: Request } }) {
+  if (isBunServer(c.env)) {
+    c.env.timeout(c.req.raw, 0);
+  }
+}
+
 export const text = (
   body: string,
   status: number,
@@ -36,7 +49,7 @@ export const text = (
 ) => new Response(body, { headers: { ...HEADERS, ...headers }, status });
 
 const DIGITS = /^\d+$/;
-/** Life's own public port: the one its tunnel forwards to (`tailscale.ts`). */
+/** Life's own public port: the one a tunnel forwards to. */
 export const OWN_PORT = 46_200;
 /** `LIFE_PORT` as a port with room for the four after it; unset, Life's own. A second Life only: never with his own data. */
 export function portOf(set = process.env.LIFE_PORT, isOwn = isOwnLife()) {
@@ -92,6 +105,18 @@ export function isLoopbackOrigin(origin: string): boolean {
 }
 
 /**
+ * Where an assistant (Claude, ChatGPT, any MCP client) adds Life: the connector's `/mcp` on the address a tunnel or the
+ * web address gave it. None while the connector is off or only this Mac reaches it (its loopback origin).
+ */
+export function connectorAddressOf(origin: string | undefined): {
+  connectorAddress?: string;
+} {
+  return origin !== undefined && origin !== "" && !isLoopbackOrigin(origin)
+    ? { connectorAddress: `${origin}/mcp` }
+    : {};
+}
+
+/**
  * Why `origin` cannot be advertised in a phone pairing QR on this host, or null when ready.
  * Without a native link, the phone reaches Life directly over HTTPS and cannot reach loopback.
  */
@@ -102,7 +127,7 @@ export function phonePairProblemOf(
   if (!origin) {
     return "Life's connector is off. Turn it on before pairing your phone.";
   }
-  if (!windows) {
+  if (!hostPlatformFor(windows).phoneNeedsReachableAddress) {
     return null;
   }
   const url = URL.parse(origin);
@@ -154,3 +179,7 @@ export const WEB_PORT = PUBLIC_PORT + 3;
 export const EMBEDDED_T3_PORT = PUBLIC_PORT + 4;
 /** The agent tool server's one other path: the connector hands it his words to the main session (Ask Life), by the local key. */
 export const MAIN_SESSION_PATH = "/main-session";
+/** The agent tool server's path of his provider setup on the embedded T3 (`provider-setup-call.ts`), by the local key. */
+export const PROVIDER_SETUP_PATH = "/t3-providers";
+/** The path on the agent tool server where his own T3 app's pairing credential is issued, by the local key. */
+export const T3_OWNER_PAIRING_PATH = "/t3-pair";

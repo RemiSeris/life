@@ -38,11 +38,8 @@ export const COMPILE_FLAGS = [
   "--no-compile-autoload-dotenv",
   "--no-compile-autoload-bunfig",
 ];
-/** Life's own bundles the helper runs as separate processes: the send guard's hook and the embedded T3's tool bridge. */
-export const BUNDLES = [
-  "agent-service/runtimes/send-guard-hook",
-  "agent-service/runtimes/t3/t3-tool-shim",
-];
+/** Life's own bundles the helper runs as separate processes: the send guard's hook. */
+export const BUNDLES = ["agent-service/runtimes/send-guard-hook"];
 
 /**
  * The files `LIFE_CODE_DIR` holds, into `resources`: the bundle above (built for bun), prompts, assets and skills.
@@ -78,7 +75,8 @@ const SRC = join(ROOT, "apps", "server", "src");
  */
 export const buildHelper = async (
   binaryOut: string,
-  resourcesOut: string
+  resourcesOut: string,
+  version: string
 ): Promise<void> => {
   await mkdir(dirname(binaryOut), { recursive: true });
   await Promise.all([
@@ -88,6 +86,9 @@ export const buildHelper = async (
         "build",
         ...COMPILE_FLAGS,
         ...REPORTING_FLAGS,
+        // How the helper tells an update's new version from the one it replaced (`startup-admission.ts`).
+        "--define",
+        `process.env.LIFE_VERSION=${JSON.stringify(version)}`,
         join(SRC, "agent-service", "life-entry.ts"),
         join(SRC, "host", "search", "search-worker.ts"),
         "--outfile",
@@ -108,6 +109,10 @@ if (import.meta.main) {
   });
   const resources = join(out, "resources");
   await rm(out, { force: true, recursive: true });
-  await buildHelper(join(out, "life"), resources);
+  await buildHelper(
+    join(out, "life"),
+    resources,
+    process.env.LIFE_VERSION ?? "0.1.0"
+  );
   console.log(`helper: ${join(out, "life")}, resources: ${resources}`);
 }

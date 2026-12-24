@@ -1,13 +1,15 @@
 import type { Database } from "bun:sqlite";
 
 import { CALL_ENDED, MESSAGE_RECEIVED } from "../events/events";
+import { refKeyOf } from "../memory/corrections/deletions";
 import type { StandingAgent } from "../memory/matters/held-matters";
 import { readMergedInto } from "../memory/matters/matter-index-reads";
-import { agentForMatterOf } from "../memory/matters/matter-list";
+import { agentForMatterOf } from "../memory/needs-owner/matter-list";
 import type { People } from "../memory/people/read-people";
 import type { AgentRow, TurnRow } from "./agent-service-read";
 import {
   AGENT_SERVICE_RUN,
+  eventRefOf,
   handedCountOf,
   openAssignmentsOf,
   standingAgents,
@@ -79,20 +81,6 @@ export const newestChatEventPayloadsOf = (
     )
     .all(id, limit);
 
-/** The cards sent back to assignments `ids` (their `name` events' `payload.id`), each with the assignment that heard it (`event_by_assignment_name`). */
-export const sentBackCardIdsOf = (
-  db: Database,
-  ids: readonly string[],
-  name: string
-): { assignment: string; id: string }[] =>
-  ids.length === 0
-    ? []
-    : db
-        .query<{ assignment: string; id: string }, [string, string]>(
-          "select assignment_id as assignment, json_extract(payload, '$.id') as id from event where assignment_id in (select value from json_each(?1)) and name = ?2"
-        )
-        .all(JSON.stringify([...new Set(ids)]), name);
-
 /** How many of assignment `id`'s events were dropped since `since`. */
 export const droppedEventsSince = (db: Database, id: string, since: string) =>
   db
@@ -112,6 +100,25 @@ export const agentHasEventId = (
       "select 1 as ok from event e join assignment s on s.id = e.assignment_id where s.agent_id = ? and s.closed_at is null and e.event_id = ? limit 1"
     )
     .get(agentId, eventId) !== null;
+
+/**
+ * Whether a turn of assignment `assignment` took in a wake of its matter on the message or turn `ref`, as its watch hears
+ * one first: consumed, or handed to the turn still open. A wake only queued proves nothing: it may be refused or hidden.
+ */
+export const isSourceToldTo = (
+  db: Database,
+  assignment: string,
+  ref: string
+): boolean =>
+  db
+    .query<{ ok: number }, [string, string, string]>(
+      `select 1 as ok from event e where e.assignment_id = ? and e.name = 'matter.woke' and json_extract(e.payload, '$.source.sourceRef') in (?, ?)
+       and (e.consumed_at is not null or exists (
+         select 1 from turn t join turn_input i on i.turn_id = t.id
+         where t.assignment_id = e.assignment_id and t.ended_at is null and i.source = 'event' and i.ref = ${eventRefOf("e")}
+       )) limit 1`
+    )
+    .get(assignment, ref, refKeyOf(ref)) !== null;
 
 /** How many of agent `id`'s last turns failed in a row (3 at most: `agentHealthOf`'s broken). */
 export const failedInARowOf = (db: Database, id: string) => {
@@ -148,15 +155,15 @@ export const waitingSinceOf = (db: Database, id: string): string | null => {
   return oldest?.iso ?? null;
 };
 
-/** How the agent's session opened (the rules then in effect, if recorded, and when), while it has not ended. */
+/** When the agent's session opened, while it has not ended. */
 export const sessionOpeningOf = (
   db: Database,
   agent: string,
   session: string
-): { rulesDigest: string | null; startedAt: string } | undefined =>
+): { startedAt: string } | undefined =>
   db
-    .query<{ rulesDigest: string | null; startedAt: string }, [string, string]>(
-      "select rules_digest as rulesDigest, started_at as startedAt from session where agent_id = ? and ref = ? and ended_at is null"
+    .query<{ startedAt: string }, [string, string]>(
+      "select started_at as startedAt from session where agent_id = ? and ref = ? and ended_at is null"
     )
     .get(agent, session) ?? undefined;
 

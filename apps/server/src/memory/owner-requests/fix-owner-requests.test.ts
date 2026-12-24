@@ -1,28 +1,11 @@
 import { expect, test } from "bun:test";
-import {
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { join } from "node:path";
 
-import { readSettings, setSettings } from "../../core/settings";
-import { BRIDGES } from "../../sources/matrix/matrix-homeserver";
 import { expectWire } from "../../test-data/connector/wire-fixture";
 import { inputs } from "../../test-data/owner-requests-test-inputs";
 import { desktopSurfaceOf } from "../asks/computer-handoff";
-import { answerRequestForOwner } from "./answer-owner-request";
-import {
-  fixesNow,
-  fixesOf,
-  forgetSignIn,
-  recordSignIns,
-  signInsOf,
-  withPins,
-} from "./fix-owner-requests";
-import { requestsForOwnerOf } from "./owner-request-model";
+import { answerRequestForOwner } from "../needs-owner/answer-owner-request";
+import { requestsForOwnerOf } from "../needs-owner/owner-request-model";
+import { fixesOf } from "./fix-owner-requests";
 
 const budget = (spent: number, projected: number) => ({
   isPassed: spent >= 50,
@@ -40,12 +23,12 @@ test("WhatsApp sign-in restores incoming messages and sending", () => {
     );
     expect(card).toMatchObject({
       title:
-        state === "signed-out" ? "Sign WhatsApp back in" : "Connect WhatsApp",
+        state === "signed-out" ? "WhatsApp is signed out" : "Connect WhatsApp",
       ref:
         state === "signed-out"
           ? "fix:signed-out/whatsapp"
           : "fix:not-linked/whatsapp",
-      options: ["later"],
+      options: state === "signed-out" ? [] : ["later"],
     });
   }
 });
@@ -57,17 +40,33 @@ test("the fix list: a bridge to sign in (signed out, or never linked) opens on t
   ];
   expect(fixesOf(signIns, undefined, "2026-11")).toMatchObject([
     {
-      context: "LINE signed Life out. Sign back in to receive new messages.",
-      options: ["later"],
-      question: "Sign LINE back in?",
+      context: "Sign in again to receive new messages.",
+      options: [],
+      question: "Its messages don’t reach Life.",
       ref: "fix:signed-out/line",
-      title: "Sign LINE back in",
+      title: "LINE is signed out",
     },
     {
       options: ["later"],
       question: "Connect Telegram?",
       ref: "fix:not-linked/telegram",
     },
+  ]);
+  // One notification stands for several signed-out networks: each one's words name the others.
+  expect(
+    fixesOf(
+      ["LINE", "WhatsApp", "Instagram"].map((label) => ({
+        label,
+        name: label.toLowerCase(),
+        state: "signed-out",
+      })),
+      undefined,
+      "2026-11"
+    ).map((f) => f.question)
+  ).toEqual([
+    "Its messages don’t reach Life. WhatsApp and Instagram are signed out too.",
+    "Its messages don’t reach Life. LINE and Instagram are signed out too.",
+    "Its messages don’t reach Life. LINE and WhatsApp are signed out too.",
   ]);
   expect(fixesOf([], budget(20, 60), "2026-11")).toMatchObject([
     {
@@ -88,9 +87,8 @@ test("a messaging sign-in fix card leaves sign-in to the phone and rejects unkno
     "2026-11"
   );
   const [card] = requestsForOwnerOf({ ...inputs([]), fixes });
-  expect(card?.options.map((o) => [o.id, o.label, o.role])).toEqual([
-    ["later", "Later", "later"],
-  ]);
+  // Broken setup takes no answer: only its fix takes it away.
+  expect(card?.options).toEqual([]);
   if (!card) {
     throw new Error("no sign-in card");
   }
@@ -101,25 +99,6 @@ test("a messaging sign-in fix card leaves sign-in to the phone and rejects unkno
       "connector"
     )
   ).rejects.toThrow("Not done");
-});
-
-test("a failed bridge read is never a change: it keeps the network's last good sign-in, and a read sees it gone only from the bridge's own word", () => {
-  const signedOut = {
-    label: "LINE",
-    name: "line",
-    state: "signed-out" as const,
-  };
-  const read = (logins?: { state?: { state_event?: string } }[]) => [
-    { label: "LINE", logins, name: "line" },
-  ];
-  expect(signInsOf([signedOut], read(undefined))).toEqual([signedOut]);
-  expect(signInsOf([], read(undefined))).toEqual([]);
-  expect(
-    signInsOf([signedOut], read([{ state: { state_event: "CONNECTED" } }]))
-  ).toEqual([]);
-  expect(signInsOf([], read([]))).toEqual([
-    { label: "LINE", name: "line", state: "never-linked" },
-  ]);
 });
 
 test("a sign-in Life started itself puts its PIN on the card, under the same ref", () => {
@@ -143,82 +122,6 @@ test("a sign-in Life started itself puts its PIN on the card, under the same ref
   expect(notLinked?.context).toBe(
     "Life can read your Instagram messages and draft replies. You decide what to send."
   );
-});
-
-test("a PIN the watcher got shows at once, before the bridges' read sees LINE signed out", () => {
-  const started = join(BRIDGES, "sign-back-in.json");
-  mkdirSync(BRIDGES, { recursive: true });
-  writeFileSync(
-    started,
-    JSON.stringify({
-      line: { pin: "111222", pinUntil: Date.now() + 60_000, retryAt: 0 },
-    })
-  );
-  try {
-    expect(withPins([])).toEqual([
-      { label: "LINE", name: "line", pin: "111222", state: "signed-out" },
-    ]);
-  } finally {
-    rmSync(started, { force: true });
-  }
-});
-
-test("turning off WhatsApp immediately hides an existing sign-in request", () => {
-  const { sources } = readSettings();
-  const stored = join(BRIDGES, "sign-ins.json");
-  mkdirSync(BRIDGES, { recursive: true });
-  writeFileSync(
-    stored,
-    JSON.stringify([
-      { label: "WhatsApp", name: "whatsapp", state: "signed-out" },
-    ])
-  );
-  const shown = () =>
-    fixesNow(undefined, "2026-12-04").some(
-      (f) => f.ref === "fix:signed-out/whatsapp"
-    );
-  try {
-    setSettings({ sources: ["whatsapp"] });
-    expect(shown()).toBe(true);
-    setSettings({ sources: sources.filter((s) => s !== "whatsapp") });
-    expect(shown()).toBe(false);
-  } finally {
-    setSettings({ sources });
-    rmSync(stored, { force: true });
-  }
-});
-
-test("the last good sign-in survives a restart: a failed first read keeps the stored one, and every process reads only that", async () => {
-  // Regression (case sign-in-lost-on-restart): the sign-ins lived in one process's memory, so a restart's failed first read hid a needed card.
-  const config = join(BRIDGES, "line", "config.yaml");
-  const kept = existsSync(config) ? readFileSync(config, "utf-8") : undefined;
-  const stored = join(BRIDGES, "sign-ins.json");
-  mkdirSync(join(BRIDGES, "line"), { recursive: true });
-  // A bridge that doesn't answer: nothing listens on port 9.
-  writeFileSync(
-    config,
-    "appservice:\n  port: 9\nprovisioning:\n  shared_secret: s3cret\n"
-  );
-  writeFileSync(
-    stored,
-    JSON.stringify([{ label: "LINE", name: "line", state: "signed-out" }])
-  );
-  try {
-    await recordSignIns();
-    expect(fixesNow(undefined, "2026-12-04").map((f) => f.ref)).toEqual([
-      "fix:signed-out/line",
-    ]);
-    // He linked it: its card leaves at once, before the watcher's next read.
-    forgetSignIn("line");
-    expect(fixesNow(undefined, "2026-12-04")).toEqual([]);
-  } finally {
-    rmSync(stored, { force: true });
-    if (kept === undefined) {
-      rmSync(config, { force: true });
-    } else {
-      writeFileSync(config, kept);
-    }
-  }
 });
 
 // 5-8 Dec 2026: the voice server took every card's push and sent none (no phone token), and nothing told him.
@@ -440,7 +343,7 @@ test("fix-wire-fixture: fix cards emit desktopSurface from desktopSurfaceOf on s
   const whatsapp = cards.find((c) => c.ref === "fix:signed-out/whatsapp");
   expect(messenger?.desktopSurface).toBeUndefined();
   expect(messenger?.doneSeenBy).toBeUndefined();
-  expect(messenger?.options.map((o) => o.role)).toEqual(["later"]);
+  expect(messenger?.options).toEqual([]);
   const permission = cards.find(
     (c) =>
       c.ref.startsWith("fix:messages-automation/") &&

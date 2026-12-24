@@ -9,18 +9,18 @@ on:
     paths:
       - apps/ios/**
       - apps/mac/**
-      - apps/voice-quiet/**
       - scripts/packaging/app.ts
       - scripts/gates/swift-*.ts
       - .github/workflows/portable.yml
   workflow_dispatch:
     inputs:
       group:
-        description: Check group to run (all, static, voice, application, apple, windows, mac-e2e)
+        description: Check group to run (all, linux = static + voice + application, static, voice, application, apple, windows, mac-e2e)
         default: all
         type: choice
         options:
           - all
+          - linux
           - static
           - voice
           - application
@@ -100,7 +100,7 @@ jobs:
             --github-output "$GITHUB_OUTPUT"
       - id: proof-voice-full
         name: Check full voice proof cache
-        if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.title == '' && inputs.filter == '' && !startsWith(github.ref, 'refs/heads/promote/'))) && steps.digests.outputs.voice_full_key != '' && (github.event_name != 'workflow_dispatch' || inputs.group == '' || inputs.group == 'all' || inputs.group == 'voice')
+        if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.title == '' && inputs.filter == '' && !startsWith(github.ref, 'refs/heads/promote/'))) && steps.digests.outputs.voice_full_key != '' && (github.event_name != 'workflow_dispatch' || inputs.group == '' || inputs.group == 'all' || inputs.group == 'voice' || inputs.group == 'linux')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build/hosted-proof/voice
@@ -108,7 +108,7 @@ jobs:
           lookup-only: true
       - id: proof-voice
         name: Check voice proof cache
-        if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.title == '' && inputs.filter == '' && !startsWith(github.ref, 'refs/heads/promote/'))) && steps.proof-voice-full.outputs.cache-hit != 'true' && steps.digests.outputs.voice_key != '' && (github.event_name != 'workflow_dispatch' || inputs.group == '' || inputs.group == 'all' || inputs.group == 'voice')
+        if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.title == '' && inputs.filter == '' && !startsWith(github.ref, 'refs/heads/promote/'))) && steps.proof-voice-full.outputs.cache-hit != 'true' && steps.digests.outputs.voice_key != '' && (github.event_name != 'workflow_dispatch' || inputs.group == '' || inputs.group == 'all' || inputs.group == 'voice' || inputs.group == 'linux')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build/hosted-proof/voice
@@ -116,7 +116,7 @@ jobs:
           lookup-only: true
       - id: proof-application-full
         name: Check full application proof cache
-        if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.title == '' && inputs.filter == '' && !startsWith(github.ref, 'refs/heads/promote/'))) && steps.digests.outputs.application_full_key != '' && (github.event_name != 'workflow_dispatch' || inputs.group == '' || inputs.group == 'all' || inputs.group == 'application')
+        if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.title == '' && inputs.filter == '' && !startsWith(github.ref, 'refs/heads/promote/'))) && steps.digests.outputs.application_full_key != '' && (github.event_name != 'workflow_dispatch' || inputs.group == '' || inputs.group == 'all' || inputs.group == 'application' || inputs.group == 'linux')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build/hosted-proof/application
@@ -124,7 +124,7 @@ jobs:
           lookup-only: true
       - id: proof-application
         name: Check application proof cache
-        if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.title == '' && inputs.filter == '' && !startsWith(github.ref, 'refs/heads/promote/'))) && steps.proof-application-full.outputs.cache-hit != 'true' && steps.digests.outputs.application_key != '' && (github.event_name != 'workflow_dispatch' || inputs.group == '' || inputs.group == 'all' || inputs.group == 'application')
+        if: (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.ref_type == 'branch' && inputs.title == '' && inputs.filter == '' && !startsWith(github.ref, 'refs/heads/promote/'))) && steps.proof-application-full.outputs.cache-hit != 'true' && steps.digests.outputs.application_key != '' && (github.event_name != 'workflow_dispatch' || inputs.group == '' || inputs.group == 'all' || inputs.group == 'application' || inputs.group == 'linux')
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .build/hosted-proof/application
@@ -168,7 +168,6 @@ jobs:
             --filter="$DISPATCH_FILTER" \
             --base="$RAW_BASE" \
             --head="$HEAD_SHA" \
-            --run-id="$GITHUB_RUN_ID" \
             --skip-groups="$SKIP_CSV" \
             --github-output "$GITHUB_OUTPUT"
 
@@ -231,12 +230,22 @@ jobs:
         with:
           path: ~/Library/Caches/Homebrew
           key: brew-app-prereqs-xcode-27-v1
+      # The restic Life ships (`core/pinned.ts`): Ubuntu's 0.16 never says a tagged snapshot's new id.
+      - name: Install Life's restic on Linux
+        if: runner.os == 'Linux' && (matrix.group == 'application' || matrix.group == 'voice')
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/restic.bz2" https://github.com/restic/restic/releases/download/v0.19.1/restic_0.19.1_linux_amd64.bz2
+          echo "f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c  $RUNNER_TEMP/restic.bz2" | sha256sum -c -
+          bunzip2 -c "$RUNNER_TEMP/restic.bz2" > "$RUNNER_TEMP/bin/restic"
+          chmod +x "$RUNNER_TEMP/bin/restic"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Install Linux application prerequisites
         if: runner.os == 'Linux' && matrix.group == 'application'
         run: |
-          if ! command -v zsh >/dev/null 2>&1 || ! command -v restic >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
+          if ! command -v zsh >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1 || ! command -v jq >/dev/null 2>&1; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq zsh restic ffmpeg jq openssl
+            sudo apt-get install -y -qq zsh ffmpeg jq openssl
           fi
           command -v zsh jq timeout restic ffmpeg openssl
           timeout 5 jq --version
@@ -302,7 +311,7 @@ jobs:
             ~/Library/Caches/life-spm
             .build/SourcePackages
             apps/mac/Frameworks
-          key: swift-deps-xcode-27.2-${{ hashFiles('apps/ios/Kit/Package.resolved', 'apps/ios/Life.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apps/ios/project.yml', 'apps/mac/Package.swift', 'apps/voice-quiet/Package.swift', 'scripts/packaging/app.ts') }}
+          key: swift-deps-xcode-27.2-${{ hashFiles('apps/ios/Kit/Package.resolved', 'apps/ios/Life.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apps/ios/project.yml', 'apps/mac/Package.swift', 'scripts/packaging/app.ts') }}
           restore-keys: |
             swift-deps-xcode-27.2-
       - name: Restore SwiftPM and Xcode builds
@@ -314,15 +323,14 @@ jobs:
             .build/life-wire
             .build/kit
             .build/life-mac
-            .build/voice-quiet
             .build/DerivedData
             .build/xcodegen-cache
             .build/swift-cache-mtimes.json
             apps/ios/Life.xcodeproj/project.pbxproj
             apps/ios/Life.xcodeproj/xcshareddata/xcschemes
-          key: swift-build-v2-xcode-27.2-${{ hashFiles('apps/ios/Kit/Package.resolved', 'apps/ios/Life.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apps/ios/project.yml', 'apps/mac/Package.swift', 'apps/voice-quiet/Package.swift') }}-${{ github.sha }}
+          key: swift-build-v2-xcode-27.2-${{ hashFiles('apps/ios/Kit/Package.resolved', 'apps/ios/Life.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apps/ios/project.yml', 'apps/mac/Package.swift') }}-${{ github.sha }}
           restore-keys: |
-            swift-build-v2-xcode-27.2-${{ hashFiles('apps/ios/Kit/Package.resolved', 'apps/ios/Life.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apps/ios/project.yml', 'apps/mac/Package.swift', 'apps/voice-quiet/Package.swift') }}-
+            swift-build-v2-xcode-27.2-${{ hashFiles('apps/ios/Kit/Package.resolved', 'apps/ios/Life.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apps/ios/project.yml', 'apps/mac/Package.swift') }}-
             swift-build-v2-xcode-27.2-
       - name: Restore cached Swift source mtimes
         if: matrix.group == 'apple'
@@ -342,7 +350,7 @@ jobs:
           fi
           git rev-parse HEAD "HEAD^{tree}"
           bun --version
-          EXTRA_ARGS=(--github-output "$GITHUB_OUTPUT")
+          EXTRA_ARGS=()
           if [[ -n "$TEST_FILTER" ]]; then
             EXTRA_ARGS+=(--filter "$TEST_FILTER")
           elif [[ -n "$SCOPE_BASE" ]]; then
@@ -357,31 +365,32 @@ jobs:
           if [[ -n "$COMPARE_BASE" ]]; then
             echo "checked $GROUP $(git rev-parse HEAD)"
           fi
-          if ! bun scripts/gates/hosted-check.ts "$GROUP" "${EXTRA_ARGS[@]}"; then
+          if ! bun scripts/gates/hosted-check.ts "$GROUP" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}; then
             if [[ "$GROUP" = apple ]]; then
               swift build --build-tests --package-path apps/ios/Kit --scratch-path .build/kit --cache-path "$HOME/Library/Caches/life-spm" || true
             fi
             exit 1
           fi
+      # Main may be red: what it compiled is saved even when a test fails, since the next build recompiles what is stale.
+      # Editing `path` starts an empty cache for every branch until main saves one.
       - id: prepare-swift-cache
         name: Prepare Swift build cache
-        if: "!cancelled() && github.job == 'check' && matrix.group == 'apple' && inputs.filter == '' && github.ref == 'refs/heads/main' && steps.swift-build-cache.outputs.cache-hit != 'true' && steps.run-checks.outputs.builds_ok == 'true'"
+        if: "!cancelled() && github.job == 'check' && matrix.group == 'apple' && inputs.filter == '' && github.ref == 'refs/heads/main' && steps.swift-build-cache.outputs.cache-hit != 'true' && steps.run-checks.outcome != 'skipped'"
         env:
-          SWIFT_BUILD_CACHE_KEY: swift-build-v2-xcode-27.2-${{ hashFiles('apps/ios/Kit/Package.resolved', 'apps/ios/Life.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apps/ios/project.yml', 'apps/mac/Package.swift', 'apps/voice-quiet/Package.swift') }}-${{ github.sha }}
+          SWIFT_BUILD_CACHE_KEY: swift-build-v2-xcode-27.2-${{ hashFiles('apps/ios/Kit/Package.resolved', 'apps/ios/Life.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apps/ios/project.yml', 'apps/mac/Package.swift') }}-${{ github.sha }}
         run: |
           rm -rf .build/DerivedData/Logs .build/DerivedData/SourcePackages
           bun scripts/gates/swift-cache-mtimes.ts save
           echo "cache_key=$SWIFT_BUILD_CACHE_KEY" >> "$GITHUB_OUTPUT"
       - id: save-swift-cache
         name: Save Swift build cache
-        if: "!cancelled() && github.job == 'check' && matrix.group == 'apple' && inputs.filter == '' && github.ref == 'refs/heads/main' && steps.swift-build-cache.outputs.cache-hit != 'true' && steps.run-checks.outputs.builds_ok == 'true' && steps.prepare-swift-cache.outcome == 'success'"
+        if: "!cancelled() && github.job == 'check' && matrix.group == 'apple' && inputs.filter == '' && github.ref == 'refs/heads/main' && steps.swift-build-cache.outputs.cache-hit != 'true' && steps.run-checks.outcome != 'skipped' && steps.prepare-swift-cache.outcome == 'success'"
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             .build/life-wire
             .build/kit
             .build/life-mac
-            .build/voice-quiet
             .build/DerivedData
             .build/xcodegen-cache
             .build/swift-cache-mtimes.json
@@ -401,6 +410,7 @@ jobs:
           key: ${{ matrix.proofKey }}
 
   # Only spend base-runner minutes on groups that actually failed on this attempt.
+  # Macs are scarce: a failed Mac group never takes a second one to compare with its base.
   failed:
     needs: [plan, check]
     if: failure() && needs.check.result == 'failure' && needs.plan.outputs.base != ''
@@ -420,7 +430,8 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" |
             jq -rc --argjson matrix "$MATRIX" '
               [.jobs[] | select(.conclusion == "failure") | .name] as $failed |
-              "matrix=" + ([$matrix[] | select(.label as $name | $failed | index($name))] | tojson)
+              "matrix=" + ([$matrix[] | select(.runner | test("^(xcode|macos)-") | not) |
+                select(.label as $name | $failed | index($name))] | tojson)
             ' >> "$GITHUB_OUTPUT"
 
   baseline:
@@ -432,9 +443,6 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.failed.outputs.matrix) }}
-    concurrency:
-      group: ${{ matrix.concurrencyGroup || format('unbounded-{0}-baseline-{1}', github.run_id, matrix.group) }}
-      queue: max
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     steps: *checks
@@ -463,7 +471,8 @@ jobs:
           cd "$RUNNER_TEMP"
           api="repos/$GITHUB_REPOSITORY/actions"
           gh api "$api/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > jobs.json
-          jq -r '.jobs[] | select(.conclusion == "failure" or (.name | startswith("Base / "))) | .id' jobs.json |
+          # A skipped base job is listed too, and has no log.
+          jq -r '.jobs[] | select(.conclusion == "failure" or (.conclusion != "skipped" and (.name | startswith("Base / ")))) | .id' jobs.json |
             while read -r job; do
               gh api --allow-escape-sequences "$api/jobs/$job/logs" > "$job.log" || { echo "::error::Failed to download job $job"; exit 1; }
               test -s "$job.log" || { echo "::error::Empty log for job $job"; exit 1; }
@@ -525,15 +534,15 @@ jobs:
     uses: ./.github/workflows/windows-codex.yml
 
   # Mac packaged onboarding & Codex trust proof: promotion, mac-e2e dispatch, and branch runs touching Mac packaging/onboarding.
-  # Shares the bounded mac-slot-promote / mac-slot-branch-* concurrency groups to stay within the 5-slot macOS runner cap.
+  # A promotion or main run waits in its Mac slot group; a branch takes the next free Mac.
   mac-packaged:
     name: Mac packaged onboarding & Codex proof
     needs: plan
     if: needs.plan.outputs.mac_packaged == 'true'
     concurrency:
-      group: ${{ needs.plan.outputs.mac_packaged_concurrency || 'mac-slot-branch-0' }}
+      group: ${{ needs.plan.outputs.mac_packaged_concurrency || format('unbounded-{0}-mac-packaged', github.run_id) }}
       queue: max
-    runs-on: macos-15
+    runs-on: macos-26
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       GOTOOLCHAIN: local
@@ -568,15 +577,18 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/Library/Caches/app.life.build
-          key: mac-app-build-cache-${{ hashFiles('scripts/packaging/app.ts', 'scripts/packaging/bundled-tools.ts', 'scripts/packaging/embedded-t3-build.ts', 'scripts/packaging/embedded-t3-pin.ts', 'scripts/packaging/helper.ts', 'bun.lock') }}
+          key: mac-app-build-cache-${{ hashFiles('scripts/packaging/app.ts', 'scripts/packaging/bundled-tools.ts', 'scripts/packaging/embedded-t3-build.ts', 'scripts/packaging/embedded-t3-pin.ts', 'scripts/packaging/helper.ts', 'apps/server/src/core/pinned.ts', 'bun.lock') }}
           restore-keys: |
             mac-app-build-cache-
       - name: Build unsigned Life.app
         run: bun scripts/packaging/app.ts "$RUNNER_TEMP/dist"
+      - name: Install the messaging homeserver with the developer tools hidden
+        timeout-minutes: 10
+        run: bun scripts/e2e/packaged-homeserver.ts "$RUNNER_TEMP/dist/Life.app"
       - name: Run genuine packaged onboarding under hostile clean-env
         run: bun scripts/e2e/packaged-onboarding.ts "$RUNNER_TEMP/dist/Life.app/Contents/Helpers/life" --code-dir "$RUNNER_TEMP/dist/Life.app/Contents/Resources/life"
       - name: Verify macOS Codex trust, isolation and signed-out checks
-        run: bun test --isolate apps/server/src/models/providers/codex-binary.test.ts apps/server/src/models/providers/codex-compat-verified-isolation.test.ts apps/server/src/models/providers/codex-readiness.test.ts
+        run: bun test --isolate apps/server/src/models/providers/codex/codex-binary.test.ts apps/server/src/models/providers/codex/codex-compat-verified-isolation.test.ts apps/server/src/models/providers/codex/codex-readiness.test.ts
 
   # No checkout or branch code in either writer. A lost start notice must not prevent the final report.
   pending:

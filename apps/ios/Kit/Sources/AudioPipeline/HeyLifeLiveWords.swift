@@ -11,16 +11,30 @@ import Timeline
 /// Retains up to `maxPreRollSeconds` (4 s) of recent timestamped live packets in RAM before asynchronous wake detection
 /// fires, excluding historical catch-up and unbounded timestamps. When an ask opens, it seeds once from packets
 /// intersecting `wake.start - wakePreRollSeconds` (0.5 s) onward, deduplicating concurrent or overlapping deliveries,
-/// and computes `from`..`to` from actual retained packet bounds (never rounding away overlap for Mac dictation
-/// exclusion). Trigger and ask audio stay retained for later verification and speech-end seeding until a newer ask or
+/// and computes `from`..`to` from actual retained packet bounds (never rounding away overlap with a quiet
+/// range). Trigger and ask audio stay retained for later verification and speech-end seeding until a newer ask or
 /// `reset()`.
 public final class HeyLifeLiveWords: Sendable {
-    /// What one hearing brought: his words so far, held (it may be his dictation to the Mac: try again with more), or
+    /// What one hearing brought: his words so far, held (the phone played a recording then: try again with more), or
     /// stop (Hey Life or transcription off, no speech service, a refusal: nothing more comes of this ask).
     public enum Heard: Equatable, Sendable {
-        case words(String)
+        /// `timed`: each of them, in seconds from the start of the audio heard.
+        case words(String, timed: [HeardWord] = [])
         case held
         case stop
+    }
+
+    /// One word and when it was said, in seconds from the start of the audio heard.
+    public struct HeardWord: Equatable, Sendable {
+        public let text: String
+        public let start: TimeInterval
+        public let end: TimeInterval
+
+        public init(text: String, start: TimeInterval, end: TimeInterval) {
+            self.text = text
+            self.start = start
+            self.end = end
+        }
     }
 
     public typealias Hear = @Sendable (_ ogg: Data, _ from: Date, _ to: Date, _ isContinuation: Bool) async -> Heard
@@ -29,14 +43,29 @@ public final class HeyLifeLiveWords: Sendable {
 
     /// One live preview result paired with the exact captured audio bounds of the snapshot that produced it.
     public struct Preview: Equatable, Sendable {
+        /// One of its words, and when it was said on the pendant's clock.
+        public struct Word: Equatable, Sendable {
+            public let text: String
+            public let start: Date
+            public let end: Date
+
+            public init(text: String, start: Date, end: Date) {
+                self.text = text
+                self.start = start
+                self.end = end
+            }
+        }
+
         public let ask: UUID
         public let words: String
+        public let timed: [Word]
         public let audioStart: Date
         public let audioEnd: Date
 
-        public init(ask: UUID, words: String, audioStart: Date, audioEnd: Date) {
+        public init(ask: UUID, words: String, timed: [Word] = [], audioStart: Date, audioEnd: Date) {
             self.ask = ask
             self.words = words
+            self.timed = timed
             self.audioStart = audioStart
             self.audioEnd = audioEnd
         }
@@ -108,6 +137,8 @@ public final class HeyLifeLiveWords: Sendable {
 
     private struct HearingSnapshot: Sendable {
         let packets: [Data]
+        /// When each packet starts: the audio joins them with no silence between, so a gap is in no word's seconds.
+        let starts: [Int64]
         let from: Date
         let to: Date
         let audioStart: Date
@@ -151,6 +182,9 @@ public final class HeyLifeLiveWords: Sendable {
         let receiptFrom: Date
         let receivedAt: Date
         let pageStamp: PageStamp?
+        /// Which boot of the pendant wrote it, and that boot's uptime when it starts.
+        let boot: UInt64?
+        let uptimeMs: Int64?
         let data: Data
     }
 
@@ -167,9 +201,9 @@ public final class HeyLifeLiveWords: Sendable {
         var isHearing = false
         var isListening = true
         var isStopped = false
-        /// True when quiet/dictation filtering dropped audio after this utterance already captured packets, so
+        /// When audio that quiet/dictation filtering dropped started, after this utterance already captured packets, so
         /// `verifiedWords` never joins separate pieces or auto-sends a truncated instruction.
-        var hadQuietDrop = false
+        var quietDrops: [Int64] = []
         /// Each run's own monotonic number: only the newest run may update, hear, or verify for this ask.
         var generation = 0
     }
@@ -232,8 +266,11 @@ public final class HeyLifeLiveWords: Sendable {
 
     /// Each live pendant page (`StoredAudioPage`), retained in the bounded volatile pre-roll tail while enabled and
     /// appended to an active listening ask when intersecting its wake window. Rejects missing or unbounded timestamps.
+    /// `boot` and `uptimeMillis`: the pendant's own count at the first packet, which tells lost sound from a clock set
+    /// between two pages.
     public func observe(
-        packets: [Data], deviceTimeMillis: Int64, receivedAt: Date, pageIndex: UInt64? = nil
+        packets: [Data], deviceTimeMillis: Int64, receivedAt: Date, pageIndex: UInt64? = nil, boot: UInt64? = nil,
+        uptimeMillis: Int64? = nil
     ) {
         guard !packets.isEmpty, receivedAt.timeIntervalSince1970.isFinite else { return }
         let (durationMs, mulOverflow) = Int64(packets.count).multipliedReportingOverflow(
@@ -252,15 +289,17 @@ public final class HeyLifeLiveWords: Sendable {
                 guard state.isEnabled, var now = state.listened, now.isListening, !now.isStopped,
                     !now.packets.isEmpty, Double(pageEndMs) / 1000.0 > now.cutoffSeconds
                 else { return }
-                now.hadQuietDrop = true
+                now.quietDrops.append(deviceTimeMillis)
                 state.listened = now
             }
             return
         }
         let allTimed = Self.timedPackets(
-            packets: packets, deviceTimeMillis: deviceTimeMillis, receivedAt: receivedAt, pageStamp: pageStamp)
+            packets: packets, deviceTimeMillis: deviceTimeMillis, receivedAt: receivedAt, pageStamp: pageStamp,
+            boot: boot, uptimeMillis: uptimeMillis)
         let timed = Self.nonQuiet(allTimed, guard: quiet)
-        let hadPageQuietDrop = timed.count < allTimed.count
+        let kept = Set(timed.map(\.startMs))
+        let quietDrop = allTimed.first { !kept.contains($0.startMs) }?.startMs
 
         state.withLock { state in
             guard state.isEnabled else { return }
@@ -269,8 +308,8 @@ public final class HeyLifeLiveWords: Sendable {
                 Self.trimPreRoll(&state.preRoll, seenPages: &state.preRollSeenPages)
             }
             guard var now = state.listened, now.isListening, !now.isStopped else { return }
-            if hadPageQuietDrop, !now.packets.isEmpty, Double(pageEndMs) / 1000.0 > now.cutoffSeconds {
-                now.hadQuietDrop = true
+            if let quietDrop, !now.packets.isEmpty, Double(pageEndMs) / 1000.0 > now.cutoffSeconds {
+                now.quietDrops.append(quietDrop)
                 state.listened = now
             }
             let kept = timed.filter { Double($0.endMs) / 1000.0 > now.cutoffSeconds }
@@ -323,8 +362,10 @@ public final class HeyLifeLiveWords: Sendable {
                     same.isContinuation = isContinuation
                     same.isRehearOnce = rehearOnce
                     same.isStopped = false
-                    same.hadQuietDrop = false
                     same.packets.removeAll { Double($0.endMs) / 1000.0 <= cutoffSeconds }
+                    // A hole in what he already said since then is still one; before it, it is over.
+                    let first = same.packets.first?.startMs ?? .max
+                    same.quietDrops.removeAll { $0 <= first }
                     same.packets = Self.nonQuiet(same.packets, guard: quiet)
                     same.seenPages = Set(same.packets.compactMap(\.pageStamp))
                     let catchUp = Self.nonQuiet(
@@ -375,11 +416,7 @@ public final class HeyLifeLiveWords: Sendable {
                     return .ignore
                 }
                 let filtered = Self.nonQuiet(same.packets, guard: quiet)
-                if filtered.count < same.packets.count,
-                    filtered.isEmpty || same.packets[same.packets.count - filtered.count].startMs != filtered[0].startMs
-                {
-                    same.hadQuietDrop = true
-                }
+                same.quietDrops += Self.holes(in: same.packets, keeping: filtered)
                 same.packets = filtered
                 same.seenPages = Set(same.packets.compactMap(\.pageStamp))
                 let catchUp = Self.nonQuiet(
@@ -438,30 +475,35 @@ public final class HeyLifeLiveWords: Sendable {
         }
     }
 
-    /// His speech for `ask` ended: stops listening, drops any preview hearing under way, and sends one precise
-    /// retained packet snapshot with conservative Mac bounds (`from`..`to`) to `verify`. Returns its words and exact
-    /// captured audio bounds, or nil (reporting the single winning local skip reason to `onSkip` when provided): not
-    /// his, nothing kept, disabled/reset/re-armed while waiting, quiet/dictation active or stripped in the middle/tail,
-    /// or no verdict within `within` (dropped even while the mux or request is still busy).
+    /// His speech for `ask` ended at `through`: stops listening, drops any preview hearing under way, and sends
+    /// one precise retained packet snapshot up to there with conservative Mac bounds (`from`..`to`) to `verify`. Returns
+    /// its words and exact captured audio bounds, or nil (reporting the single winning local skip reason to `onSkip` when
+    /// provided): not his, nothing kept, disabled/reset/re-armed while waiting, quiet/dictation active or stripped in the middle/tail,
+    /// or no verdict within `within` (dropped even while the mux or request is still busy). What was heard past `through`
+    /// is neither checked nor a reason to skip; it stays kept for his follow-up.
     @preconcurrency
     public func verifiedWords(
-        ask: UUID, within: Duration, onSkip: (@Sendable (String) -> Void)? = nil, verify: @escaping Verify
+        ask: UUID, through: Date = .distantFuture, within: Duration, onSkip: (@Sendable (String) -> Void)? = nil,
+        verify: @escaping Verify
     ) async -> VerifiedWords? {
         let quiet = quietGuard.withLock { $0 }
+        let throughMs = Int64((through.timeIntervalSince1970 * 1000).rounded())
         let snapResult = state.withLock { state -> Result<VerifySnapshot, VerifySkip> in
             guard state.isEnabled else { return .failure(.init("disabled")) }
             guard var now = state.listened else { return .failure(.init("no_listened")) }
             guard now.ask == ask else { return .failure(.init("wrong_ask")) }
             guard !now.isStopped else { return .failure(.init("stopped")) }
-            guard !now.hadQuietDrop else { return .failure(.init("quiet_drop")) }
-            let packets = Self.nonQuiet(now.packets, guard: quiet)
-            guard !packets.isEmpty, let bounds = Self.bounds(of: packets) else {
-                return .failure(.init("empty_packets"))
-            }
+            guard !now.quietDrops.contains(where: { $0 < throughMs }) else { return .failure(.init("quiet_drop")) }
+            let asked = Array(now.packets.prefix { $0.endMs <= throughMs })
+            let later = now.packets.dropFirst(asked.count)
+            var packets = Self.nonQuiet(asked, guard: quiet)
+            guard !packets.isEmpty else { return .failure(.init("empty_packets")) }
             // Never auto-verify if quiet stripping cut off the middle or end of already-captured speech.
-            guard now.packets[now.packets.count - packets.count].startMs == packets[0].startMs else {
+            guard asked[asked.count - packets.count].startMs == packets[0].startMs else {
                 return .failure(.init("quiet_cut"))
             }
+            if !now.isContinuation { packets = Self.contiguousIntoWake(packets, at: now.since) }
+            guard let bounds = Self.bounds(of: packets) else { return .failure(.init("empty_packets")) }
             let lastReceivedAt = packets.last?.receivedAt ?? .now
             if quiet?.isActiveDictation(lastReceivedAt) == true { return .failure(.init("active_dictation")) }
             // Never join separate pieces across any stripped quiet range (even a single 20 ms packet).
@@ -471,15 +513,17 @@ public final class HeyLifeLiveWords: Sendable {
             // Muxing joins packets without silence. A missing word can reverse an instruction.
             // Allow one packet of clock jitter, then leave the request to the ordinary spoken path.
             for (left, right) in zip(packets, packets.dropFirst()) {
-                let gap = right.startMs - left.endMs
+                guard let gap = Self.lostMillis(between: left, and: right) else {
+                    return .failure(.init("pendant_restarted"))
+                }
                 guard gap <= DeviceKind.packetMillis else {
                     return .failure(.init("packet_gap_\(gap)ms"))
                 }
             }
             state.nextGeneration += 1
             let generation = state.nextGeneration
-            now.packets = packets
-            now.seenPages = Set(packets.compactMap(\.pageStamp))
+            now.packets = packets + later
+            now.seenPages = Set(now.packets.compactMap(\.pageStamp))
             now.isListening = false
             now.isHearing = false
             now.generation = generation
@@ -695,9 +739,7 @@ public final class HeyLifeLiveWords: Sendable {
             guard var now = state.listened, now.ask == ask, now.generation == generation else { return .stop }
             let packets = Self.nonQuiet(now.packets, guard: quiet)
             if packets.count != now.packets.count {
-                if packets.isEmpty || now.packets[now.packets.count - packets.count].startMs != packets[0].startMs {
-                    now.hadQuietDrop = true
-                }
+                now.quietDrops += Self.holes(in: now.packets, keeping: packets)
                 now.packets = packets
                 now.seenPages = Set(packets.compactMap(\.pageStamp))
             }
@@ -724,7 +766,7 @@ public final class HeyLifeLiveWords: Sendable {
             state.listened = now
             return .hear(
                 HearingSnapshot(
-                    packets: packets.map(\.data), from: bounds.from, to: bounds.to,
+                    packets: packets.map(\.data), starts: packets.map(\.startMs), from: bounds.from, to: bounds.to,
                     audioStart: bounds.audioStart, audioEnd: bounds.audioEnd,
                     lastReceivedAt: lastReceivedAt, isContinuation: now.isContinuation))
         }
@@ -752,7 +794,7 @@ public final class HeyLifeLiveWords: Sendable {
             return state.listened?.isRehearOnce == true && state.listened?.isListening == false
         }
         switch heard {
-        case .words(let text):
+        case .words(let text, let timed):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
                 let quiet = quietGuard.withLock { $0 }
@@ -765,7 +807,8 @@ public final class HeyLifeLiveWords: Sendable {
                 {
                     await words(
                         Preview(
-                            ask: ask, words: trimmed, audioStart: snapshot.audioStart, audioEnd: snapshot.audioEnd))
+                            ask: ask, words: trimmed, timed: timed.map { Self.placed($0, starts: snapshot.starts) },
+                            audioStart: snapshot.audioStart, audioEnd: snapshot.audioEnd))
                 }
             } else if isCurrentRehear, !Task.isCancelled {
                 // Silent re-hear confirmed no speech past the covered interval.
@@ -806,8 +849,51 @@ public final class HeyLifeLiveWords: Sendable {
         }
     }
 
+    /// Where filtering `packets` down to `kept` left a hole in what was captured: never what it took off the front.
+    private static func holes(in packets: [TimedPacket], keeping kept: [TimedPacket]) -> [Int64] {
+        guard let first = kept.first else { return packets.prefix(1).map(\.startMs) }
+        let starts = Set(kept.map(\.startMs))
+        return packets.map(\.startMs).filter { $0 > first.startMs && !starts.contains($0) }
+    }
+
+    /// A word placed on the pendant's clock, by the packets (starting at `starts`) its seconds fall in.
+    private static func placed(_ word: HeardWord, starts: [Int64]) -> Preview.Word {
+        func instant(_ seconds: TimeInterval, in packet: Int) -> Date {
+            let packet = min(max(packet, 0), starts.count - 1)
+            return Date(timeIntervalSince1970: Double(starts[packet]) / 1000 + seconds - Double(packet) * packetSeconds)
+        }
+        return Preview.Word(
+            text: word.text, start: instant(word.start, in: Int((word.start / packetSeconds).rounded(.down))),
+            end: instant(word.end, in: Int((word.end / packetSeconds).rounded(.up)) - 1))
+    }
+
+    /// The packets from the last gap before the wake `at` on: audio lost before it holds none of his request, so only
+    /// the pre-roll that runs into the wake unbroken is kept. A packet of clock jitter is allowed, as for any gap.
+    private static func contiguousIntoWake(_ packets: [TimedPacket], at: Date) -> [TimedPacket] {
+        let latest = Int64((at.timeIntervalSince1970 * 1000).rounded()) + DeviceKind.packetMillis
+        let start = packets.indices.dropFirst().last {
+            packets[$0].startMs <= latest
+                && lostMillis(between: packets[$0 - 1], and: packets[$0]) ?? .max > DeviceKind.packetMillis
+        }
+        return Array(packets[(start ?? 0)...])
+    }
+
+    /// How much sound is missing between two packets; `nil` when the pendant restarted between them, so nothing tells.
+    /// Pages whose indexes follow each other are timed by the pendant's uptime: a clock set between them moves their
+    /// stamps, not their sound. With an index missing, stamps and uptime must both show none.
+    private static func lostMillis(between left: TimedPacket, and right: TimedPacket) -> Int64? {
+        if let before = left.boot, let after = right.boot, before != after { return nil }
+        let stamped = right.startMs - left.endMs
+        guard let before = left.uptimeMs, let after = right.uptimeMs, let leftPage = left.pageStamp?.pageIndex,
+            let rightPage = right.pageStamp?.pageIndex
+        else { return stamped }
+        let elapsed = Int64(clamping: (after &- before &- DeviceKind.packetMillis).magnitude)
+        return rightPage == leftPage || rightPage == leftPage + 1 ? elapsed : max(stamped, elapsed)
+    }
+
     private static func timedPackets(
-        packets: [Data], deviceTimeMillis: Int64, receivedAt: Date, pageStamp: PageStamp?
+        packets: [Data], deviceTimeMillis: Int64, receivedAt: Date, pageStamp: PageStamp?, boot: UInt64?,
+        uptimeMillis: Int64?
     ) -> [TimedPacket] {
         var result: [TimedPacket] = []
         result.reserveCapacity(packets.count)
@@ -822,6 +908,8 @@ public final class HeyLifeLiveWords: Sendable {
                     receiptFrom: receivedAt.addingTimeInterval(-remaining),
                     receivedAt: receivedAt,
                     pageStamp: pageStamp,
+                    boot: boot,
+                    uptimeMs: uptimeMillis.map { $0 &+ Int64(index) * DeviceKind.packetMillis },
                     data: data))
         }
         return result

@@ -20,7 +20,8 @@ import {
   setSettings,
   writeSettings,
 } from "../core/settings";
-import { crashCard, TICK_STEP } from "../host/status/crash-card";
+import { lap } from "../core/trace";
+import { crashCard, TICK_STEP } from "../host/health/crash-card";
 import { OWNER_REQUESTS } from "../memory/owner-requests/submitted-request-events";
 import { LEDGER } from "../memory/store/memory-paths";
 import { scriptedWatch } from "../test-data/file-trigger-test-watch";
@@ -218,6 +219,101 @@ test("agent-service-tick-step-throws: a step that throws is logged once and the 
     ])
   ).rejects.toThrow("no store");
   expect(woken).toEqual([]);
+});
+
+test("agent-service-freezes-on-matter-reads: a step over a second is logged once by name, with how much of it froze the process", async () => {
+  const spans = () =>
+    logEvents<{ lateMs: number; ms: number; ok: boolean; op: string }>(
+      logFileOf(lifeClock().toISOString()),
+      "perf.span"
+    )
+      .filter((e) => e.op.startsWith(`${TICK_STEP}test_phase_`))
+      .map(({ lateMs, ms, ok, op }) => ({ lateMs, ms, ok, op }));
+  const before = spans().length;
+  let at = 0;
+  spyOn(performance, "now").mockImplementation(() => at);
+  const phaseOf = (name: string, ms: number, error?: Error) => ({
+    after: [],
+    name,
+    run: () => {
+      at += ms;
+      if (error) {
+        throw error;
+      }
+    },
+  });
+  await runAlone([
+    phaseOf("test_phase_frozen", 8800),
+    phaseOf("test_phase_quick", 900),
+    phaseOf("test_phase_failed", 1200, new Error("the store is busy")),
+  ]);
+  expect(spans().slice(before)).toEqual([
+    { lateMs: 8700, ms: 8800, ok: true, op: `${TICK_STEP}test_phase_frozen` },
+    { lateMs: 1100, ms: 1200, ok: false, op: `${TICK_STEP}test_phase_failed` },
+  ]);
+});
+
+// Regression case: agent-service-freeze-names-its-read. `messages` froze the process up to 3.1 s and its line never said in which read.
+test("agent-service-freeze-names-its-read: a slow step's line says which of its reads took the time, how many rows each gave, and what the process used", async () => {
+  let at = 0;
+  spyOn(performance, "now").mockImplementation(() => at);
+  const read = (name: string, ms: number, count?: number) => {
+    at += ms;
+    lap(name, count);
+  };
+  await runAlone([
+    {
+      after: [],
+      name: "test_laps",
+      run: async () => {
+        read("quick", 20, 3);
+        read("people", 300);
+        await Promise.resolve();
+        read("matters", 1500, 12);
+        read("matters", 500, 2);
+      },
+    },
+  ]);
+  // A read outside a phase is measured by nobody.
+  read("matters", 9000, 1);
+  const span = logEvents<Record<string, unknown>>(
+    logFileOf(lifeClock().toISOString()),
+    "perf.span"
+  ).find((e) => e.op === `${TICK_STEP}test_laps`);
+  expect(span).toMatchObject({
+    ms: 2320,
+    "ms.matters": 2000,
+    "ms.people": 300,
+    "n.matters": 14,
+  });
+  expect(span?.cpuMs).toBeNumber();
+  expect(span?.pageFaults).toBeNumber();
+  expect(span).not.toHaveProperty(["ms.quick"]);
+  expect(span).not.toHaveProperty(["n.people"]);
+});
+
+test("agent-service-freeze-names-its-read: a system that can't say what the process used stops no step, and the line goes without it", async () => {
+  let at = 0;
+  spyOn(performance, "now").mockImplementation(() => at);
+  spyOn(process, "resourceUsage").mockImplementation(() => {
+    throw new Error("not supported");
+  });
+  await runAlone([
+    {
+      after: [],
+      isGuard: true,
+      name: "test_no_usage",
+      run: () => {
+        at += 2000;
+      },
+    },
+  ]);
+  const span = logEvents<Record<string, unknown>>(
+    logFileOf(lifeClock().toISOString()),
+    "perf.span"
+  ).find((e) => e.op === `${TICK_STEP}test_no_usage`);
+  expect(span).toMatchObject({ lateMs: 1900, ms: 2000, ok: true });
+  expect(span).not.toHaveProperty("cpuMs");
 });
 
 test("agent-service-tick-step-fails-past-midnight: a step failing with the same error past UTC midnight logs once more, in the new day's log", async () => {

@@ -2,10 +2,9 @@
 // prepare missing embeddings in memory under a shared deadline without touching SQLite, and confirm one turn
 // through the same validation before writing the owner's per-turn answer and evidence.
 
-import { clock, DAY } from "@life/server/src/core/clock";
+import { clock, DAY, MIN } from "@life/server/src/core/clock";
 import type { Db } from "@voice/db";
 
-import type { MacSocket } from "../mac/index";
 import { oggOpusSeconds } from "../shared/index";
 import type {
   IdentityModel,
@@ -15,6 +14,7 @@ import type {
 import {
   assignIn,
   centroid,
+  IDENTITY_SAMPLE_RATE,
   identitySampleCount,
   MIN_EVIDENCE_SAMPLES,
   MIN_OFFERED_CLIP_SAMPLES,
@@ -74,9 +74,13 @@ export interface OwnerVoiceCandidate {
   words: OwnerVoiceWord[];
 }
 
+interface UnavailableTurn extends OwnerVoiceTurnRef {
+  reason: OwnerVoiceRefusalReason;
+}
+
 export interface ExactOwnerVoiceCandidates {
   candidates: OwnerVoiceCandidate[];
-  unavailable: OwnerVoiceTurnRef[];
+  unavailable: UnavailableTurn[];
 }
 
 export type OwnerVoiceConfirmResult =
@@ -90,6 +94,8 @@ const MAX_EXACT_TURNS = 50;
 const MAX_INPUT_TURNS = 500;
 const MAX_MAYBE_YOU_SAMPLES = 200;
 const MAX_PER_CONVERSATION = 2;
+// Only the search Life ranks itself leaves out what was just said; a turn asked for by name has no such wait.
+const MIN_SEARCHED_TURN_AGE_MS = 2 * MIN;
 
 class RefusedTx extends Error {
   readonly reason: OwnerVoiceRefusalReason;
@@ -216,11 +222,10 @@ function createAudioCache(audio: AudioStore): CandidateAudioCache {
   };
 }
 
-type PrepareVerdict = "ready" | "transient" | "unavailable";
+type PrepareVerdict = OwnerVoiceRefusalReason | "ready" | "transient";
 
 async function prepareCandidate(
   deps: Pick<OwnerVoiceRecoveryDeps, "config" | "db">,
-  vouched: () => Date,
   model: IdentityModel,
   audioCache: CandidateAudioCache,
   item: ValidatedTurn,
@@ -230,11 +235,9 @@ async function prepareCandidate(
   if (item.hasUsableSample) {
     const duration = await audioCache.durationOf(item.job.objectKey);
     if (!duration.ok) {
-      return duration.transient ? "transient" : "unavailable";
+      return duration.transient ? "transient" : "no_audio";
     }
-    return coversRange(duration.seconds, item.clipped)
-      ? "ready"
-      : "unavailable";
+    return coversRange(duration.seconds, item.clipped) ? "ready" : "no_audio";
   }
   if (
     embedSignal.aborted ||
@@ -245,16 +248,15 @@ async function prepareCandidate(
   }
   const loaded = await audioCache.load(item.job.objectKey);
   if (!loaded.ok) {
-    return loaded.transient ? "transient" : "unavailable";
+    return loaded.transient ? "transient" : "no_audio";
   }
   if (!coversRange(loaded.seconds, item.clipped)) {
-    return "unavailable";
+    return "no_audio";
   }
   budget.attempts += 1;
   const embedded = await embedCleanRange(
     deps.config,
     deps.db,
-    vouched,
     model,
     item.job,
     loaded.bytes,
@@ -265,7 +267,7 @@ async function prepareCandidate(
     if (embedded.serviceDown) {
       budget.identityDown = true;
     }
-    return embedded.transient ? "transient" : "unavailable";
+    return embedded.transient ? "transient" : embedded.reason;
   }
   rememberPreparedSample(
     model,
@@ -293,7 +295,6 @@ export interface OwnerVoiceRecoveryDeps {
   config: OwnerVoiceIdentityConfig;
   db: Db;
   embedBudgetMs?: number;
-  mac: Pick<MacSocket, "vouchedThrough">;
 }
 
 async function resolveCandidates(
@@ -302,7 +303,6 @@ async function resolveCandidates(
     config,
     db,
     embedBudgetMs = CANDIDATES_EMBED_BUDGET_MS,
-    mac,
   }: OwnerVoiceRecoveryDeps,
   inputTurns: OwnerVoiceTurnRef[],
   signal: AbortSignal,
@@ -312,26 +312,27 @@ async function resolveCandidates(
   if (!model) {
     return { candidates: [], unavailable: [] };
   }
-  const vouched = () => mac.vouchedThrough();
   const union = deduplicateTurns(
     inputTurns,
     exact ? [] : maybeYouTurns(db, model, clock()),
     exact ? MAX_EXACT_TURNS : MAX_INPUT_TURNS
   );
-  const unavailable: OwnerVoiceTurnRef[] = [];
+  const unavailable: UnavailableTurn[] = [];
+  const now = clock();
   const validated: ValidatedTurn[] = [];
   for (const ref of union) {
-    const check = validateTurnDb(
-      db,
-      vouched,
-      model,
-      ref,
-      MIN_OFFERED_CLIP_SAMPLES
-    );
+    const check = validateTurnDb(db, model, ref, MIN_OFFERED_CLIP_SAMPLES);
     if (check.ok) {
-      validated.push(check.value);
+      const ageMs = now.getTime() - check.value.endAt.getTime();
+      if (exact || ageMs >= MIN_SEARCHED_TURN_AGE_MS) {
+        validated.push(check.value);
+      }
     } else if (exact && check.transient !== true) {
-      unavailable.push({ jobId: ref.jobId, turnIndex: ref.turnIndex });
+      unavailable.push({
+        jobId: ref.jobId,
+        reason: check.reason,
+        turnIndex: ref.turnIndex,
+      });
     }
   }
   const eligible = validated
@@ -369,7 +370,6 @@ async function resolveCandidates(
     }
     const verdict = await prepareCandidate(
       { config, db },
-      vouched,
       model,
       audioCache,
       item,
@@ -379,8 +379,12 @@ async function resolveCandidates(
     if (verdict === "ready") {
       perConversation.set(item.conversationGroup, used + 1);
       picked.push(toCandidate(item));
-    } else if (exact && verdict === "unavailable") {
-      unavailable.push({ jobId: item.jobId, turnIndex: item.turnIndex });
+    } else if (exact && verdict !== "transient") {
+      unavailable.push({
+        jobId: item.jobId,
+        reason: verdict,
+        turnIndex: item.turnIndex,
+      });
     }
   }
   return { candidates: picked, unavailable };
@@ -402,9 +406,40 @@ export function exactOwnerVoiceCandidates(
   return resolveCandidates(deps, inputTurns, signal, true);
 }
 
+/**
+ * The stored audio of one turn that passes the exact lookup's stored rules, with the range to play, worked out here and
+ * never by the caller: the block around it may hold other people. Null for any turn that fails them. It never asks the
+ * speaker model, so a turn whose embedding failed, which the lookup would not offer, still plays; the confirm checks it.
+ */
+export async function ownerVoiceClip(
+  { audio, config, db }: OwnerVoiceRecoveryDeps,
+  ref: OwnerVoiceTurnRef,
+  signal: AbortSignal
+): Promise<{ ogg: Uint8Array; seconds: number; start: number } | null> {
+  const model = await readIdentityModel(config, signal);
+  if (!model) {
+    return null;
+  }
+  const check = validateTurnDb(db, model, ref, MIN_OFFERED_CLIP_SAMPLES);
+  if (!check.ok) {
+    return null;
+  }
+  const { clipped, job } = check.value;
+  const ogg = await audio.get(job.objectKey).catch(() => null);
+  if (!ogg || !coversRange(oggOpusSeconds(ogg), clipped)) {
+    return null;
+  }
+  // The samples the speaker model hears, so what the owner plays is what is saved.
+  const start = Math.floor(clipped[0] * IDENTITY_SAMPLE_RATE);
+  return {
+    ogg,
+    seconds: identitySampleCount(...clipped) / IDENTITY_SAMPLE_RATE,
+    start: start / IDENTITY_SAMPLE_RATE,
+  };
+}
+
 function commitConfirmedTurn(
   db: Db,
-  vouched: () => Date,
   model: IdentityModel,
   ref: OwnerVoiceTurnRef,
   validated: ValidatedTurn,
@@ -415,7 +450,6 @@ function commitConfirmedTurn(
     return inTransaction(db, (tx): OwnerVoiceConfirmResult => {
       const allowed = checkTxEligibility(
         tx,
-        vouched,
         ref.jobId,
         ref.turnIndex,
         validated.speakerLabel,
@@ -473,7 +507,6 @@ export async function confirmOwnerVoiceTurn(
     audio,
     config,
     db,
-    mac,
     queue,
     speakerUpkeep,
   }: OwnerVoiceRecoveryDeps & {
@@ -487,8 +520,7 @@ export async function confirmOwnerVoiceTurn(
   if (!model) {
     return { reason: "model_unavailable", state: "refused" };
   }
-  const vouched = () => mac.vouchedThrough();
-  const check = validateTurnDb(db, vouched, model, ref, MIN_EVIDENCE_SAMPLES);
+  const check = validateTurnDb(db, model, ref, MIN_EVIDENCE_SAMPLES);
   if (!check.ok) {
     return { reason: check.reason, state: "refused" };
   }
@@ -522,7 +554,6 @@ export async function confirmOwnerVoiceTurn(
     const embedded = await embedCleanRange(
       config,
       db,
-      vouched,
       model,
       validated.job,
       ogg,
@@ -537,7 +568,6 @@ export async function confirmOwnerVoiceTurn(
 
   const outcome = commitConfirmedTurn(
     db,
-    vouched,
     model,
     ref,
     validated,

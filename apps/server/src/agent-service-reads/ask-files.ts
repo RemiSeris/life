@@ -1,18 +1,22 @@
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readdirSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
   utimesSync,
 } from "node:fs";
+import { type FileHandle, open } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
 import { clock, DAY } from "../core/clock";
-import { sha256Hex } from "../core/hash";
+import { sha256Hasher } from "../core/hash";
 import { AGENT_SERVICE_STORE } from "../core/paths";
 import type { AskFile } from "../wire/main-session-wire";
 
@@ -20,42 +24,192 @@ import type { AskFile } from "../wire/main-session-wire";
 // store; which ask carries which, in order with the name and type he gave, is the agent service's `thread_entry_file`. The
 // connector's upload writes the bytes (`storeAskFile`); only a live entry's file is read back (`liveAskFileOf`); bytes no
 // entry holds are removed a day after their upload, or at the agent service's next tick once his deletion blanked every entry
-// holding them (`sweepAskFiles`).
+// holding them (`sweepAskFiles`). A picture an agent made (`keep_picture`) is kept here too, held by the `file:<id>` in an
+// answer's `refs`, or by a work result still waiting to be told.
 // Privacy: they stay on this Mac, and go with his ask to the main session's model provider; SECURITY.md, "What leaves
 // the Mac".
 
 /** Where the bytes are: `<sha256>`, nothing else. */
 export const ASK_FILES_DIR = join(dirname(AGENT_SERVICE_STORE), "ask-files");
 
-/** The largest file the upload takes. */
-export const MAX_ASK_FILE_BYTES = 25 * 1024 * 1024;
+/** How long an upload may send nothing before it is given up: it may last as long as its bytes keep coming. */
+const UPLOAD_IDLE_MS = 60_000;
 
 /** How long bytes no ask holds are kept: his phone uploads while he writes, then asks. */
 const UNCLAIMED_FOR = DAY;
 
 const HEX = /^[0-9a-f]{64}$/;
 
+const ID = /^file_[0-9a-f]{64}$/;
+
+/** Whether `id` is a kept file's. */
+export const isAskFileId = (id: string) => ID.test(id);
+
+/** The one name a made picture goes by, on this computer and on his phone (which saves it under it). */
+const MADE_PICTURE_NAME = "picture";
+
+const HEIC_BRANDS = /^(?:heic|heix|heim|heis|hevc|hevx|mif1|msf1)$/;
+
+/** The type of the image whose first bytes are `head`; none for anything Life doesn't show as a picture. */
+function imageTypeOf(head: Buffer) {
+  const text = head.toString("latin1");
+  if (text.startsWith("\u0089PNG\r\n\u001A\n")) {
+    return "image/png";
+  }
+  if (text.startsWith("\u00FF\u00D8\u00FF")) {
+    return "image/jpeg";
+  }
+  if (text.startsWith("GIF87a") || text.startsWith("GIF89a")) {
+    return "image/gif";
+  }
+  if (text.startsWith("RIFF") && text.slice(8, 12) === "WEBP") {
+    return "image/webp";
+  }
+  return text.slice(4, 8) === "ftyp" && HEIC_BRANDS.test(text.slice(8, 12))
+    ? "image/heic"
+    : undefined;
+}
+
+/** The type of the image in the regular file at `path`, by its first bytes; none for anything else. */
+export function readImageType(path: string) {
+  // Looked at before it is opened: opening a named pipe waits for its writer.
+  if (statSync(path, { throwIfNoEntry: false })?.isFile() !== true) {
+    return undefined;
+  }
+  const head = Buffer.alloc(12);
+  const file = openSync(path, "r");
+  try {
+    return imageTypeOf(head.subarray(0, readSync(file, head)));
+  } finally {
+    closeSync(file);
+  }
+}
+
+/** The type of kept picture `id`; none when its bytes are gone or are no image. */
+export const keptPictureTypeOf = (id: string) =>
+  isAskFileId(id) ? readImageType(askFilePathOf(id)) : undefined;
+
+/**
+ * Kept picture `id`'s size as shown (its rotation applied); none when it can't be read, and his phone draws it square.
+ * None for a HEIC: Bun reads its size before its turn, and most portrait iPhone photos are turned.
+ */
+export const readKeptPictureSize = (id: string) =>
+  new Bun.Image(askFilePathOf(id)).metadata().then(
+    ({ format, height, width }) =>
+      format === "heic" ? undefined : { height, width },
+    () => undefined
+  );
+
 /** The path of file `id`'s bytes (never checks they are there). */
 export const askFilePathOf = (id: string) =>
   join(ASK_FILES_DIR, id.slice("file_".length));
 
-/** Keeps `bytes` once by their sha256: their id and size. The same bytes again keep the file and renew its upload time. */
-export async function storeAskFile(bytes: Uint8Array) {
-  const hex = sha256Hex(bytes);
-  const id = `file_${hex}`;
-  const path = askFilePathOf(id);
-  if (existsSync(path)) {
-    // Uploaded again: its unclaimed day starts now, and a deletion before now frees it no more.
-    const now = clock();
-    utimesSync(path, now, now);
-  } else {
-    mkdirSync(ASK_FILES_DIR, { mode: 0o700, recursive: true });
-    // Its own part per write: two uploads of the same bytes at once never share one.
-    const part = `${path}.${randomUUID()}.part`;
-    await Bun.write(part, bytes);
-    renameSync(part, path);
+/** Whether a write failed because the disk, or his share of it, is full. */
+export const isDiskFull = (error: unknown) =>
+  error instanceof Error &&
+  "code" in error &&
+  (error.code === "ENOSPC" || error.code === "EDQUOT");
+
+/** Why an upload was not kept: only these, never its size. */
+export type UploadRefusal = "cut" | "disk full" | "empty" | "stalled";
+
+/**
+ * Keeps an upload's bytes once by their sha256, written as they come and never held whole: their id and size. The same
+ * bytes again keep the file and renew its upload time. Refused, or failed in any way, it leaves nothing: `length` is
+ * what its sender said it holds.
+ */
+export async function storeAskFile(
+  body: ReadableStream<Uint8Array> | null,
+  {
+    idleMs = UPLOAD_IDLE_MS,
+    length,
+  }: { idleMs?: number; length?: number | undefined } = {}
+): Promise<{ id: string; size: number } | { refused: UploadRefusal }> {
+  if (!body) {
+    return { refused: "empty" };
   }
-  return { id, size: bytes.byteLength };
+  // Its own part per write: two uploads of the same bytes at once never share one.
+  const part = join(ASK_FILES_DIR, `${randomUUID()}.part`);
+  try {
+    mkdirSync(ASK_FILES_DIR, { mode: 0o700, recursive: true });
+    const file = await open(part, "wx", 0o600);
+    let written: Awaited<ReturnType<typeof writeUpload>>;
+    try {
+      written = await writeUpload(body, file, idleMs);
+    } finally {
+      await file.close();
+    }
+    if ("refused" in written) {
+      return written;
+    }
+    const { hex, size } = written;
+    if (size === 0) {
+      return { refused: "empty" };
+    }
+    if (length !== undefined && size !== length) {
+      return { refused: "cut" };
+    }
+    const id = `file_${hex}`;
+    const path = askFilePathOf(id);
+    if (existsSync(path)) {
+      // Uploaded again: its unclaimed day starts now, and a deletion before now frees it no more.
+      const now = clock();
+      utimesSync(path, now, now);
+    } else {
+      renameSync(part, path);
+    }
+    return { id, size };
+  } catch (error) {
+    if (isDiskFull(error)) {
+      return { refused: "disk full" };
+    }
+    throw error;
+  } finally {
+    rmSync(part, { force: true });
+  }
+}
+
+/** Writes `body` to `file` as it comes, hashing it; its reader is let go however it ends. */
+export async function writeUpload(
+  body: ReadableStream<Uint8Array>,
+  file: FileHandle,
+  idleMs = UPLOAD_IDLE_MS
+): Promise<{ hex: string; size: number } | { refused: UploadRefusal }> {
+  const hasher = sha256Hasher();
+  const reader = body.getReader();
+  // Never waited on (a stalled sender would hold it), and nothing to do if it fails.
+  const letGo = () => Promise.allSettled([reader.cancel()]);
+  const sender = { isStalled: false };
+  // It ends the read under way. Never a race against one lasting promise: that would hold every chunk read.
+  const timer = setTimeout(() => {
+    sender.isStalled = true;
+    void letGo();
+  }, idleMs);
+  let size = 0;
+  try {
+    for (;;) {
+      timer.refresh();
+      // It fails when the sender goes away mid-body.
+      const read = await reader.read().catch(() => "cut" as const);
+      if (sender.isStalled) {
+        return { refused: "stalled" };
+      }
+      if (read === "cut") {
+        return { refused: read };
+      }
+      if (read.done) {
+        return { hex: hasher.digest("hex"), size };
+      }
+      hasher.update(read.value);
+      for (let at = 0; at < read.value.byteLength;) {
+        at += (await file.write(read.value, at)).bytesWritten;
+      }
+      size += read.value.byteLength;
+    }
+  } finally {
+    clearTimeout(timer);
+    void letGo();
+  }
 }
 
 /** Whether every file's bytes are here: what an ask must hold before it is asked. */
@@ -65,6 +219,10 @@ export const hasAskFiles = (files: AskFile[]) =>
 /** SQL: whether thread entry `alias` is an ask of his (his words, his files, or both), not a reply with no words. */
 export const isAskSqlOf = (alias: string) =>
   `(${alias}.words != '' or exists (select 1 from thread_entry_file af where af.entry_id = ${alias}.id))`;
+
+/** SQL: the names of the files he sent with thread entry `alias`, null without any. */
+export const askFileNamesSqlOf = (alias: string) =>
+  `(select group_concat(name, ', ') from thread_entry_file f where f.entry_id = ${alias}.id)`;
 
 /** Entry `entry`'s files, in his order. */
 export const askFilesOf = (db: Database, entry: number) =>
@@ -81,9 +239,37 @@ export const shownAskFilesOf = (db: Database, entry: number) =>
     return { ...f, size: existsSync(path) ? statSync(path).size : null };
   });
 
+/** Made picture `id` as an entry not deleted shows it in its answer (`refs`). */
+function shownPictureOf(
+  db: Database,
+  id: string,
+  isGone: (e: { id: number; refs: string }) => boolean
+) {
+  const type = keptPictureTypeOf(id);
+  if (type === undefined) {
+    return undefined;
+  }
+  const shown = db
+    .query<{ id: number; refs: string }, [string]>(
+      "select e.id, e.refs from thread_entry e, json_each(e.refs) r where r.value = ? and e.deleted_at is null order by e.id desc"
+    )
+    .all(`file:${id}`)
+    .find((e) => !isGone(e));
+  return (
+    shown && {
+      entry: shown.id,
+      id,
+      name: MADE_PICTURE_NAME,
+      refs: shown.refs,
+      type,
+    }
+  );
+}
+
 /**
- * File `id` as an entry not deleted holds it (the newest such entry's name and type), with its path and size; none when
- * no live entry holds it or its bytes are gone. `isGone` names entries his deletion hid before the agent service blanked them.
+ * File `id` as an entry not deleted holds it (the newest such entry's name and type, or a made picture's), with its path
+ * and size; none when no live entry holds it or its bytes are gone. `isGone` names entries his deletion hid before the
+ * agent service blanked them.
  */
 export function liveAskFileOf(
   db: Database,
@@ -96,11 +282,12 @@ export function liveAskFileOf(
     )
     .all(id)
     .find((f) => !isGone({ id: f.entry, refs: f.refs }));
+  const found = held ?? shownPictureOf(db, id, isGone);
   const path = askFilePathOf(id);
-  if (!(held && existsSync(path))) {
+  if (!(found && existsSync(path))) {
     return;
   }
-  return { ...held, path, size: statSync(path).size };
+  return { ...found, path, size: statSync(path).size };
 }
 
 /** Per store, what its last sweep saw (deletions, the folder's last change) and when bytes it kept unclaimed come due. */
@@ -117,7 +304,24 @@ function sweepSeenOf(db: Database) {
 }
 
 /**
- * Removes the bytes no live entry holds: once his deletion blanked every entry that held them (unless uploaded again
+ * Pictures a work result names: on a card, or on the assignment it reports to. A result already delivered keeps its
+ * words, so it holds only a picture no deleted entry names (`isDeleted`): the reply that showed it may be gone.
+ */
+const waitingPicturesOf = (db: Database, isDeleted: (id: string) => boolean) =>
+  new Set(
+    db
+      .query<{ deliveredAt: string | null; value: string }, []>(
+        "select value, json_extract(value, '$.deliveredAt') as deliveredAt from cursor where name >= 'work:' and name < 'work;' and value like '%file:file_%'"
+      )
+      .all()
+      .flatMap(({ deliveredAt, value }) => {
+        const ids = value.match(/file_[0-9a-f]{64}/g) ?? [];
+        return deliveredAt === null ? ids : ids.filter((id) => !isDeleted(id));
+      })
+  );
+
+/**
+ * Removes the bytes no live entry and no waiting result holds: once his deletion blanked every entry that held them (unless uploaded again
  * since), or a day after their last upload; and a torn upload's part. Reads nothing more when no entry was deleted, no
  * upload came and no kept bytes came due since its last sweep.
  */
@@ -130,20 +334,31 @@ export function sweepAskFiles(db: Database) {
   if (last && now < last.dueAt && last.seen === sweepSeenOf(db)) {
     return 0;
   }
+  // His files by their rows, made pictures by the `file:<id>` an answer's `refs` keep (never blanked).
   const rows = db
     .query<{ deletedAt: string | null; id: string; isLive: number }, []>(
-      "select f.file_id as id, max(e.deleted_at is null) as isLive, max(e.deleted_at) as deletedAt from thread_entry_file f join thread_entry e on e.id = f.entry_id group by f.file_id"
+      "select id, max(isLive) as isLive, max(deletedAt) as deletedAt from (select f.file_id as id, e.deleted_at is null as isLive, e.deleted_at as deletedAt from thread_entry_file f join thread_entry e on e.id = f.entry_id union all select substr(r.value, 6), e.deleted_at is null, e.deleted_at from thread_entry e, json_each(e.refs) r where r.value glob 'file:file_*') group by id"
     )
     .all();
   const held = new Map(rows.map((r) => [r.id, r]));
+  const waiting = waitingPicturesOf(
+    db,
+    (id) => typeof held.get(id)?.deletedAt === "string"
+  );
   const before = now - UNCLAIMED_FOR;
   let removed = 0;
   let dueAt = Number.POSITIVE_INFINITY;
   for (const name of readdirSync(ASK_FILES_DIR)) {
     const path = join(ASK_FILES_DIR, name);
     const h = HEX.test(name) ? held.get(`file_${name}`) : undefined;
-    const uploadedAt = statSync(path).mtimeMs;
-    if (h?.isLive === 1) {
+    const uploadedAt = statSync(path, { throwIfNoEntry: false })?.mtimeMs;
+    // Gone while it looked: an upload's part, kept or refused since.
+    if (uploadedAt === undefined) {
+      continue;
+    }
+    if (h?.isLive === 1 || waiting.has(`file_${name}`)) {
+      // A turn that fails lets go with no deletion and no upload: look again in a day.
+      dueAt = Math.min(dueAt, now + UNCLAIMED_FOR);
       continue;
     }
     if (uploadedAt < before || uploadedAt <= Date.parse(h?.deletedAt ?? "")) {

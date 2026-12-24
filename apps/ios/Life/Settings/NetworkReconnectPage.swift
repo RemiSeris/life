@@ -1,20 +1,22 @@
 import LifeMessaging
+import LifeReadState
 import LifeUI
 import LifeWire
 import SwiftUI
 
-/// Reconnects a signed-out messaging bridge from Settings → Messaging (`reconnect_messaging_network`).
+/// Reconnects a signed-out messaging bridge from Settings’ Messaging networks (`reconnect_messaging_network`).
 internal struct NetworkReconnectPage: View {
     internal let source: String
     internal let label: String
 
     @Environment(LifeStore.self) private var life: LifeStore
+    @Environment(ReadStore<IntegrationList>.self) private var integrations
     @Environment(\.dismiss) private var dismiss: DismissAction
     @Environment(\.openURL) private var openURL: OpenURLAction
     @State private var store: NetworkReconnectStore?
     @State private var values: [String: String] = [:]
 
-    private var activeCookieStep: NetworkReconnectStep? {
+    private var activeCookieStep: BridgeSignInStep? {
         switch store?.phase {
         case .step(let step), .sending(let step):
             step.type == .cookies && step.cookies != nil ? step : nil
@@ -31,6 +33,7 @@ internal struct NetworkReconnectPage: View {
                 SettingsScroll(spacing: Metrics.Spacing.xl) {
                     MessagingOutOfReach()
                     header
+                    RemindAgain(ids: ["network:\(source)"], about: "When \(label) is signed out")
                     stage
                         .motion(Motion.standard, value: store?.phase)
                 }
@@ -66,7 +69,7 @@ internal struct NetworkReconnectPage: View {
 
     private var header: some View {
         HStack(spacing: Metrics.Spacing.s) {
-            NetworkMark(network: source)
+            ProductTile(product: KnownProduct(id: source), name: label)
             Text(label).font(.rowTitle).foregroundStyle(Palette.fg)
         }
     }
@@ -93,7 +96,13 @@ internal struct NetworkReconnectPage: View {
     private var startingRow: some View {
         HStack(spacing: Metrics.Spacing.s) {
             Spinner()
-            Text("Starting \(label) sign-in…").font(.body15).foregroundStyle(Palette.muted)
+            // The first app added downloads its server.
+            Text(
+                integrations.value?.integration("network:\(source)")?.canAddFromPhone == true
+                    ? "Getting \(label) ready on your computer. The first app takes a few minutes."
+                    : "Starting \(label) sign-in…"
+            )
+            .font(.body15).foregroundStyle(Palette.muted)
         }
     }
 
@@ -109,7 +118,7 @@ internal struct NetworkReconnectPage: View {
     }
 
     private func cookiesStage(
-        _ step: NetworkReconnectStep, cookies: NetworkReconnectStep.Cookies, isSending: Bool
+        _ step: BridgeSignInStep, cookies: BridgeSignInStep.Cookies, isSending: Bool
     ) -> some View {
         VStack(alignment: .leading, spacing: Metrics.Spacing.m) {
             MessagingOutOfReach()
@@ -140,7 +149,7 @@ internal struct NetworkReconnectPage: View {
         .background(Palette.bg)
     }
 
-    private func inputStage(_ step: NetworkReconnectStep, isSending: Bool) -> some View {
+    private func inputStage(_ step: BridgeSignInStep, isSending: Bool) -> some View {
         let isFilled: Bool = step.fields.allSatisfy { field in
             !(values[field.id] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
@@ -163,15 +172,25 @@ internal struct NetworkReconnectPage: View {
         }
     }
 
-    private func fieldRow(_ field: NetworkReconnectStep.Field, isSending: Bool) -> some View {
+    /// What iOS can fill in by itself: the person's own number, their address, or the code just texted to them.
+    private static func content(of field: BridgeSignInStep.Field) -> UITextContentType? {
+        switch field.type?.lowercased() {
+        case "email": .emailAddress
+        case "phone_number": .telephoneNumber
+        case "2fa_code": .oneTimeCode
+        default: field.id.lowercased() == "email" ? .emailAddress : nil
+        }
+    }
+
+    private func fieldRow(_ field: BridgeSignInStep.Field, isSending: Bool) -> some View {
         let binding: Binding<String> = Binding(get: { values[field.id] ?? "" }, set: { values[field.id] = $0 })
         return VStack(alignment: .leading, spacing: Metrics.Spacing.xs) {
             Caps(field.name)
             if field.isSecret {
                 SignInField(prompt: field.name, text: binding, content: .password, isSecret: true)
                     .disabled(isSending || life.isOutOfReach)
-            } else if (field.type ?? "").lowercased() == "email" || field.id.lowercased() == "email" {
-                SignInField(prompt: field.name, text: binding, content: .emailAddress, isSecret: false)
+            } else if let content = Self.content(of: field) {
+                SignInField(prompt: field.name, text: binding, content: content)
                     .disabled(isSending || life.isOutOfReach)
             } else {
                 Field(prompt: field.name, text: binding, surface: .sheet)
@@ -184,7 +203,7 @@ internal struct NetworkReconnectPage: View {
         }
     }
 
-    private func waitingStage(_ step: NetworkReconnectStep) -> some View {
+    private func waitingStage(_ step: BridgeSignInStep) -> some View {
         VStack(alignment: .leading, spacing: Metrics.Spacing.l) {
             if let instructions = NetworkReconnectWords.instructions(for: step, of: source), !instructions.isEmpty {
                 Text(instructions).font(.body15).foregroundStyle(Palette.muted)
@@ -201,7 +220,7 @@ internal struct NetworkReconnectPage: View {
         }
     }
 
-    @ViewBuilder private func waitingDisplay(_ display: NetworkReconnectStep.Display, data: String) -> some View {
+    @ViewBuilder private func waitingDisplay(_ display: BridgeSignInStep.Display, data: String) -> some View {
         if display.type == .qrCode {
             HStack {
                 Spacer(minLength: 0)

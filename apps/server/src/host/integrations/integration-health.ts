@@ -6,7 +6,7 @@ import { daysBefore, HOUR } from "../../core/clock";
 import { dayStart, wall } from "../../memory/time/zone-store";
 import type { Newest } from "../../sources/shared/contract";
 import type { Requirement } from "../../wire/integration";
-import type { Tone } from "../status/card";
+import type { Tone } from "../health/card";
 
 /** Received within this, a source reads as live. */
 const LIVE_MS = HOUR;
@@ -75,8 +75,8 @@ export interface IntegrationHealth {
   word: string;
 }
 
-/** A requirement with whether it is met now. */
-export type MetRequirement = Requirement & { done: boolean };
+/** A requirement with whether it is met now. `isUnread`: his credits' balance couldn't be read, which proves nothing of it. */
+export type MetRequirement = Requirement & { done: boolean; isUnread?: true };
 
 /** What an integration's health reads (the reads are the caller's, `host/integrations/integrations.ts`). */
 export type IntegrationFacts = {
@@ -113,10 +113,14 @@ export type IntegrationFacts = {
         | { ok: false; error: string };
       now: number;
     }
-  | { kind: "ai"; online: boolean; host: string }
+  | { kind: "ai"; online: boolean; host: string; isKeyRefused?: boolean }
   | { kind: "voice"; answering: boolean; line: string }
   | { kind: "google" }
 );
+
+/** Why Google couldn't be checked, offline or an inconclusive probe: nothing of his to do. */
+export const GOOGLE_UNCHECKED_WHY =
+  "Could not check Google permissions. Life will try again.";
 
 const nonEmpty = (s: string | undefined): string | undefined =>
   s !== undefined && s !== "" ? s : undefined;
@@ -142,7 +146,7 @@ const unmetRequirementHealthOf = (
     state: "waiting_on_user",
     tone: "bad",
     why: canPhoneReconnect
-      ? "On your phone, open Life → Settings → Messaging."
+      ? "On your phone, open Life → Settings → Phone → More → Messaging networks."
       : requirementWhyOf(unmet),
     word: "can't read",
   };
@@ -190,9 +194,27 @@ export function integrationHealthOf(f: IntegrationFacts): IntegrationHealth {
       word: "not found",
     };
   }
+  // It had a key, and stopped: not one never added.
+  if (f.kind === "ai" && f.isKeyRefused === true) {
+    return {
+      state: "broken",
+      tone: "bad",
+      why: "OpenRouter no longer accepts your key. Sign in to OpenRouter again on your computer.",
+      word: "key refused",
+    };
+  }
   const unmetHealth = unmetRequirementHealthOf(f);
   if (unmetHealth) {
     return unmetHealth;
+  }
+  // Offline says nothing of his sign-in: nothing here asks him to sign in again.
+  if (f.kind === "google" && f.missing === GOOGLE_UNCHECKED_WHY) {
+    return {
+      state: "connecting",
+      tone: "idle",
+      why: GOOGLE_UNCHECKED_WHY,
+      word: "not checked",
+    };
   }
   if (nonEmpty(f.missing) !== undefined) {
     const why = f.missing;
@@ -209,6 +231,10 @@ type PendantFacts = Extract<IntegrationFacts, { kind: "pendant" }>;
 type AiFacts = Extract<IntegrationFacts, { kind: "ai" }>;
 type PaymentsFacts = Extract<IntegrationFacts, { kind: "payments" }>;
 type VoiceFacts = Extract<IntegrationFacts, { kind: "voice" }>;
+
+/** Why a network with its own archive is broken when the archive is the cause: what tells it from its connection. */
+export const archiveWhyOf = (label: string) =>
+  `Life couldn’t read your ${label} archive. Life will try again.`;
 
 /** A source's health: unreadable or bridge down is broken, nothing yet is connecting, else its tone. */
 function sourceHealthOf(f: SourceFacts): IntegrationHealth {
@@ -247,13 +273,16 @@ function sourceHealthOf(f: SourceFacts): IntegrationHealth {
   return { state: "working", tone: t.tone, word: t.word };
 }
 
+/** Why the pendant is broken when its phone is the cause: what tells it from a store Life can't read. */
+export const PHONE_SILENT_WHY = `Your phone hasn't reported to this computer for ${PHONE_SILENT_MS / HOUR} hours.`;
+
 /** The pendant's health: the phone silent or the store unreadable is broken; silent while recording is amber. */
 function pendantHealthOf(f: PendantFacts): IntegrationHealth {
   if (f.phoneSilent) {
     return {
       state: "broken",
       tone: "bad",
-      why: `Your phone hasn't reported to this computer for ${PHONE_SILENT_MS / HOUR} hours.`,
+      why: PHONE_SILENT_WHY,
       word: "phone not reporting",
     };
   }
@@ -368,17 +397,23 @@ function requirementWhyOf(r: StepRequirement): string {
 
 /** Why the Google integration needs attention: revoked accounts, ungranted scopes, or an inconclusive probe. */
 export const googleMissingOf = (
-  google: readonly { address: string; valid: boolean }[],
+  google: readonly {
+    address: string;
+    isUnchecked?: true;
+    valid: boolean;
+  }[],
   short: readonly string[] | null
 ): string | undefined => {
-  const revoked = google.filter((a) => !a.valid).map((a) => a.address);
+  const revoked = google
+    .filter((a) => !a.valid && a.isUnchecked !== true)
+    .map((a) => a.address);
   const shortList = Array.isArray(short) ? short : [];
   if (revoked.length > 0 || shortList.length > 0) {
     const all = [...new Set([...revoked, ...shortList])];
     const suffix = shortList.length > 0 ? " and tick every box." : ".";
     return `Sign in with Google again for ${all.join(", ")}${suffix}`;
   }
-  return Array.isArray(short)
+  return Array.isArray(short) && !google.some((a) => a.isUnchecked === true)
     ? undefined
-    : "Could not check Google permissions. Life will try again.";
+    : GOOGLE_UNCHECKED_WHY;
 };

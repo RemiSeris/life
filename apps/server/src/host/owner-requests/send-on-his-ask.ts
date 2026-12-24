@@ -6,9 +6,13 @@
 
 import { clock } from "../../core/clock";
 import { isSendable } from "../../memory/asks/draft";
-import { effectOf } from "../../memory/ledger/instructions";
+import { effectOf } from "../../memory/matters/instructions";
 import { draftPersonOf } from "../../memory/owner-requests/draft-ask";
-import { requestInstructionsOf } from "../../memory/owner-requests/owner-request-problems";
+import {
+  requestInstructionsOf,
+  withDraftPerson,
+} from "../../memory/owner-requests/owner-request-problems";
+import { TURNED_AWAY } from "../../memory/owner-requests/send-outcome";
 import type { SubmittedRequestForOwner } from "../../memory/owner-requests/submitted-request-events";
 import {
   readAll,
@@ -17,9 +21,9 @@ import {
 import { readSubmittedRequestById } from "../../memory/owner-requests/submitted-requests";
 import type { People } from "../../memory/people/read-people";
 import { readPeople } from "../../memory/people/read-people";
+import { readOpenRequestForOwner } from "../open-requests/open-requests";
 import { answerWithResult } from "./answer-result";
 import { readOwnerRequestResult } from "./answer-result-view";
-import { readOpenRequestForOwner } from "./inbox";
 
 /** The answer door's call (`answerWithResult`): who called and how its steps are reported. */
 type AnswerCall = Parameters<typeof answerWithResult>[2];
@@ -40,6 +44,10 @@ export function sendNowProblemOf(
   if (stateOf(d, clock()) !== "open" || !isSendable(draft)) {
     return { why: "this card has no draft Life can send from this Mac now." };
   }
+  if (draft.replacesMessage !== undefined)
+    return {
+      why: "Every edit needs approval on the card in Life on his phone.",
+    };
   const outgoing = d.options.filter((o) => o.outgoing);
   const [only] = outgoing;
   if (
@@ -71,11 +79,9 @@ export function sendNowProblemOf(
       };
     }
   }
-  const inForce = requestInstructionsOf({
-    draft,
-    matter: d.matter,
-    people: person === null || person === "" ? [] : [person],
-  });
+  const inForce = requestInstructionsOf(
+    withDraftPerson(people, { draft, matter: d.matter })
+  );
   if (effectOf(inForce, "send-on-ask", "ask-before-send") === false) {
     return {
       why: "he asked to approve each message here himself (Always ask before sending).",
@@ -105,8 +111,8 @@ async function readAskedOutcome(id: string) {
 
 /**
  * A card submit of the main session's, answered: a new card as asked, or, for a draft its turn already asked
- * (`isAlreadyAsked`), that card and where it stands. With `isSend`, a retried card still open and never tried is left to
- * `sendCardOnHisAsk`.
+ * (`isAlreadyAsked`), that card and where it stands. With `isSend`, a retried card still open and never handed to its
+ * network (never tried, or only held at its turn, `TURNED_AWAY`, before `send-started`) is left to `sendCardOnHisAsk`.
  */
 export async function withAskedOutcomeOf<
   T extends { id: string; isAlreadyAsked?: true },
@@ -116,7 +122,11 @@ export async function withAskedOutcomeOf<
   }
   const outcome = await readAskedOutcome(asked.id);
   const d = readAll().get(asked.id);
-  return isSend && outcome.state === "open" && (d?.voided ?? []).length === 0
+  return isSend &&
+    outcome.state === "open" &&
+    (d?.voided ?? []).every(
+      (v) => v.notSent?.error === `not sent: ${TURNED_AWAY}`
+    )
     ? { asked, isNew: false, isSendable: true }
     : { asked: { ...asked, ...outcome }, isNew: false, isSendable: false };
 }
@@ -138,7 +148,7 @@ export async function sendCardOnHisAsk(
   if ("why" in problem) {
     return held(problem.why);
   }
-  // The card as the answer door reads it (his inbox's), so the version it checks is the one named, and its `confirm`
+  // The card as the answer door reads it (the open requests'), so the version it checks is the one named, and its `confirm`
   // (a recipient Life only guesses, `withDraftConfirms`) holds it for him too.
   const open = await readOpenRequestForOwner(asked.id);
   if (open.confirm.length > 0) {
@@ -151,6 +161,12 @@ export async function sendCardOnHisAsk(
   if (readAll().get(asked.id)?.handEditedAt !== undefined) {
     return held(
       `he edited ${asked.id} by hand: those words wait for his own Send. If he asked for other words, replace it with \`revises: "${asked.id}"\`.`
+    );
+  }
+  const why = call.heldNow?.();
+  if (why !== undefined) {
+    return held(
+      `${why} If a newer ask of his says to send it, quote that ask whole in \`said\`.`
     );
   }
   // Its outcome (`send`: sent, `not sent:` reopening the card, or `may have gone:`) is the answer door's, as on his tap.

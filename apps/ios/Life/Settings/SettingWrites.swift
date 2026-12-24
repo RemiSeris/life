@@ -1,3 +1,5 @@
+import LifeNavigation
+import LifeReadState
 import LifeWire
 import LifeUI
 import SwiftUI
@@ -6,6 +8,11 @@ extension OutsideThreadDoor? {
     /// His change of `setting` to `value` (null: its reset), the one confirm-and-write of a row and its value page:
     /// "Are you sure?" first when its rules ask, then `write` with whether he confirmed.
     @MainActor func change(_ setting: Setting, to value: SettingValue, write: @escaping (Bool) -> Void) {
+        // Unlock from iPhone is paused: its sheet says why instead.
+        if setting.key == SettingsMap.unlockFromPhone, value.isOn, let self {
+            self.open(.computerUnlock)
+            return
+        }
         guard setting.needsConfirm(to: value) else { write(false); return }
         let shown = value == .null ? setting.default : value
         let title: String
@@ -42,12 +49,6 @@ extension OutsideThreadDoor? {
                 }))
     }
 }
-
-/// A `SettingRow` that writes: his change shows at once and goes through `change_setting` (after "Are you sure?" when
-/// its rules ask), then Life's read; a refusal shows Life's reason under it and the value goes back.
-
-/// A setting typed, picked from a list or with parts, on its own page: its name and "i", then its editor by control
-/// kind; a value with parts reads as its lines (changed through Ask Life).
 
 /// The editor of one value-page setting, writing through the row's confirm-and-write.
 struct LiveSettingEditor: View {
@@ -97,7 +98,7 @@ struct LiveSettingEditor: View {
             RowGroup {
                 ForEach(setting.value.items, id: \.self) { item in
                     Row(title: Setting.words(item) ?? "") {
-                        RowButton(title: GlanceCopy.remove) { change(.list(setting.value.items.filter { $0 != item })) }
+                        RowButton(title: GlanceCopy.remove) { edit { $0.with(item, isIn: false) } }
                     }
                 }
             }
@@ -105,7 +106,7 @@ struct LiveSettingEditor: View {
                 let word = added.trimmingCharacters(in: .whitespaces)
                 guard !word.isEmpty else { return }
                 // The word stays in the field until Life keeps it, so a refused save loses nothing.
-                change(.list(setting.value.items + [.string(word)])) { added = "" }
+                edit({ $0.with(.string(word), isIn: true) }) { added = "" }
             }
         case .multi(let options):
             RowGroup {
@@ -114,10 +115,12 @@ struct LiveSettingEditor: View {
                     let label = setting.words(.string(option)) ?? option
                     Row(title: label) {
                         RowSwitch(title: label, isOn: isOn) { on in
-                            change(
+                            // In Life's own order, whatever order he picks them in.
+                            edit { held in
                                 .list(
-                                    options.filter { $0 == option ? on : setting.value.items.contains(.string($0)) }
-                                        .map(SettingValue.string)))
+                                    options.filter { $0 == option ? on : held.items.contains(.string($0)) }
+                                        .map(SettingValue.string))
+                            }
                         }
                     }
                 }
@@ -155,13 +158,22 @@ struct LiveSettingEditor: View {
         }
     }
 
-    /// His change through the row's confirm-and-write; `kept` once Life took it.
-    private func change(_ value: SettingValue, kept: @escaping () -> Void = {}) {
+    /// His change through the row's confirm-and-write.
+    private func change(_ value: SettingValue) {
         door.change(setting, to: value) { confirmed in
             failure = nil
+            Task { failure = await life.changeSetting(setting, to: value, confirmed: confirmed).refusal }
+        }
+    }
+
+    /// The same for one item of a list, made to the list Life holds when it is sent; `kept` once Life took it.
+    private func edit(_ change: @escaping (SettingValue) -> SettingValue, kept: @escaping () -> Void = {}) {
+        door.change(setting, to: change(setting.value)) { confirmed in
+            failure = nil
             Task {
-                failure = await life.changeSetting(setting, to: value, confirmed: confirmed)
-                if failure == nil { kept() }
+                let save = await life.changeSetting(setting, confirmed: confirmed, by: change)
+                failure = save.refusal
+                if save == .saved { kept() }
             }
         }
     }

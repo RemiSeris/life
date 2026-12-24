@@ -6,7 +6,7 @@ import SwiftUI
 import UIKit
 import WebKit
 
-/// Process-wide cached `WKContentRuleList` so `LazyVStack` remounts never re-compile rules asynchronously.
+/// Process-wide cached `WKContentRuleList` so a turn drawn again never compiles its rules again.
 @MainActor
 private enum RichVisualRuleCache {
     static var cached: WKContentRuleList?
@@ -188,17 +188,19 @@ enum VisualSlotState: Equatable {
 /// Isolated offline WebKit renderer for `LifeBlock.Visual` across all Life surfaces.
 /// Sole owner of `VisualLoadingCanvas`, height+paint synchronization, per-visual `.nonPersistent()` isolation,
 /// fail-closed `WKContentRuleList` + CSP + WebRTC lockdown, `.defaultClient` height & trusted-link bridges,
-/// width-bucketed snapshot backing for zero-blink `LazyVStack` scrolling, and literal fallback on failure, or in the kept room while slow.
+/// width-bucketed snapshot backing so a turn drawn again never blinks, and literal fallback on failure, or in the kept room while slow.
 struct RichVisualView: View {
     let state: VisualSlotState
+    /// Takes its picture for the row under it; none where no row is drawn.
+    let camera: VisualCamera?
 
-    init(state: VisualSlotState) {
-        self.state = state
+    init(state: VisualSlotState, camera: VisualCamera? = nil) {
+        (self.state, self.camera) = (state, camera)
         _wasStreaming = State(initialValue: state == .loading)
     }
 
     init(visual: LifeBlock.Visual) {
-        self.state = .ready(visual)
+        (self.state, self.camera) = (.ready(visual), nil)
         _wasStreaming = State(initialValue: false)
     }
 
@@ -216,6 +218,10 @@ struct RichVisualView: View {
     @State private var containerWidth: CGFloat = RichVisualHeightStore.shared.lastKnownWidth
 
     private var visual: LifeBlock.Visual? { state.visual }
+
+    private var phase: VisualCamera.Phase {
+        lifecycle.failed ? .failed : lifecycle.hasPainted ? .ready : .drawing
+    }
 
     private var digest: String {
         visual.map { RichVisualDigest.of($0.html) } ?? ""
@@ -260,7 +266,7 @@ struct RichVisualView: View {
                     // Show the width-matched snapshot only while WebKit is painting/reloading (never underneath a
                     // live painted visual, which would ghost interactive updates). Reserve the animated blur
                     // `VisualLoadingCanvas` for live streaming turns; settled visuals entering during scroll use a
-                    // zero-animation static card so `LazyVStack` scrolling incurs zero GPU blur cost.
+                    // zero-animation static card so scrolling incurs zero GPU blur cost.
                     if visual == nil || !lifecycle.hasPainted {
                         if let snapshot = cachedSnapshot {
                             Color.clear
@@ -295,6 +301,7 @@ struct RichVisualView: View {
                     if let visual, let ruleList {
                         RichVisualWebViewRepresentable(
                             visual: visual,
+                            camera: camera,
                             digest: digest,
                             ruleList: ruleList,
                             isDark: colorScheme == .dark,
@@ -305,48 +312,16 @@ struct RichVisualView: View {
                             allowsScroll: overflowsHorizontally || effectiveHeight >= RichVisualWebKit.maxHeight,
                             onMetrics: { metrics in
                                 overflowsHorizontally = metrics.overflowsHorizontally
-                                let moves = lifecycle.receiveHeight(
-                                    metrics.height, hasKnownHeight: measuredHeight != nil)
-                                guard
-                                    moves,
-                                    RichVisualWebKit.shouldApplyPostPaintHeight(
-                                        current: measuredHeight,
-                                        next: metrics.height,
-                                        hasPainted: lifecycle.hasPainted
-                                    )
-                                else { return }
-                                let shouldAnimate = cachedSnapshot == nil && !reduceMotion && !lifecycle.hasPainted
-                                if shouldAnimate {
-                                    withAnimation(.easeInOut(duration: 0.35)) {
-                                        measuredHeight = metrics.height
-                                        lifecycle.markMeasuredHeight()
-                                    }
-                                } else {
-                                    var tx = Transaction()
-                                    tx.disablesAnimations = true
-                                    withTransaction(tx) {
-                                        measuredHeight = metrics.height
-                                        lifecycle.markMeasuredHeight()
-                                    }
+                                if !lifecycle.hasPainted {
+                                    advance { $0.holdHeight(metrics.height) }
+                                } else if RichVisualWebKit.shouldApplyPostPaintHeight(
+                                    current: measuredHeight, next: metrics.height, hasPainted: true)
+                                {
+                                    measuredHeight = metrics.height
                                 }
                             },
                             onCommittedPaint: {
-                                if !lifecycle.hasPainted {
-                                    // Kept only here: a height after the paint can be a part he opened.
-                                    let resting = lifecycle.heldHeight
-                                    if let resting {
-                                        RichVisualHeightStore.shared.store(resting, for: cacheKey, digest: digest)
-                                    }
-                                    if cachedSnapshot != nil || reduceMotion {
-                                        measuredHeight = resting ?? measuredHeight
-                                        lifecycle.markFinishedNavigation()
-                                    } else {
-                                        withAnimation(.easeInOut(duration: 0.35)) {
-                                            measuredHeight = resting ?? measuredHeight
-                                            lifecycle.markFinishedNavigation()
-                                        }
-                                    }
-                                }
+                                if !lifecycle.hasPainted { advance { $0.markFinishedNavigation() } }
                             },
                             onTrustedLink: { bareRef in
                                 if let url = URL.lifeOpen(bareRef) {
@@ -388,6 +363,9 @@ struct RichVisualView: View {
             measuredHeight = RichVisualHeightStore.shared.exactHeight(for: cacheKey)
             lifecycle.dropHeldHeight()
         }
+        .onChange(of: phase, initial: true) { _, phase in
+            camera?.phase = phase
+        }
         .onChange(of: state == .loading) { _, isLoading in
             if isLoading { wasStreaming = true }
         }
@@ -412,6 +390,21 @@ struct RichVisualView: View {
             // Only time on screen counts: WebKit draws nothing in the background.
             guard visual != nil, scenePhase == .active else { return }
             await waitForRenderTimeout(generation: lifecycle.reloadGeneration)
+        }
+    }
+
+    /// Takes one step toward the reveal. The step that paints moves the row once, to its resting height, as the placeholder
+    /// and the visual cross-fade; nothing moves before it.
+    private func advance(_ step: (inout RichVisualLifecycle) -> Void) {
+        var next = lifecycle
+        step(&next)
+        let resting = next.hasPainted ? next.heldHeight : nil
+        // Kept only here: a height after the paint can be a part he opened.
+        if let resting { RichVisualHeightStore.shared.store(resting, for: cacheKey, digest: digest) }
+        let fades = next.hasPainted && cachedSnapshot == nil && !reduceMotion
+        withAnimation(fades ? .easeInOut(duration: 0.35) : nil) {
+            lifecycle = next
+            measuredHeight = resting ?? measuredHeight
         }
     }
 
@@ -580,6 +573,7 @@ private struct RichVisualWebViewRepresentable: UIViewRepresentable {
     }
 
     let visual: LifeBlock.Visual
+    let camera: VisualCamera?
     let digest: String
     let ruleList: WKContentRuleList
     let isDark: Bool
@@ -635,6 +629,7 @@ private struct RichVisualWebViewRepresentable: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         context.coordinator.webView = webView
+        camera?.webView = webView
         return webView
     }
 

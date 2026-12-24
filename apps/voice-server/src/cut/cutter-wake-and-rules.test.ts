@@ -4,6 +4,7 @@ import { events } from "@voice/db/schema";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 
+import { askIdOfWake, readHeyLifeAsk } from "../store/hey-life-asks";
 import { setSwitches } from "../store/switches";
 import {
   CUTTER_AUTH,
@@ -60,7 +61,7 @@ test("a wake needs a proven pause after the greeting, even when the phone stops 
     sent: number,
     greeting: { end: number; start: number },
     open = [span(0, 4)]
-  ) => blockFrom(open, 0, sent, sent, 8000, [], greeting);
+  ) => blockFrom(open, 0, sent, sent, 8000, [], [greeting]);
   expect(close(4000, { end: 1500, start: 1000 }).last).toBeNull();
   expect(close(5999, { end: 1500, start: 1000 }).last).toBeNull();
   expect(close(6000, { end: 1500, start: 1000 })).toEqual({
@@ -120,11 +121,21 @@ test("a wake needs a proven pause after the greeting, even when the phone stops 
 test("his speech ending after a wake closes its block at once, with no pause proven", () => {
   // The phone sent nothing past the fragment (sent 4 s): no 2 s pause is proven.
   const close = (speechEnd: number | undefined, open = [span(0, 4)]) =>
-    blockFrom(open, 0, 4000, 4000, 8000, [], {
-      end: 1500,
-      start: 1000,
-      ...(speechEnd !== undefined && { speechEnd }),
-    });
+    blockFrom(
+      open,
+      0,
+      4000,
+      4000,
+      8000,
+      [],
+      [
+        {
+          end: 1500,
+          start: 1000,
+          ...(speechEnd !== undefined && { speechEnd }),
+        },
+      ]
+    );
   expect(close(undefined).last).toBeNull();
   // Not yet: the fragment holds kept speech only to 4 s.
   expect(close(4500).last).toBeNull();
@@ -132,24 +143,104 @@ test("his speech ending after a wake closes its block at once, with no pause pro
   // Pre-wake speech still goes first as its own block, then the wake's, which closes at the fragment reaching it.
   const open = [span(0, 4), span(5, 3), span(8, 3)];
   const marked = { end: 6200, speechEnd: 7500, start: 5500 };
-  expect(blockFrom(open, 0, 8000, 8000, 9000, [], marked).last).toBe(0);
-  expect(blockFrom(open, 1, 8000, 8000, 9000, [], marked).last).toBe(1);
+  expect(blockFrom(open, 0, 8000, 8000, 9000, [], [marked]).last).toBe(0);
+  expect(blockFrom(open, 1, 8000, 8000, 9000, [], [marked]).last).toBe(1);
   // His kept speech ended before the speech end: a later fragment starting past it never closes the wake's block.
   expect(
-    blockFrom([span(0, 3), span(3.5, 2)], 0, 5500, 5500, 9000, [], {
-      end: 1500,
-      speechEnd: 3200,
-      start: 1000,
-    }).last
+    blockFrom(
+      [span(0, 3), span(3.5, 2)],
+      0,
+      5500,
+      5500,
+      9000,
+      [],
+      [
+        {
+          end: 1500,
+          speechEnd: 3200,
+          start: 1000,
+        },
+      ]
+    ).last
   ).toBeNull();
   // Without a greeting in the block, a speech end closes nothing.
   expect(
-    blockFrom([span(0, 4)], 0, 4000, 4000, 8000, [], {
-      end: 9500,
-      speechEnd: 3000,
-      start: 9000,
-    }).last
+    blockFrom(
+      [span(0, 4)],
+      0,
+      4000,
+      4000,
+      8000,
+      [],
+      [
+        {
+          end: 9500,
+          speechEnd: 3000,
+          start: 9000,
+        },
+      ]
+    ).last
   ).toBeNull();
+});
+
+test("a second wake never keeps the first one's block open", () => {
+  const first = { end: 1500, speechEnd: 3200, start: 1000 };
+  const second = { end: 9500, start: 9000 };
+  const open = [span(0, 4), span(8.5, 3)];
+  const close = (from: number, sent: number, greetings = [first, second]) =>
+    blockFrom(open, from, sent, sent, 16_000, [], greetings).last;
+  // The first closes at its own speech end, the second waits for its own pause.
+  expect(close(0, 11_500)).toBe(0);
+  expect(close(1, 11_500)).toBeNull();
+  expect(close(1, 13_500)).toBe(1);
+  // Said twice in one stretch: the first greeting anchors it, so nothing splits between them.
+  expect(
+    blockFrom(
+      [span(0, 4), span(4.5, 3)],
+      0,
+      9500,
+      9500,
+      16_000,
+      [],
+      [
+        { end: 1500, start: 1000 },
+        { end: 5500, start: 5000 },
+      ]
+    ).last
+  ).toBe(1);
+});
+
+test("a closed speech end posted by the phone closes the ask it belongs to, an open one never does", async () => {
+  setSwitches(h.env.db, { heyLife: true });
+  const app = h.build();
+  const greeting = (pieceA.map.segments[1]?.[0] ?? 0) + 500;
+  const postEnd = async (at: number, closed?: boolean) => {
+    const response = await app.request(
+      `/sources/${CUTTER_SOURCE}/wakes/speech-end`,
+      {
+        body: JSON.stringify({
+          closed,
+          speechEnd: new Date(at).toISOString(),
+          start: new Date(greeting).toISOString(),
+        }),
+        headers: { ...CUTTER_AUTH, "Content-Type": "application/json" },
+        method: "POST",
+      }
+    );
+    expect(await response.json()).toEqual({ accepted: true });
+    const ask = askIdOfWake(h.env.db, greeting);
+    return ask === null ? null : readHeyLifeAsk(h.env.db, ask)?.closedAt;
+  };
+  try {
+    expect((await h.putFragment(app, pieceA)).status).toBe(200);
+    await postWake(app, CUTTER_SOURCE, greeting, greeting + 1000);
+    expect(await postEnd(greeting + 2000)).toBeNull();
+    expect(await postEnd(greeting + 2500, true)).toEqual(
+      new Date(greeting + 2500)
+    );
+  } finally {
+    await app.s.worker.stop();
+  }
 });
 
 test("a speech end is taken only for the wake the server holds", async () => {
@@ -280,20 +371,40 @@ test("he spoke on after his speech end: the block after the wake's closes at his
   const later = [span(6, 3), span(9.5, 2)];
   // No speech end in it: it waits for a pause the phone proves.
   expect(
-    blockFrom(later, 0, 11_500, 11_500, 12_000, [], greeting).last
+    blockFrom(later, 0, 11_500, 11_500, 12_000, [], [greeting]).last
   ).toBeNull();
   expect(
-    blockFrom(later, 0, 11_500, 11_500, 12_000, [], {
-      ...greeting,
-      speechEnd: 8800,
-    })
+    blockFrom(
+      later,
+      0,
+      11_500,
+      11_500,
+      12_000,
+      [],
+      [
+        {
+          ...greeting,
+          speechEnd: 8800,
+        },
+      ]
+    )
   ).toEqual({ last: 0, onSilence: false, wakeAt: null });
   // A speech end in no fragment of it closes nothing.
   expect(
-    blockFrom(later, 0, 11_500, 11_500, 12_000, [], {
-      ...greeting,
-      speechEnd: 9200,
-    }).last
+    blockFrom(
+      later,
+      0,
+      11_500,
+      11_500,
+      12_000,
+      [],
+      [
+        {
+          ...greeting,
+          speechEnd: 9200,
+        },
+      ]
+    ).last
   ).toBeNull();
 });
 
@@ -446,7 +557,12 @@ test("a live wake hint only accelerates its own source when the switch is on, wi
           z.object({
             id: z.string(),
             wakeRange: z
-              .object({ end: z.string(), start: z.string() })
+              .object({
+                closed: z.boolean(),
+                end: z.string(),
+                speechEnd: z.string().nullable(),
+                start: z.string(),
+              })
               .nullable(),
           })
         ),
@@ -459,7 +575,9 @@ test("a live wake hint only accelerates its own source when the switch is on, wi
       );
     expect(changes.presses).toEqual([]);
     expect(changes.jobs.find((j) => j.id === job?.id)?.wakeRange).toEqual({
+      closed: false,
       end: new Date(greeting + 1000).toISOString(),
+      speechEnd: null,
       start: new Date(greeting).toISOString(),
     });
   } finally {

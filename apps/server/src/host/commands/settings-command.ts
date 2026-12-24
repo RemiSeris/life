@@ -5,14 +5,12 @@ import { settings } from "../../core/settings";
 import { hostPlatform } from "../platform/host-platform";
 import { liftNeverSleep } from "../platform/never-sleep";
 import { installUnlock, removeUnlock } from "../platform/unlock-mac";
-import {
-  changeSetting,
-  readSettingsView,
-  SettingsQuery,
-} from "../settings/settings-gate";
+import { changeSetting } from "../settings/settings-gate";
 import { SETUP_SETTINGS } from "../settings/setup-settings";
 import { openMacSetupStep } from "../setup/mac-steps";
+import { readSettingsView, SettingsQuery } from "../setup/settings-view";
 import { createSetupReporter } from "../setup/setup-reporting";
+import { chooseOnOverview } from "../status/overview-controls";
 import type { ExitSlot } from "./cli-output";
 import { addSub, printJson, refusingCommand } from "./cli-output";
 
@@ -96,6 +94,19 @@ export function buildSettingsCommand(slot: ExitSlot): Command {
       }
       throw notDone("unlock takes install or remove.");
     })
+  );
+  // One choice of a panel's control in Life's window, by the ids its answer gave; `--confirmed` once he said yes there.
+  addSub(
+    cmd,
+    "choose <control> <choice>",
+    slot,
+    (control: string, choice: string, opts: { confirmed?: boolean }) =>
+      refusingCommand(async () =>
+        printJson(
+          await chooseOnOverview(control, choice, opts.confirmed === true)
+        )
+      ),
+    { options: ["--confirmed"] }
   );
   addSub(
     cmd,

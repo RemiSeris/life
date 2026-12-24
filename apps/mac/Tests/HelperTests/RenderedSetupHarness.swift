@@ -23,7 +23,7 @@ internal enum RenderedSetupHarness {
 
     internal static func makeInfo(
         started: Bool, paired: Bool, aiOverview: [String: Any]? = nil, fullDiskAccess: Bool? = true,
-        transcriptionStatus: String? = nil
+        transcriptionStatus: String? = nil, merging extra: [String: Any] = [:]
     ) throws -> Info {
         let raw: Data = try Data(contentsOf: wireFixturesDir.appending(path: "life_app.json"))
         var obj: [String: Any] = try #require(JSONSerialization.jsonObject(with: raw) as? [String: Any])
@@ -38,6 +38,7 @@ internal enum RenderedSetupHarness {
         obj["supervised"] = []
         obj["status"] = ["key": "made-up", "url": "http://invalid.test/"]
         if let aiOverview { obj["aiOverview"] = aiOverview }
+        obj.merge(extra) { _, new in new }
         let encoded: Data = try JSONSerialization.data(withJSONObject: obj)
         return try JSONDecoder.life().decode(Info.self, from: encoded)
     }
@@ -58,12 +59,14 @@ internal enum RenderedSetupHarness {
         return try JSONDecoder.life().decode(Integration.self, from: encoded)
     }
 
-    internal static func makeSupervisor(info: Info, integrations: [Integration]) -> Supervisor {
+    internal static func makeSupervisor(
+        info: Info, integrations: @autoclosure @escaping @MainActor () -> [Integration]
+    ) -> Supervisor {
         Supervisor(
             readInfo: { .success(info) },
             process: { _ in Process() },
             refreshVoice: { 0 },
-            readIntegrations: { _ in .success(integrations) },
+            readIntegrations: { _ in .success(integrations()) },
             readHandoffs: { _, _, waitMs in
                 if waitMs > 0 { try? await Task.sleep(for: .milliseconds(waitMs)) }
                 return .success(ComputerHandoffsReply(handoffs: [], version: "0"))
@@ -78,16 +81,18 @@ internal enum RenderedSetupHarness {
 
     internal static func makeHost(
         defaults: UserDefaults,
+        progress: SetupProgress = SetupProgress { _ in (0, "", "") },
         sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         stream: @escaping @MainActor ([String], @escaping @MainActor (String) -> Void) async -> Int32 = { _, _ in 0 },
         computer: @escaping @MainActor () async -> Result<Computer, HelperReadFailure> = { .failure(.unreachable) },
         languageMode: @escaping @MainActor ([String], Bool) async -> Result<LanguageMode, HelperReadFailure> = { _, _ in
             .failure(.unreachable)
         },
+        playClip: @escaping @MainActor (Data?) -> Bool = { _ in true },
         run: @escaping @MainActor ([String], String?) async -> SetupHost.Ran
     ) -> SetupHost {
         SetupHost(
-            progress: SetupProgress { _ in (0, "", "") },
+            progress: progress,
             run: run,
             stream: stream,
             computer: computer,
@@ -97,7 +102,7 @@ internal enum RenderedSetupHarness {
                 // no browser opened in tests
             },
             activate: {
-                // activation verified via SetupWindow.policy
+                // activation verified via SetupWindow.activate
             },
             closeWindow: {
                 // window close verified directly
@@ -107,7 +112,8 @@ internal enum RenderedSetupHarness {
             },
             qrImage: { QR.image($0) },
             defaults: defaults,
-            sleep: sleep)
+            sleep: sleep,
+            playClip: playClip)
     }
 
     internal static func accessibilityTree(of root: AnyObject) -> [AnyObject] {
@@ -171,8 +177,11 @@ internal enum RenderedSetupHarness {
         host.layoutSubtreeIfNeeded()
         host.displayIfNeeded()
         _ = host.accessibilityHitTest(NSPoint(x: host.bounds.midX, y: host.bounds.midY))
-        await Task.yield()
-        try? await Task.sleep(for: .milliseconds(80))
+        // Several short turns, not one long one: work that hops between actors gets on even on a busy Mac.
+        for _ in 0..<4 {
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(20))
+        }
         host.window?.layoutIfNeeded()
         host.layoutSubtreeIfNeeded()
         host.displayIfNeeded()
@@ -185,5 +194,21 @@ internal enum RenderedSetupHarness {
         view.cacheDisplay(in: view.bounds, to: rep)
         let data = try #require(rep.representation(using: .png, properties: [:]))
         try data.write(to: url)
+    }
+}
+
+extension MenuBar {
+    /// The menu with nothing behind its two window rows.
+    internal static func made(
+        _ supervisor: Supervisor,
+        openLife: @escaping () -> Void = {
+            // no window in tests
+        }
+    ) -> MenuBar {
+        MenuBar(
+            supervisor: supervisor, updates: nil, openLife: openLife,
+            quit: {
+                // tests never quit
+            })
     }
 }

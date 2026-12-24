@@ -11,6 +11,7 @@ import { begin, checkedEntries, chunks, readsOf } from "../../memory/runs/run";
 import type { FilterReading } from "../../records/chat-filter-reading";
 import type { ChatFilter } from "../../records/chat-mark";
 import type { ChatMessage } from "../../wire/chat-message";
+import { spendGuard } from "../health/spending";
 import { chatFiltersOf, filterDigestOf } from "../messaging/chat-filter-change";
 import {
   isJudged,
@@ -23,7 +24,6 @@ import { chatFoldReader } from "../messaging/chat-fold";
 import { chatRowNameOf, personOfChat } from "../messaging/chat-list";
 import type { MessagingOf } from "../messaging/chat-marks";
 import { messagingNow, readChatMarks } from "../messaging/chat-marks";
-import { spendGuard } from "../status/spending";
 
 // The one maker of chat filter readings (glossary): a watcher job (`watch-jobs.ts`) that asks a model, for the chats that
 // moved, which of his filters each one matches, in his words. The model alone judges; code picks who is asked and when,
@@ -97,9 +97,9 @@ async function askModel(
   }
 }
 
-const depsNow = (): ChatFilterDeps => ({
+export const chatFilterDepsNow = (fold = chatFoldReader()): ChatFilterDeps => ({
   ask: askModel,
-  fold: chatFoldReader(),
+  fold,
   guard: async () => {
     await spendGuard();
   },
@@ -216,7 +216,7 @@ export function filterReadingsOf(
 }
 
 /** The job's state across passes, and its pass. */
-export function chatFilterReader(deps: ChatFilterDeps = depsNow()) {
+export function chatFilterReader(deps: ChatFilterDeps = chatFilterDepsNow()) {
   const failed = new Map<string, { at: number; count: number }>();
   let isRunning = false;
   let pausedUntil = 0;

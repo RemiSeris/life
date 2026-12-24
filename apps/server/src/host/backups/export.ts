@@ -14,9 +14,10 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, join, relative } from "node:path";
+import { basename, join, relative, sep } from "node:path";
 
 import { STORE_VERSION } from "../../agent-service-reads/agent-service-shape";
+import { ASK_FILES_DIR } from "../../agent-service-reads/ask-files";
 import { CHAT_FILES } from "../../core/chat-file-token";
 import { clock } from "../../core/clock";
 import { isThere, writeJson } from "../../core/files";
@@ -28,7 +29,11 @@ import {
   CHAT_CHANGES_WRITTEN,
   CHAT_FILTER_READINGS,
   CHAT_LEASES,
+  MESSAGE_TRANSLATIONS,
+  MESSAGE_TRANSLATIONS_WRITTEN,
   EMBEDDED_T3_BASE,
+  EXPORT_UPLOADS_DIR,
+  FIRST_MESSAGE_STATE,
   IMESSAGE_CLI_DIR,
   LIFE_CODE_DIR,
   LIFE_STATE_DIR,
@@ -41,11 +46,14 @@ import { slashed } from "../../core/platform";
 import { execOk } from "../../core/proc";
 import { SECRET_DIRS, SECRETS } from "../../core/secret";
 import { copyDb, openReadOnly } from "../../core/sqlite";
-import { DERIVED_STORES } from "../../memory/store/derived-stores";
+import { DERIVED_STORES } from "../../memory/derived-stores";
+import { SEND_FILES_DIR } from "../../memory/owner-requests/send-files";
 import { LOCK, locked } from "../../memory/store/memory-lock";
 import { ARCHIVED } from "../../memory/units/sources";
 import { ARCHIVE, archiveDb } from "../../sources/archive/archived";
-import { storeFiles, WATCH } from "../../sources/voice-server/voice-store";
+import { storeFiles, WATCH } from "../../voice-server/voice-store";
+import { IMPORTS_DIR } from "../integrations/unfinished-imports";
+import { DRAFT_FILES_DIR } from "../owner-requests/draft-files";
 import { isEmpty } from "../setup/init";
 
 // A whole copy of what Life holds, as a folder (`stage`): `bun life export <dir>`, the app's Export…, and the folder
@@ -59,7 +67,7 @@ export const FORMAT = 1;
 export const pathIn = (dir: string, p: string) => slashed(relative(dir, p));
 
 /**
- * In Life's state but never exported: rebuilt (every store memory derives, `DERIVED_STORES`, the chat files' cache, `chat-sync`'s changes and their stamp, what his chat filters made of each chat, open-chat leases, `imessage-cli`), the watcher's store (copied whole on its own), the
+ * In Life's state but never exported: rebuilt (every store memory derives, `DERIVED_STORES`, the chat files' cache, `chat-sync`'s changes and their stamp, what his chat filters made of each chat, the messages translated for him and their stamp, open-chat leases, `imessage-cli`), an unfinished import's unpacked export (`IMPORTS_DIR`: his file is still where he chose it), the watcher's store (copied whole on its own), the
  * secrets and the embedded T3 server's whole base folder (its settings, sign-ins, provider homes, journals; named in `leftOut`).
  */
 /** Ephemeral updater, recovery, and migration-backup folders inside Life's state: never exported or restored. */
@@ -79,12 +87,18 @@ const KEPT_OUT = [
   CHAT_CHANGES_WRITTEN,
   CHAT_FILTER_READINGS,
   CHAT_LEASES,
+  MESSAGE_TRANSLATIONS,
+  MESSAGE_TRANSLATIONS_WRITTEN,
   IMESSAGE_CLI_DIR,
+  FIRST_MESSAGE_STATE,
   VISUALS_STATE_DIR,
+  SEND_FILES_DIR,
   EMBEDDED_T3_BASE,
   HOST_UPDATE_STATE,
   MIGRATIONS_BACKUP_STATE,
   INSTRUCTIONS_V1_BACKUP_STATE,
+  EXPORT_UPLOADS_DIR,
+  IMPORTS_DIR,
   ...Object.values(SECRETS),
   ...Object.values(SECRET_DIRS),
 ].map((p) => pathIn(LIFE_STATE_DIR, p));
@@ -99,7 +113,7 @@ export const NEVER_RESTORED_PREFIXES = [
 ] as const;
 /** Temporary migration backup files at Life's own designated state locations (never inside project/data/archive folders). */
 export const isMigrationBackupFile = (p: string): boolean =>
-  /^(?:settings\.json\.before-flash-[^/]+|agent-service\/agent-service-before-[^/]+)$/u.test(
+  /^(?:settings\.json\.before-(?:flash|conversion)-[^/]+|agent-service\/agent-service-before-[^/]+)$/u.test(
     p
   );
 /** Whether `p`, a path in Life's state, is kept out or inside a kept-out folder. */
@@ -110,8 +124,18 @@ const isKeptOut = (p: string) =>
 const PROJECTS_IN_STATE = pathIn(LIFE_STATE_DIR, PROJECT_WORK_FOLDERS);
 /** Inside a project's work folder, never exported: its `.git` (history is not backed up: life#1607), its secret files (any name starting `.env`) and its installed packages and build caches (its agent reinstalls packages after a restore; the owner, 28 Nov 2026). */
 const PROJECT_KEPT_OUT = /(^|\/)(node_modules|\.git|\.cache|\.env[^/]*)(\/|$)/;
-/** Life's own leftovers, never exported; a project's files of these names are its own, and kept. */
+/** Life's own leftovers, never exported; a project's or a draft's files of these names are its own, and kept. */
 const KEPT_OUT_END = [".bak", ".lock", ".tmp"];
+/** Whether the state file `from`, outside any project, is Life's own leftover or half uploaded: a draft's file has the name he gave it. */
+const isLeftover = (from: string): boolean => {
+  if (from.startsWith(join(DRAFT_FILES_DIR, sep))) {
+    return false;
+  }
+  return (
+    KEPT_OUT_END.some((e) => from.endsWith(e)) ||
+    (from.startsWith(join(ASK_FILES_DIR, sep)) && from.endsWith(".part"))
+  );
+};
 /** A store's files beside it: its copy (`copyDb`) is one whole file, and a rollback journal left beside it would be rolled onto that copy at its first open. */
 const DB_SIDE_FILES = ["-wal", "-shm", "-journal"];
 // SQLite file format sections 3 and 4.1. A project may also have a plain file named like a journal.
@@ -232,7 +256,7 @@ const stageFile = (
 ): "skip" | "copy" => {
   if (
     isDbSideFile(from, isProject, stores) ||
-    (!isProject && KEPT_OUT_END.some((e) => from.endsWith(e)))
+    (!isProject && isLeftover(from))
   ) {
     return "skip";
   }
@@ -331,9 +355,16 @@ export const readDataHead = async (data: string) =>
       ).trim()
     : null;
 
-/** Whether `p` inside a staged folder is a Life SQLite store (never owner `data/`, `archive/media/`, or `state/projects/`). */
+/** The files he attached to his asks and drafts, inside Life's state: his bytes as they are, a broken database too. */
+const HIS_FILES_IN_STATE = [ASK_FILES_DIR, DRAFT_FILES_DIR].map((dir) =>
+  pathIn(LIFE_STATE_DIR, dir)
+);
+
+/** Whether `p` inside a staged folder is a Life SQLite store (never owner `data/`, `archive/media/`, `state/projects/`, or a file he attached). */
 const isLifeStorePath = (p: string): boolean =>
-  (p.startsWith("state/") && !p.startsWith(`state/${PROJECTS_IN_STATE}/`)) ||
+  (p.startsWith("state/") &&
+    !p.startsWith(`state/${PROJECTS_IN_STATE}/`) &&
+    !HIS_FILES_IN_STATE.some((dir) => p.startsWith(`state/${dir}/`))) ||
   (p.startsWith("archive/") && !p.startsWith("archive/media/"));
 
 /** What a staged folder holds: lines per JSONL file of his data, rows per table of each Life store, the data's commit. */
@@ -436,7 +467,10 @@ function stageStores(dir: string, copies: ProjectCopies): void {
   // A kept-out store there was copied under the lock, as it stays.
   const state = join(dir, "state");
   for (const p of filesUnder(state).filter(
-    (f) => !isKeptOut(f) && isDb(join(state, f))
+    (f) =>
+      !isKeptOut(f) &&
+      (isInProject(f) || isLifeStorePath(`state/${f}`)) &&
+      isDb(join(state, f))
   )) {
     const staged = join(state, p);
     const from = join(LIFE_STATE_DIR, p);

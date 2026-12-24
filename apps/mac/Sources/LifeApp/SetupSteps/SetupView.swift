@@ -62,12 +62,11 @@ struct SetupView: View {
                     Text("Starting Life…").font(Brand.sans(Brand.TextSize.line))
                 }
             }
-        } else if let closing = setup.closingState {
-            ConnectedStep(setup: setup, state: closing)
         } else {
             switch setup.step {
             case .computer: ComputerStep(setup: setup)
             case .fullDiskAccess: FullDiskAccessStep(setup: setup)
+            case .computerScreen: ComputerScreenStep(setup: setup)
             case .you: YouStep(setup: setup)
             case .ai: AIStep(setup: setup)
             case .langs: LangsStep(setup: setup)
@@ -80,6 +79,7 @@ struct SetupView: View {
             case .address: AddressStep(setup: setup)
             case .agents: AgentsStep(setup: setup)
             case .unlock: UnlockStep(setup: setup)
+            case .voice: VoiceStep(setup: setup)
             }
         }
     }

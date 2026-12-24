@@ -56,6 +56,8 @@ struct SetupReplayGateway: WebAddressGateway {
     var afterWrite: (() -> Void)?
     /// Holds a helper run until it returns, as a sign-in waiting on his browser does.
     var holdRun: (@MainActor ([String]) async -> Void)?
+    /// A long wait that passes at once: a helper read's limit.
+    var passedLimit: Duration?
     /// Optional hook invoked on each supervisor `readInfo` (including `restart()`), plus total read count.
     var onReadInfo: (@MainActor () async -> Void)?
     var readInfoCount = 0
@@ -90,7 +92,9 @@ struct SetupReplayGateway: WebAddressGateway {
     func setup(
         step: SetupStep? = nil, gateway: any WebAddressGateway = SetupReplayGateway(),
         pageID: String? = nil,
-        streamHandler: (@MainActor ([String], @escaping @MainActor (String) -> Void) async -> Int32)? = nil
+        streamHandler: (@MainActor ([String], @escaping @MainActor (String) -> Void) async -> Int32)? = nil,
+        isWindowVisible: @escaping @MainActor () -> Bool = { true },
+        playClip: @escaping @MainActor (Data?) -> Bool = { _ in true }
     ) -> Setup {
         Setup(
             supervisor: supervisor, step: step,
@@ -122,8 +126,10 @@ struct SetupReplayGateway: WebAddressGateway {
                 defaults: defaults,
                 sleep: { wait in
                     // The 3 s after a pairing passes at once; the code's 5 minutes don't pass in a test.
-                    if wait > .seconds(10) { try await Task.sleep(for: wait) }
-                }),
+                    if wait > .seconds(10), wait != self.passedLimit { return try await Task.sleep(for: wait) }
+                    // A poll whose wait never suspends would hold the main actor, and the test with it, for good.
+                    await Task.yield()
+                }, isWindowVisible: isWindowVisible, playClip: playClip),
             gateway: { gateway },
             pageID: pageID)
     }
@@ -155,10 +161,167 @@ struct SetupReplayGateway: WebAddressGateway {
         setup.backupKey = "sample"
         setup.hasBackup = true
         #expect(setup.step == .backup && !setup.live.contains(.address))
-        setup.savedKey()
+        replay.replies["backup key-saved"] = (1, "", "")
+        await setup.savedKey()
+        #expect(setup.backupKey == "sample" && setup.backupWhy == "Life couldn’t save that. Try again.")
+        replay.replies["backup key-saved"] = nil
+        await setup.savedKey()
         #expect(setup.backupKey == nil && setup.closingState == .connected)
-        setup.savedKey()  // A repeated tap is a no-op.
+        await setup.savedKey()  // A repeated tap is a no-op.
         #expect(setup.closingState == .connected)
+    }
+
+    @Test("setup-backup-key-unsaved: the key comes back after a restart until he says he saved it, then never again")
+    func unsavedKeyComesBack() async throws {
+        let replay = try Replay()
+        defer { replay.supervisor.stop() }
+        replay.info = try answer(paired: true, wanted: [], backupKeyUnsaved: true)
+        #expect(Setup.needsSetup(replay.info) && Setup.unsavedKeyPage(replay.info) == .backup)
+        replay.replies["backup unsaved-key"] = (0, "MADE-UP-KEY\n", "")
+        let setup = replay.setup(pageID: "backup")
+        await setup.refresh()
+        #expect(setup.step == .backup && setup.backupKey == "MADE-UP-KEY")
+        #expect(setup.provider == "your cloud")
+        await setup.savedKey()
+        #expect(replay.ran.contains(["backup", "key-saved"]))
+        // Life asks again what is left, so nothing opens setup for a key already saved.
+        replay.info = try answer(paired: true, wanted: [])
+        try await eventually { replay.supervisor.info.map { !Setup.needsSetup($0) } == true }
+        replay.info = try answer(paired: true, wanted: [], backupKeyUnsaved: true)
+        // The helper's older answer still says unsaved: it brings nothing back.
+        await setup.refresh()
+        #expect(setup.backupKey == nil && setup.closingState == .connected)
+        #expect(replay.ran.filter { $0 == ["backup", "unsaved-key"] }.count == 1)
+        // A backup set before this version has no key waiting: never asked, never shown.
+        let done = try Replay(paired: true)
+        defer { done.supervisor.stop() }
+        let other = done.setup()
+        await other.refresh()
+        #expect(other.backupKey == nil && !done.ran.contains(["backup", "unsaved-key"]))
+    }
+
+    @Test("setup-backup-key-unread: a key that can't be read is asked for again, and setup can't end before it")
+    func unreadKeyIsAskedAgain() async throws {
+        let replay = try Replay()
+        defer { replay.supervisor.stop() }
+        replay.info = try answer(paired: true, wanted: [], backupKeyUnsaved: true)
+        replay.replies["backup unsaved-key"] = (1, "", "made-up failure")
+        let setup = replay.setup(pageID: "backup")
+        await setup.refresh()
+        #expect(setup.step == .backup && setup.isKeyUnread && setup.isKeyReadFailed)
+        setup.advance()
+        #expect(setup.closingState == nil && setup.step == .backup)
+        await setup.refresh()
+        #expect(setup.closingState == nil && setup.backupKey == nil)
+        replay.replies["backup unsaved-key"] = (0, "MADE-UP-KEY\n", "")
+        await setup.refresh()
+        #expect(setup.closingState == nil && setup.step == .backup)
+        #expect(setup.backupKey == "MADE-UP-KEY" && !setup.isKeyUnread && !setup.isKeyReadFailed)
+    }
+
+    @Test(
+        "setup-pair-again: Pair an app after a phone paired in this same setup shows a new code, never the last phone")
+    func pairPageOpensAfresh() async throws {
+        let replay = try Replay()
+        replay.replies["pair --link"] = (0, "https://example.test/pair?code=ABC123\n", "")
+        let setup = replay.setup(step: .pair)
+        defer { replay.supervisor.stop(); setup.pause() }
+        await setup.refresh()
+        setup.enterPair()
+        try await eventually { setup.pairingCode == "ABC123" }
+        replay.info = try answer(paired: true, wanted: [])
+        await setup.refresh()
+        #expect(setup.pairMode == .paired && setup.closingState == .connected && setup.pairingCode.isEmpty)
+
+        setup.openPage("pair")
+        #expect(setup.step == .pair && setup.pairMode == .app && setup.closingState == nil)
+        try await eventually { setup.pairingCode == "ABC123" }
+    }
+
+    @Test("setup-backup-key-hung: a key read that hangs is ended at its limit, said, and asked for again")
+    func hungKeyReadEnds() async throws {
+        let replay = try Replay()
+        defer { replay.supervisor.stop() }
+        replay.info = try answer(paired: true, wanted: [], backupKeyUnsaved: true)
+        replay.replies["backup unsaved-key"] = (0, "MADE-UP-KEY\n", "")
+        replay.passedLimit = .seconds(15)
+        var ended = 0
+        replay.holdRun = { args in
+            guard args == ["backup", "unsaved-key"] else { return }
+            do { try await Task.sleep(for: .seconds(30)) } catch { ended += 1 }
+        }
+        let setup = replay.setup(pageID: "backup")
+        await setup.refresh()
+        #expect(ended == 1 && setup.backupKey == nil && setup.isKeyUnread && setup.isKeyReadFailed)
+        replay.holdRun = nil
+        replay.passedLimit = nil
+        await setup.refresh()
+        #expect(setup.backupKey == "MADE-UP-KEY" && !setup.isKeyReadFailed)
+    }
+
+    @Test("setup-menu-opens: Set up Life opens the unsaved key, then Pair, then the first page again")
+    func menuOpens() async throws {
+        #expect(Setup.startPage(nil) == nil)
+        #expect(Setup.startPage(try answer(started: false, paired: false)) == nil)
+        #expect(Setup.startPage(try answer(paired: false)) == .pair)
+        #expect(Setup.startPage(try answer(paired: false, backupKeyUnsaved: true)) == .backup)
+        #expect(Setup.startPage(try answer(paired: true)) == nil)
+        let replay = try Replay(paired: true)
+        defer { replay.supervisor.stop() }
+        await replay.supervisor.refresh()
+        let setup = replay.setup()
+        // Where he left off in a page of its own is not where a finished setup starts again.
+        setup.jump(to: .langs)
+        setup.openPage(nil)
+        #expect(setup.step == .computer && setup.closingState == nil)
+    }
+
+    @Test("setup-review: a finished setup walks the first-run pages again from the first, then ends")
+    func reviewSetup() async throws {
+        let replay = try Replay(paired: true)
+        defer { replay.supervisor.stop() }
+        await replay.supervisor.refresh()
+        let setup = replay.setup()
+        setup.openPage(nil)
+        #expect(setup.step == .computer && setup.closingState == nil && !setup.canGoBack)
+        #expect(setup.progressSteps == setup.live)
+        while setup.closingState == nil, setup.step != .pair { setup.advance() }
+        #expect(setup.step == .pair)
+        setup.advance()
+        #expect(setup.closingState == .connected)
+    }
+
+    @Test("setup-power-unlock-alone: saved on their own page, both end setup, never on Welcome")
+    func alonePagesClose() async throws {
+        for paired in [true, false] {
+            let replay = try Replay(paired: paired)
+            defer { replay.supervisor.stop() }
+            replay.replies["settings never-sleep grant"] = (0, #"{"granted":true}"#, "")
+            replay.replies["settings unlock remove"] = (0, #"{"removed":true}"#, "")
+            let setup = replay.setup(pageID: "power")
+            await setup.refresh()
+            #expect(setup.step == .power)
+            await setup.submitPower()
+            #expect(setup.closingState == (paired ? .connected : .pairLater))
+            setup.openPage("unlock")
+            #expect(setup.step == .unlock && setup.closingState == nil)
+            await setup.submitUnlock()
+            #expect(setup.closingState == (paired ? .connected : .pairLater))
+        }
+    }
+
+    @Test("setup-languages-again: the page starts from the languages he saved, never this Mac's own")
+    func languagesStartFromSaved() async throws {
+        let replay = try Replay(paired: true)
+        defer { replay.supervisor.stop() }
+        replay.info = try answer(paired: true, wanted: [], languages: ["French", "Thai"])
+        let setup = replay.setup(pageID: "langs")
+        await setup.refresh()
+        #expect(setup.langs == ["French", "Thai"])
+        // His own picks on the page are never undone by a later read.
+        setup.toggle("German")
+        await setup.refresh()
+        #expect(setup.langs == ["French", "Thai", "German"])
     }
 
     @Test(
@@ -226,9 +389,6 @@ struct SetupReplayGateway: WebAddressGateway {
             #expect(replay.defaults.stringArray(forKey: Setup.keptTicked) == nil)
             // Uncertified address must never claim remote-ready.
             #expect(setup.address.readyAddress == nil)
-            // Explicit Done closes the window.
-            setup.finish()
-            #expect(replay.closed == 1)
         }
     }
 
@@ -243,8 +403,7 @@ struct SetupReplayGateway: WebAddressGateway {
         setup.pairLater()
         #expect(!setup.paired && setup.closingState == .pairLater && setup.qr == nil)
         #expect(replay.defaults.string(forKey: Setup.keptStep) == "pair")
-        setup.closeForNow()
-        #expect(replay.closed == 1 && replay.defaults.string(forKey: Setup.keptStep) == "pair")
+        #expect(replay.closed == 0)
         // Reopening resumes at .pair.
         let reopened = replay.setup()
         await reopened.refresh()
@@ -511,7 +670,7 @@ func farKeepsCapturedNextStep() async throws {
     await flow.read(from: "2026-01-01")
     #expect(flow.closingState == .connected)
 
-    // Returning user via Imports -> Older WhatsApp chats… opens Messaging with WhatsAppHistoryTile and skips Far (already picked).
+    // Returning through the map's "Import older chats" opens Messaging with WhatsAppHistoryTile and skips Far (already picked).
     flow.openPage("messaging")
     #expect(flow.step == .messaging && flow.showsWhatsAppHistoryInMessaging && !flow.canGoBack)
     flow.advance()
@@ -519,15 +678,10 @@ func farKeepsCapturedNextStep() async throws {
 }
 
 @MainActor
-@Test(
-    "d6-next-useful-action-voice-trigger: server transcriptionStatus drives Set up voice transcription even when voice is in sources"
-)
-func closingStateSurfacesLangsWhenVoiceAbsent() async throws {
+@Test("setup-voice-asked-by-status: what the server says of transcription decides, even when voice is in sources")
+func transcriptionStatusDecides() async throws {
     let replay = try Replay(started: true, paired: true)
     defer { replay.supervisor.stop() }
-    replay.integrations = [
-        try fixtureIntegration("source:notes", ["id": "source:notes", "state": "working"])
-    ]
     let raw = try Data(
         contentsOf: URL(filePath: #filePath).deletingLastPathComponent()
             .appending(path: "../../../../fixtures/wire/life/life_app.json").standardized)
@@ -538,18 +692,14 @@ func closingStateSurfacesLangsWhenVoiceAbsent() async throws {
     replay.info = try JSONDecoder().decode(Info.self, from: JSONSerialization.data(withJSONObject: obj))
     await replay.supervisor.refresh()
     let setup = replay.setup()
-    // Even with "voice" in sources, server transcriptionStatus == "needed" -> surfaces `.langs`.
     replay.replies["settings"] = (0, "{\"sources\":[\"notes\",\"voice\"]}", "")
-    replay.replies["backup check"] = (0, "{\"ready\":false}", "")
     await setup.readSettings(refreshVoice: false)
-    #expect(setup.nextUsefulAction?.step == .langs)
-    #expect(setup.nextUsefulAction?.title == "Set up voice transcription")
+    #expect(setup.needsTranscriptionSetup)
 
-    // Once server reports transcriptionStatus == "done", closing state skips `.langs` and moves to `.backup`.
     obj["transcriptionStatus"] = "done"
     replay.info = try JSONDecoder().decode(Info.self, from: JSONSerialization.data(withJSONObject: obj))
     await setup.refresh()
-    #expect(setup.nextUsefulAction?.step == .backup)
+    #expect(!setup.needsTranscriptionSetup)
 }
 
 @MainActor
@@ -631,6 +781,8 @@ func replayEverySetupPage() async throws {
     await setup.refresh()
     #expect(setup.step == .computer)
     setup.begin()
+    #expect(setup.step == .computerScreen)
+    await setup.leaveScreenOff()
     #expect(setup.step == .you)
     setup.name = "Sample Owner"
     #expect(setup.youAnswer != nil)
@@ -647,9 +799,8 @@ func replayEverySetupPage() async throws {
     await setup.refresh()
     #expect(setup.closingState == .connected && replay.closed == 0)
     #expect(replay.defaults.string(forKey: Setup.keptStep) == nil)
-    // Next useful action opens deferred steps cleanly from the closing screen.
-    #expect(setup.nextUsefulAction?.step == .sources)
-    setup.openFromClosing(.sources)
+    // A page opens cleanly after the end.
+    setup.jump(to: .sources)
     #expect(setup.step == .sources && setup.closingState == nil)
     // Settings-only AddressStep remains reachable explicitly.
     setup.jump(to: .address)
@@ -895,7 +1046,7 @@ internal func retryFirstSetup() async throws {
     replay.replies[key] = (0, "", "")
     await setup.runFlow("ai")
     #expect(replay.ran.filter { $0 == command }.count == 2)
-    #expect(replay.streamed == [["sign-in", "codex", "setup"]])
+    #expect(replay.streamed == [["sign-in", "codex"]])
     #expect(setup.aiAnswer == "Continue")
 }
 
@@ -1031,6 +1182,165 @@ internal func claudeSignInCancel() async throws {
     #expect(setup.flows["ai"]?.why == "Cancelled." && !setup.isAIRunning && setup.aiAnswer == nil)
 }
 
+/// Life running on Claude, which works, with `ai <pick>` changing what `life settings` answers.
+@MainActor private func replayOnClaude() throws -> Replay {
+    let replay: Replay = try Replay(started: true)
+    replay.integrations = [try fixtureIntegration("ai", ["state": "working"])]
+    replay.replies["settings"] = (0, #"{"engine":"claude"}"#, "")
+    replay.holdRun = { args in
+        if args.first == "ai" { replay.replies["settings"] = (0, #"{"engine":"\#(args[1])"}"#, "") }
+    }
+    return replay
+}
+
+@MainActor
+@Test("ai-change-kept: a working AI stays until the new one is signed in; a cancel or a quit halfway saves nothing")
+internal func aiChangeKeepsTheWorkingOne() async throws {
+    let replay: Replay = try replayOnClaude()
+    let (gate, release): (AsyncStream<Void>, AsyncStream<Void>.Continuation) = AsyncStream<Void>.makeStream()
+    // Held until `release` ends it, and never after.
+    let stream: @MainActor ([String], @escaping @MainActor (String) -> Void) async -> Int32 = { args, _ in
+        if args == ["sign-in", "codex"] { for await _ in gate { break } }
+        return 0
+    }
+    let setup: Setup = replay.setup(step: .ai, streamHandler: stream)
+    defer { release.finish(); replay.supervisor.stop(); setup.pause() }
+    await setup.readSettings()
+    await setup.refresh()
+
+    // Halfway: nothing is saved yet, so a Life that quits here opens again on Claude.
+    let picked: Task<Void, Never> = Task { await setup.pick(.codexCLI) }
+    try await eventually { replay.streamed.contains(["sign-in", "codex"]) }
+    #expect(!replay.ran.contains { $0.first == "ai" })
+    let reopened: Setup = replay.setup(step: .ai)
+    defer { reopened.pause() }
+    await reopened.readSettings()
+    await reopened.refresh()
+    #expect(reopened.configuredEngine == "claude" && reopened.aiCardStatus("claude") == .inUse)
+
+    // Cancelled, even if the sign-in ends well just after.
+    setup.cancelFlow("ai")
+    release.finish()
+    await picked.value
+    #expect(setup.flows["ai"]?.why == "Cancelled." && !replay.ran.contains { $0.first == "ai" })
+    #expect(setup.aiReadiness?.memory == .ready("Claude") && setup.aiAnswer == "Continue")
+    setup.changeAIAccount()
+    #expect(setup.aiCardStatus("claude") == .inUse && setup.aiCardStatus("codex") == .setUp)
+
+    // Signed in, it is saved.
+    await setup.pick(.codexCLI)
+    #expect(replay.ran.contains(["ai", "codex"]) && setup.configuredEngine == "codex" && !setup.needsAICommand)
+    #expect(setup.flows["ai"]?.done == true && setup.aiAnswer == "Continue")
+}
+
+@MainActor @Test("ai-change-credits: a change to DeepSeek is saved once his credits are in, before its first word")
+internal func aiChangeWaitsForCredits() async throws {
+    let replay: Replay = try replayOnClaude()
+    var hasCredits = false
+    let setup: Setup = replay.setup(step: .ai) { args, _ in
+        args == ["sign-in", "openrouter", "credits"] && !hasCredits ? 1 : 0
+    }
+    defer { replay.supervisor.stop(); setup.pause() }
+    await setup.readSettings()
+    await setup.refresh()
+    await setup.pick(.openrouter)
+    #expect(setup.flows["ai"]?.at == 1 && setup.flows["ai"]?.failed == true)
+    #expect(!replay.ran.contains { $0.first == "ai" } && setup.configuredEngine == "claude")
+
+    hasCredits = true
+    replay.integrations = [
+        try fixtureIntegration(
+            "ai",
+            ["state": "working", "requirements": [["with": "openrouter", "kind": "credits", "done": true]]])
+    ]
+    await setup.runFlow("ai")
+    #expect(replay.ran.contains(["ai", "openrouter"]) && setup.configuredEngine == "openrouter")
+    #expect(setup.flows["ai"]?.done == true)
+}
+
+@MainActor
+@Test("ai-change-both: Claude and DeepSeek over DeepSeek is saved after the sign-in; a cancel leaves DeepSeek in use")
+internal func aiChangeToBothWaitsForClaude() async throws {
+    let replay: Replay = try replayOnClaude()
+    replay.replies["settings"] = (0, #"{"engine":"openrouter"}"#, "")
+    replay.integrations = [
+        try fixtureIntegration(
+            "ai",
+            ["state": "working", "requirements": [["with": "openrouter", "kind": "credits", "done": true]]])
+    ]
+    let (gate, release): (AsyncStream<Void>, AsyncStream<Void>.Continuation) = AsyncStream<Void>.makeStream()
+    // Held until `release` ends it, and never after.
+    let stream: @MainActor ([String], @escaping @MainActor (String) -> Void) async -> Int32 = { args, _ in
+        if args == ["sign-in", "claude"] { for await _ in gate { break } }
+        return 0
+    }
+    let setup: Setup = replay.setup(step: .ai, streamHandler: stream)
+    defer { release.finish(); replay.supervisor.stop(); setup.pause() }
+    await setup.readSettings()
+    await setup.refresh()
+
+    let picked: Task<Void, Never> = Task { await setup.pick(.both) }
+    try await eventually { replay.streamed.contains(["sign-in", "claude"]) }
+    setup.cancelFlow("ai")
+    release.finish()
+    await picked.value
+    await setup.refresh()
+    // DeepSeek works, which says nothing of Claude's sign-in.
+    #expect(setup.flows["ai"]?.failed == true && setup.flows["ai"]?.done != true)
+    #expect(!replay.ran.contains { $0.first == "ai" } && setup.configuredEngine == "openrouter")
+
+    await setup.runFlow("ai")
+    #expect(replay.ran.contains(["ai", "both"]) && setup.flows["ai"]?.done == true)
+}
+
+@MainActor @Test("ai-change-unread: DeepSeek with a balance nobody could read is kept until the new AI is signed in")
+internal func aiChangeKeepsAnUnreadBalance() async throws {
+    let replay: Replay = try replayOnClaude()
+    replay.replies["settings"] = (0, #"{"engine":"openrouter"}"#, "")
+    let unread: [String: Any] = ["with": "openrouter", "kind": "credits", "done": false, "isUnread": true]
+    replay.integrations = [
+        try fixtureIntegration("ai", ["state": "waiting_on_user", "requirements": [unread]])
+    ]
+    let setup: Setup = replay.setup(step: .ai) { args, _ in args == ["sign-in", "claude"] ? 1 : 0 }
+    defer { replay.supervisor.stop(); setup.pause() }
+    await setup.readSettings()
+    await setup.refresh()
+    await setup.pick(.claude)
+    #expect(setup.flows["ai"]?.failed == true)
+    #expect(!replay.ran.contains { $0.first == "ai" } && setup.configuredEngine == "openrouter")
+}
+
+@MainActor
+@Test(
+    "ai-failure-settles: a payment that lands later ends the setup once its credits are seen, never for Claude's sign-in",
+    arguments: [("claude", true, false), ("credits", false, false), ("credits", true, true)])
+internal func aiFailureSettles(failsAt: String, hasCredits: Bool, isDone: Bool) async throws {
+    let replay: Replay = try replayOnClaude()
+    replay.integrations = [try fixtureIntegration("ai", ["state": "off"])]
+    let (gate, release): (AsyncStream<Void>, AsyncStream<Void>.Continuation) = AsyncStream<Void>.makeStream()
+    // Held at the line he stops: Claude's own sign-in, or OpenRouter's, the last before his credits are asked for.
+    let held: [String] = ["sign-in", failsAt == "claude" ? "claude" : "openrouter"]
+    let stream: @MainActor ([String], @escaping @MainActor (String) -> Void) async -> Int32 = { args, _ in
+        if args == held { for await _ in gate { break } }
+        return 0
+    }
+    let setup: Setup = replay.setup(step: .ai, streamHandler: stream)
+    defer { release.finish(); replay.supervisor.stop(); setup.pause() }
+    await setup.readSettings()
+    await setup.refresh()
+    let picked: Task<Void, Never> = Task { await setup.pick(.both) }
+    try await eventually { replay.streamed.contains(held) }
+    setup.cancelFlow("ai")
+    release.finish()
+    await picked.value
+    #expect(setup.flows["ai"]?.failed == true && !setup.needsAICommand)
+
+    let credits: [[String: Any]] = hasCredits ? [["with": "openrouter", "kind": "credits", "done": true]] : []
+    replay.integrations = [try fixtureIntegration("ai", ["state": "working", "requirements": credits])]
+    await setup.refresh()
+    #expect(setup.flows["ai"]?.done == isDone && setup.flows["ai"]?.failed == !isDone)
+}
+
 @MainActor @Test("codex-setup-update-remove-models: update, remove and compatible model selection")
 internal func codexUpdateRemoveAndModels() async throws {
     let replay: Replay = try Replay(started: true)
@@ -1074,38 +1384,6 @@ internal func codexUpdateRemoveAndModels() async throws {
     #expect(setup.codexStatus?.contains("kept") == true)
 }
 
-@MainActor
-@Test("codex-voice-login: reopen AI settings, cancel and retry the separate voice sign-in")
-internal func codexVoiceLogin() async throws {
-    let replay: Replay = try Replay(started: true)
-    let (gate, release): (AsyncStream<Void>, AsyncStream<Void>.Continuation) = AsyncStream<Void>.makeStream()
-    var calls: [[String]] = []
-    let setup: Setup = replay.setup(step: .sources) { args, _ in
-        calls.append(args)
-        if calls.count == 1 {
-            for await _ in gate { break }
-            return -1
-        }
-        return 0
-    }
-    defer { release.finish(); replay.supervisor.stop(); setup.pause() }
-    await setup.refresh()
-    setup.openPage("ai")
-    setup.configuredEngine = "codex"
-    #expect(setup.step == .agents && setup.showsCodexControls && calls.isEmpty)
-    let first: Task<Void, Never> = Task { await setup.signInForVoice() }
-    try await eventually { !calls.isEmpty }
-    await setup.signInForVoice()
-    #expect(calls == [["voice", "sign-in-chatgpt"]])
-    setup.cancelCodexAction()
-    release.finish()
-    await first.value
-    #expect(setup.lastFailedCodexAction == .signingInForVoice && setup.codexWhy == "Cancelled.")
-    await setup.retryCodexAction()
-    #expect(calls == Array(repeating: ["voice", "sign-in-chatgpt"], count: 2))
-    #expect(setup.codexStatus == "Signed in to ChatGPT for voice summaries." && setup.codexWhy == nil)
-}
-
 /// The made-up fixture's integration `id`, as setup reads it, with `changes` applied over it.
 @MainActor func fixtureIntegration(_ id: String, _ changes: [String: Any] = [:]) throws -> Integration {
     let file: URL = .init(filePath: #filePath).deletingLastPathComponent()
@@ -1137,7 +1415,7 @@ internal func googleSignInOneAtATime() async throws {
     #expect(Setup.googleUnverifiedNote.contains("Connecting sends nothing"))
 
     let first: Task<Void, Never> = Task { await setup.connectOrAdvance() }
-    try await eventually { setup.isSigningInToGoogle }
+    try await eventually { replay.ran.contains { $0.first == "connect-google" } }
     #expect(setup.googleSignInNote == "Finish signing in to Google in your browser…")
     // A second tap, on either button, starts no second sign-in.
     await setup.connect()
@@ -1149,7 +1427,45 @@ internal func googleSignInOneAtATime() async throws {
     await first.value
     #expect(!setup.isSigningInToGoogle && setup.googleSignInNote == nil)
     #expect(setup.rowWhy["google"]?.contains("Google Workspace") == true)
-    #expect(!setup.ticked.contains("google"))
+    #expect(setup.ticked.contains("google"))
+}
+
+@MainActor
+@Test("setup-google-cancel: Cancel ends Google's sign-in alone, and a broken Google can be connected again")
+internal func googleSignInCancelled() async throws {
+    let replay: Replay = try Replay()
+    replay.integrations = [
+        try fixtureIntegration("source:gmail", ["id": "google", "isHiddenInSetup": false, "state": "off"]),
+        try fixtureIntegration("source:notes", ["id": "source:notes", "state": "off"]),
+    ]
+    replay.holdRun = { args in
+        guard args.first == "connect-google" else { return }
+        while !Task.isCancelled { await Task.yield() }
+    }
+    replay.replies["connect-google ana@example.test"] = (143, "", "")
+    replay.replies["settings"] = (0, #"{"sources":[]}"#, "")
+    let setup: Setup = replay.setup(step: .sources)
+    defer { replay.supervisor.stop(); setup.pause() }
+    await setup.refresh()
+    for source in setup.sourceIntegrations { setup.toggle(source) }
+    setup.googleEmail = "ana@example.test"
+    let connecting: Task<Void, Never> = Task { await setup.connect() }
+    try await eventually { setup.isSigningInToGoogle }
+    setup.cancelGoogleSignIn()
+    await connecting.value
+    #expect(setup.rowWhy["google"] == "Sign-in stopped. You can connect Google later.")
+    #expect(replay.ran.contains { $0.starts(with: ["settings", "set", "sources"]) && $0[3].contains("notes") })
+
+    #expect(!setup.needsGoogleReconnect)
+    // Offline reads "connecting": still signed in, nothing to reconnect.
+    replay.integrations = [try fixtureIntegration("source:gmail", ["id": "google", "state": "connecting"])]
+    await setup.refresh()
+    #expect(setup.isGoogleConnected && !setup.needsGoogleReconnect)
+    for state in ["broken", "waiting_on_user"] {
+        replay.integrations = [try fixtureIntegration("source:gmail", ["id": "google", "state": state])]
+        await setup.refresh()
+        #expect(setup.needsGoogleReconnect)
+    }
 }
 
 @MainActor
@@ -1165,6 +1481,7 @@ internal func wp1IdentityConfirmationAndSuggestedEmail() async throws {
     #expect(setup.suggestedEmail == "hidden-icloud@example.test")
     #expect(setup.email.isEmpty)
     setup.begin()
+    setup.advance()
     #expect(setup.step == .you)
     setup.name = "Sample Person"
     setup.confirmYou()
@@ -1203,6 +1520,7 @@ internal func wp1IdentityConfirmationAndSuggestedEmail() async throws {
     defer { releaseGrant.finish(); grantReplay.supervisor.stop(); grantSetup.pause() }
     await grantSetup.refresh()
     grantSetup.begin()
+    grantSetup.advance()
     grantSetup.name = "Sample Person"
     grantSetup.confirmYou()
     let pickTask: Task<Void, Never> = Task { await grantSetup.pick(.claude) }
@@ -1263,174 +1581,12 @@ internal func agentsPollNeverOverwritesAChange() async throws {
 }
 
 @MainActor
-@Test(
-    "codex-initial-setup-linked-and-retry: streams setup, remembers on retry, restarts before success, suppresses voice"
-)
-internal func codexInitialSetupLinkedAndRetry() async throws {
-    let replay: Replay = try Replay(started: false)
-    let startedInfo: Info = try answer(started: true, paired: false, wanted: [])
-    let (restartGate, releaseRestart): (AsyncStream<Void>, AsyncStream<Void>.Continuation) = AsyncStream<Void>
-        .makeStream()
-    var holdNextRestart = false
-    var streamAttempt = 0
-    var restartsAfterInit = 0
-    let setup: Setup = replay.setup(step: .ai) { args, onLine in
-        guard args == ["sign-in", "codex", "setup"] else { return 1 }
-        streamAttempt += 1
-        onLine("installing")
-        onLine("signing-in")
-        if streamAttempt == 1 { return 1 }
-        onLine("linked")
-        holdNextRestart = true
-        replay.replies["sign-in codex scope"] = (0, "linked\n", "")
-        return 0
-    }
-    defer { releaseRestart.finish(); replay.supervisor.stop(); setup.pause() }
-    await setup.refresh()
-    setup.name = "Sample Owner"
-    setup.confirmYou()
-    replay.holdRun = { args in
-        if args.first == "init" { replay.info = startedInfo }
-    }
-    replay.onReadInfo = {
-        if holdNextRestart {
-            holdNextRestart = false
-            restartsAfterInit += 1
-            for await _ in restartGate { break }
-        }
-    }
-
-    await setup.pick(.codexCLI)
-    #expect(replay.info.started && replay.streamed == [["sign-in", "codex", "setup"]])
-    #expect(setup.aiAnswer == nil && setup.flows["ai"]?.failed == true)
-
-    let retry: Task<Void, Never> = Task { await setup.runFlow("ai") }
-    try await eventually { restartsAfterInit == 1 }
-    #expect(setup.isAIRunning && setup.aiAnswer == nil && setup.flows["ai"]?.done == false)
-    #expect(setup.flows["ai"]?.lines.first?.wait == "Restarting Life…")
-    releaseRestart.finish()
-    await retry.value
-
-    #expect(replay.streamed == [["sign-in", "codex", "setup"], ["sign-in", "codex", "setup"]])
-    #expect(setup.aiAnswer == "Continue" && setup.codexScope == .linked)
-    await setup.signInForVoice()
-    #expect(!replay.streamed.contains(["voice", "sign-in-chatgpt"]))
-}
-
-@MainActor
-@Test("codex-initial-setup-separate: non-clean Mac completes setup without extra restart and stays separate")
-internal func codexInitialSetupStaysSeparate() async throws {
-    let replay: Replay = try Replay(started: false)
-    let startedInfo: Info = try answer(started: true, paired: false, wanted: [])
-    var readsAfterSignIn = 0
-    var signInFinished = false
-    let setup: Setup = replay.setup(step: .ai) { args, onLine in
-        guard args == ["sign-in", "codex", "setup"] else { return 1 }
-        onLine("signing-in")
-        replay.replies["sign-in codex scope"] = (0, "separate\n", "")
-        signInFinished = true
-        return 0
-    }
-    defer { replay.supervisor.stop(); setup.pause() }
-    await setup.refresh()
-    setup.name = "Sample Owner"
-    setup.confirmYou()
-    replay.holdRun = { args in
-        if args.first == "init" { replay.info = startedInfo }
-    }
-    replay.onReadInfo = {
-        if signInFinished { readsAfterSignIn += 1 }
-    }
-
-    await setup.pick(.codexCLI)
-    #expect(replay.streamed == [["sign-in", "codex", "setup"]])
-    #expect(readsAfterSignIn == 0 && setup.aiAnswer == "Continue" && setup.codexScope == .separate)
-}
-
-@MainActor
-@Test("codex-scope-read-and-explicit-link: parses scope, restarts before success, fails closed without linked")
-internal func codexScopeAndExplicitLink() async throws {
-    #expect(Setup.parseCodexScope((0, "linked\n", "")) == .linked)
-    #expect(Setup.parseCodexScope((0, "separate\n", "")) == .separate)
-    #expect(Setup.parseCodexScope((0, "\n", "")) == .unknown)
-    #expect(Setup.parseCodexScope((1, "linked\n", "error")) == .unknown)
-
-    let replay: Replay = try Replay(started: true)
-    let (restartGate, releaseRestart): (AsyncStream<Void>, AsyncStream<Void>.Continuation) = AsyncStream<Void>
-        .makeStream()
-    var holdRestart = false
-    var restarted = false
-    var linkAttempt = 0
-    let setup: Setup = replay.setup(step: .agents) { args, onLine in
-        guard args == ["sign-in", "codex", "link"] else { return 0 }
-        linkAttempt += 1
-        onLine("signing-in")
-        if linkAttempt == 1 { return 0 }
-        onLine("linked")
-        holdRestart = true
-        replay.replies["sign-in codex scope"] = (0, "linked\n", "")
-        return 0
-    }
-    defer { releaseRestart.finish(); replay.supervisor.stop(); setup.pause() }
-    replay.replies["sign-in codex scope"] = (1, "", "boom")
-    await setup.refresh()
-    setup.configuredEngine = "codex"
-    await setup.readCodexScope()
-    #expect(setup.codexScope == .unknown && replay.supervisor.failures.isEmpty)
-
-    replay.replies["sign-in codex scope"] = (0, "separate\n", "")
-    await setup.readCodexScope()
-    #expect(setup.codexScope == .separate)
-    replay.onReadInfo = {
-        if holdRestart {
-            holdRestart = false
-            restarted = true
-            for await _ in restartGate { break }
-        }
-    }
-
-    await setup.linkCodex()
-    #expect(!restarted && setup.codexScope == .separate && setup.lastFailedCodexAction == .linking)
-    #expect(setup.codexStatus == nil && setup.codexWhy != nil)
-
-    let linking: Task<Void, Never> = Task { await setup.retryCodexAction() }
-    try await eventually { restarted }
-    #expect(setup.isCodexBusy && setup.codexAction == .linking && setup.codexStatus == nil)
-    #expect(setup.codexProgress == "Restarting Life…" && !setup.canCancelCodexAction)
-    releaseRestart.finish()
-    await linking.value
-
-    #expect(setup.codexScope == .linked && !setup.isCodexBusy)
-    #expect(setup.codexStatus != nil && setup.codexWhy == nil && setup.lastFailedCodexAction == nil)
-    #expect(replay.streamed == [["sign-in", "codex", "link"], ["sign-in", "codex", "link"]])
-}
-
-@MainActor
-@Test("codex-unconfirmed-link: a missing scope after restart never reports success")
-internal func unconfirmedCodexLink() async throws {
-    let replay: Replay = try Replay(started: true)
-    let setup: Setup = replay.setup(step: .agents) { _, onLine in
-        onLine("linked")
-        replay.replies["sign-in codex scope"] = (1, "", "")
-        return 0
-    }
-    defer { replay.supervisor.stop(); setup.pause() }
-    replay.replies["sign-in codex scope"] = (0, "separate", "")
-    await setup.refresh()
-    setup.configuredEngine = "codex"
-    await setup.readCodexScope()
-    await setup.linkCodex()
-    #expect(setup.codexScope == .unknown)
-    #expect(setup.codexStatus == nil && setup.lastFailedCodexAction == .linking)
-}
-
-@MainActor
-@Test("ai-accounts-prevent-overlap: blocks concurrent AI, Codex and agent edits while linking or signing in")
+@Test("ai-accounts-prevent-overlap: blocks concurrent AI, Codex and agent edits while updating or signing in")
 internal func preventOverlappingAIAndAgentEdits() async throws {
     let replay: Replay = try Replay(started: true)
     let (gate, release): (AsyncStream<Void>, AsyncStream<Void>.Continuation) = AsyncStream<Void>.makeStream()
     let setup: Setup = replay.setup(step: .agents) { args, _ in
-        if args == ["sign-in", "codex", "link"] {
+        if args == ["sign-in", "codex", "update"] {
             for await _ in gate { break }
             return -1
         }
@@ -1439,11 +1595,9 @@ internal func preventOverlappingAIAndAgentEdits() async throws {
     defer { release.finish(); replay.supervisor.stop(); setup.pause() }
     await setup.refresh()
     setup.configuredEngine = "codex"
-    replay.replies["sign-in codex scope"] = (0, "separate\n", "")
-    await setup.readCodexScope()
 
-    let linkTask: Task<Void, Never> = Task { await setup.linkCodex() }
-    try await eventually { setup.codexAction == .linking }
+    let updateTask: Task<Void, Never> = Task { await setup.updateCodex() }
+    try await eventually { setup.codexAction == .updating }
     #expect(setup.isAIBusy)
     await setup.pick(.claude)
     await setup.turnAgent("codex", on: false)
@@ -1453,7 +1607,7 @@ internal func preventOverlappingAIAndAgentEdits() async throws {
 
     setup.cancelCodexAction()
     release.finish()
-    await linkTask.value
+    await updateTask.value
     #expect(setup.codexWhy == "Cancelled." && !setup.isAIBusy)
 
     replay.replies["agent-service providers"] = (
@@ -1472,8 +1626,8 @@ internal func preventOverlappingAIAndAgentEdits() async throws {
 }
 
 @MainActor
-@Test("primary-linked-codex-scope: distinguishes primary linked Codex from added and other accounts")
-internal func primaryLinkedCodexScopeMatching() async throws {
+@Test("primary-codex-account: distinguishes the primary Codex account from added and other accounts")
+internal func primaryCodexAccountMatching() async throws {
     let replay: Replay = try Replay(started: true)
     let setup: Setup = replay.setup(step: .agents)
     defer { replay.supervisor.stop(); setup.pause() }
@@ -1495,12 +1649,9 @@ internal func primaryLinkedCodexScopeMatching() async throws {
         {"instanceId":"claude","label":"Claude","enabled":true,"ready":true,"signedIn":true,\
         "canAddAccount":true,"canInstall":false,"canRemove":false,"canSignIn":false,"canSignOut":true,"canUpdate":false}
         """)
-    #expect(!setup.isLinkedPrimaryCodex(primary))
-    replay.replies["sign-in codex scope"] = (0, "linked\n", "")
-    await setup.readCodexScope()
-    #expect(setup.isLinkedPrimaryCodex(primary))
-    #expect(!setup.isLinkedPrimaryCodex(added))
-    #expect(!setup.isLinkedPrimaryCodex(claude))
+    #expect(setup.isPrimaryCodex(primary))
+    #expect(!setup.isPrimaryCodex(added))
+    #expect(!setup.isPrimaryCodex(claude))
 }
 
 @MainActor
@@ -1553,18 +1704,13 @@ internal func agentLimitSummaryAndBackupControls() async throws {
 
 @MainActor
 @Test(
-    "d4-ai-capability-proof: session reuse, distinct Codex auth context, independent readiness, and DeepSeek agent handoff"
+    "d4-ai-capability-proof: session reuse, independent readiness, and DeepSeek agent handoff"
 )
 internal func d4AICapabilityProof() async throws {
     let replay: Replay = try Replay(started: true)
-    var seenCodexSecond = ""
     let setup: Setup = replay.setup(step: .ai) { args, onLine in
         if args == ["sign-in", "claude"] {
             onLine("reused")
-            return 0
-        }
-        if args == ["sign-in", "codex"] {
-            onLine("signing-in-again")
             return 0
         }
         return 0
@@ -1610,6 +1756,8 @@ internal func d4AICapabilityProof() async throws {
     }
 
     // 3. Inverse case: Memory failed while agent account is ready.
+    replay.integrations = [try fixtureIntegration("ai", ["state": "waiting_on_user"])]
+    await setup.refresh()
     setup.flows["ai"]?.why = "Memory sign-in did not finish."
     if case .notReady(let memWhy) = setup.aiReadiness?.memory, case .ready = setup.aiReadiness?.agents {
         #expect(memWhy.contains("Memory sign-in"))
@@ -1618,12 +1766,7 @@ internal func d4AICapabilityProof() async throws {
             "Expected inverse readiness (memory notReady, agents ready), got \(String(describing: setup.aiReadiness))")
     }
 
-    // 4. Codex distinct auth context line on signing-in-again.
-    await setup.pick(.codexCLI)
-    seenCodexSecond = setup.flows["ai"]?.lines.first?.wait ?? ""
-    #expect(seenCodexSecond.contains("private memory home"))
-
-    // 5. DeepSeek memory-only readiness stays memoryOnly even if an unrelated ChatGPT row is signed in on T3.
+    // 4. DeepSeek memory-only readiness stays memoryOnly even if an unrelated ChatGPT row is signed in on T3.
     replay.replies["agent-service providers"] = (
         0,
         """
@@ -1651,9 +1794,9 @@ internal func d4AICapabilityProof() async throws {
             {"started":true,"phonePaired":false,"openAtLogin":true,"updateChecks":true,"restartAfterSeconds":5,\
             "nightlyEveryMinutes":60,"gatewayCommand":["gateway"],"nightlyCommand":["night"],"supervised":[],\
             "status":{"url":"http://127.0.0.1:1/","key":"k"},\
-            "aiOverview":{"at":"2026-12-21T22:30:00Z","memory":{"provider":"Claude"},\
+            "aiOverview":{"at":"2026-12-21T22:30:00Z","choicesAt":"2026-12-21T22:29:00Z","memory":{"provider":"Claude"},\
             "agents":{"configured":"Chosen by you","effective":"Codex"},\
-            "askLife":{"configured":"Chosen by you","effective":"Codex","source":"custom"}},\
+            "askLife":{"configured":"Chosen by you","effective":"Codex","instanceId":"codex","source":"custom"}},\
             "setup":{"firstRunPages":["computer","you","ai","pair"],"outsidePages":["ai","agents","pair"],\
             "languages":[{"code":"en","name":"English"}],"farAnswers":["a","b","c"],\
             "aiPicks":[{"id":"claude","name":"Claude","line":"l","fig":"f"}],\
@@ -1673,6 +1816,101 @@ internal func d4AICapabilityProof() async throws {
     setup.flows["ai"] = Flow(lines: [], cancellable: true)
     await setup.readAgents()
     #expect(setup.aiReadiness?.agents == .ready("Codex"))
+}
+
+@MainActor @Test("An agent account nobody has read yet is being checked, never ready")
+internal func unreadAgentAccountIsChecking() async throws {
+    let replay: Replay = try Replay(started: true)
+    let setup: Setup = replay.setup(step: .ai)
+    defer { replay.supervisor.stop(); setup.pause() }
+    let signedOut: String = """
+        [{"instanceId":"claudeAgent","label":"Claude","enabled":true,"ready":false,"signedIn":false,\
+        "canAddAccount":false,"canInstall":false,"canRemove":false,"canSignIn":true,"canSignOut":false,"canUpdate":false}]
+        """
+    for source: String in ["inherited_setup", "inherited_agents", "custom", "hand_over"] {
+        func info(choicesAt: String) throws -> Info {
+            try JSONDecoder().decode(
+                Info.self,
+                from: Data(
+                    """
+                    {"started":true,"phonePaired":false,"openAtLogin":true,"updateChecks":true,"restartAfterSeconds":5,\
+                    "nightlyEveryMinutes":60,"gatewayCommand":["gateway"],"nightlyCommand":["night"],"supervised":[],\
+                    "status":{"url":"http://127.0.0.1:1/","key":"k"},\
+                    "aiOverview":{"at":"2026-12-21T22:30:00Z",\(choicesAt)"memory":{"provider":"Claude"},\
+                    "agents":{"configured":"c","effective":"Claude","instanceId":"claudeAgent"},\
+                    "askLife":{"configured":"c","effective":"Claude","instanceId":"claudeAgent","source":"\(source)"}},\
+                    "setup":{"firstRunPages":["computer","you","ai","pair"],"outsidePages":["ai","agents","pair"],\
+                    "languages":[{"code":"en","name":"English"}],"farAnswers":["a","b","c"],\
+                    "aiPicks":[{"id":"claude","name":"Claude","line":"l","fig":"f"}],\
+                    "addressSuffix":".hostedbyme.app","automationActs":[]}}
+                    """.utf8))
+        }
+        setup.agents = nil
+        setup.agentsWhy = nil
+        setup.ai = .claude
+        replay.info = try info(choicesAt: "")
+        await setup.supervisor.refresh()
+        #expect(setup.aiReadiness?.agents == .checking("Checking agent account…"))
+
+        replay.info = try info(choicesAt: #""choicesAt":"2026-12-21T22:29:00Z","#)
+        await setup.supervisor.refresh()
+        #expect(setup.aiReadiness?.agents == .ready("Claude"))
+        // "Claude and DeepSeek": memory runs on OpenRouter, agents on Claude.
+        setup.ai = .openrouter
+        #expect(setup.aiReadiness?.agents == .ready("Claude"))
+        setup.ai = .claude
+
+        // A catalog saved before T3 stopped answering says nothing of now.
+        replay.info = try info(choicesAt: #""choicesAt":"2026-12-21T22:20:00Z","#)
+        await setup.supervisor.refresh()
+        #expect(setup.aiReadiness?.agents == .checking("Checking agent account…"))
+        replay.replies["agent-service providers"] = (1, "", "Life could not reach your agents.")
+        await setup.readAgents()
+        #expect(setup.aiReadiness?.agents == .notReady("Life could not reach your agents."))
+
+        replay.replies["agent-service providers"] = (0, signedOut, "")
+        await setup.readAgents()
+        #expect(setup.aiReadiness?.agents == .notReady("Sign in to Claude in AI accounts so Ask Life can run."))
+    }
+}
+
+@MainActor @Test("An AI never signed in says so after Life restarts, instead of checking forever")
+internal func aiNeverSignedInAfterRestart() async throws {
+    let replay: Replay = try Replay(started: true)
+    replay.replies["settings"] = (0, #"{"engine":"claude"}"#, "")
+    replay.integrations = [
+        try fixtureIntegration("ai", ["state": "waiting_on_user", "why": "Claude needs its sign-in."])
+    ]
+    let setup: Setup = replay.setup(step: .ai)
+    defer { replay.supervisor.stop(); setup.pause() }
+    await setup.readSettings()
+    await setup.refresh()
+    #expect(setup.flows["ai"] == nil)
+    #expect(setup.aiReadiness?.memory == .notReady("Claude needs its sign-in."))
+}
+
+@MainActor @Test("A sign-in that lands after a failed setup is ready, but never on the AI before an unsaved pick")
+internal func aiRecoversAfterFailure() async throws {
+    let replay: Replay = try Replay(started: true)
+    replay.integrations = [try fixtureIntegration("ai", ["state": "waiting_on_user"])]
+    let setup: Setup = replay.setup(step: .ai) { args, _ in args.first == "sign-in" ? 1 : 0 }
+    defer { replay.supervisor.stop(); setup.pause() }
+    await setup.refresh()
+    await setup.pick(.claude)
+    let why: String = try #require(setup.flows["ai"]?.why)
+    #expect(setup.aiReadiness?.memory == .notReady(why) && setup.canDeferAISetup && setup.aiAnswer == nil)
+
+    replay.integrations = [try fixtureIntegration("ai", ["state": "working"])]
+    setup.needsAICommand = true
+    await setup.refresh()
+    #expect(setup.aiReadiness?.memory == .notReady(why) && setup.aiAnswer == nil)
+
+    setup.needsAICommand = false
+    await setup.refresh()
+    #expect(setup.aiReadiness?.memory == .ready("Claude"))
+    #expect(!setup.canDeferAISetup && setup.aiAnswer == "Continue")
+    // Its red words go too.
+    #expect(setup.flows["ai"]?.why == nil && setup.flows["ai"]?.done == true)
 }
 
 @MainActor @Test("D7 progress dots track deferred source flow cleanly and hide on standalone outside pages")
@@ -1726,7 +1964,7 @@ internal func preInitDeepLinkAndAlwaysOnPersistence() async throws {
     #expect(SetupStep.shown(reached: .ai, firstRun: firstRun, explicit: .ai, live: liveWithFDA) == .fullDiskAccess)
 
     // 2. Opening life-setup://ai before init with Full Disk Access missing clamps to .fullDiskAccess (non-explicit),
-    // refuses init, and auto-advances cleanly to .you once Full Disk Access is granted.
+    // refuses init, and auto-advances cleanly to the next page once Full Disk Access is granted.
     let missingFDA = try Replay(started: false, fullDiskAccess: false)
     defer { missingFDA.supervisor.stop() }
     let blockedSetup = missingFDA.setup(pageID: "ai")
@@ -1739,7 +1977,7 @@ internal func preInitDeepLinkAndAlwaysOnPersistence() async throws {
     #expect(!missingFDA.ran.contains { $0.first == "init" })
     missingFDA.info = try answer(started: false, paired: false, wanted: [], fullDiskAccess: true)
     await blockedSetup.refresh()
-    #expect(blockedSetup.step == .you)
+    #expect(blockedSetup.step == .computerScreen)
 
     // 3. With Full Disk Access granted before init, both life-setup://pair and life-setup://ai land on YouStep so Always On is disclosed.
     let withFDA = try Replay(started: false, fullDiskAccess: true)
@@ -1826,7 +2064,7 @@ func farSaveBlocksBackAndDuplicateSubmits() async throws {
     #expect(setup.step == .far && setup.canGoBack)
 
     let saveTask = Task { await setup.submitFar() }
-    try? await Task.sleep(for: .milliseconds(30))
+    try await eventually { gate != nil }
     #expect(setup.savingFar)
     #expect(setup.farAnswer == "Saving your choice…")
     // Duplicate submit and Back must both be blocked while the write is in flight.

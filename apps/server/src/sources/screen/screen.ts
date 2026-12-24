@@ -4,8 +4,8 @@ import { DAY, HOUR, iso } from "../../core/clock";
 import { settings } from "../../core/settings";
 import type { SourceEvent } from "../../records/source";
 import { ARCHIVE, archiveDb, openArchiveReadOnly } from "../archive/archived";
+import { WEB } from "../shared/activity-text";
 import type { Descriptor, Newest } from "../shared/contract";
-import { WEB } from "../shared/contract";
 import type { ScreenRecord, Stream } from "./screen-biome";
 import { BIOME, readPeers } from "./screen-biome";
 import { copyScreen } from "./screen-copy";
@@ -209,6 +209,14 @@ export const screenSource: Descriptor = {
   },
   kind: "screen",
   label: "Screen Time",
+  onMap: {
+    about:
+      "Which apps and sites you use, on all your devices. Never what’s in them.",
+    group: 2,
+    noun: "event",
+    order: 4,
+  },
+  activity: { name: "your screen time" },
   macOnly: true,
   name: "screen",
   newest: newestScreen,

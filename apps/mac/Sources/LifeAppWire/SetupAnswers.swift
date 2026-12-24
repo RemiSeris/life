@@ -30,11 +30,32 @@ public struct SetupSettings: Decodable, Sendable {
     public let sources: [String]?
     /// His host's controls; `neverSleep` set once he answered setup's never sleep step.
     public let host: Host?
+    /// Where the encrypted copy goes, once a backup is set.
+    public let backup: Backup?
+    public let voice: Voice?
+    public let screen: Screen?
+
+    public struct Screen: Decodable, Sendable {
+        /// Remembers your screen, once he answered.
+        public let remembersWords: Bool?
+    }
+
+    public struct Voice: Decodable, Sendable {
+        /// Listens to calls, once he answered.
+        public let listensToCalls: Bool?
+    }
+
+    public struct Backup: Decodable, Sendable {
+        /// None when he chose to go without a backup he never set up.
+        public let repository: String?
+    }
 
     public struct Host: Decodable, Sendable {
         public let neverSleep: Bool?
         /// Unlock from iPhone, as his phone set it.
         public let unlockFromPhone: Bool?
+        /// His computer's screen on his phone: off unless true.
+        public let screenOnPhone: Bool?
     }
 }
 
@@ -62,7 +83,7 @@ public struct AutomationAct: Decodable, Equatable, Sendable {
     }
 }
 
-/// `life imessage-automation` (`automationReadOf`, `host/setup/mac-access.ts`): the permissions, the acts proven on this build,
+/// `life imessage-automation` (`automationReadOf`, `host/platform/mac-access.ts`): the permissions, the acts proven on this build,
 /// and whether a proof of another build waits on a new check.
 public struct AutomationRead: Decodable, Sendable {
     public let acts: [String]
@@ -109,6 +130,10 @@ public struct SetupCatalog: Codable, Equatable, Sendable {
     public let aiPicks: [AIPick]
     public let addressSuffix: String
     public let automationActs: [Act]
+    /// The voice step's words; none from a made-up catalog.
+    public let teachVoice: TeachVoiceWords?
+    /// The Messaging step's words; none from a made-up catalog.
+    public let messaging: MessagingWords?
 
     public func initialLanguage(for code: String?) -> String? {
         (languages.first { $0.code != nil && $0.code == code } ?? languages.first { $0.code == "en" })?.name

@@ -9,14 +9,21 @@ import type { ClientHttp2Session } from "node:http2";
 import { connect } from "node:http2";
 
 import type {
+  ActivityAround,
   HeyLifeActivityPush,
-  HeyLifeActivityState,
+  HeyLifePhase,
+  LifeActivityPush,
+  LifeActivityState,
   Push,
   RelayPush,
 } from "./push";
 
-/** The phone's push token, hex: what the app uploads (`routes/health.ts`) and what the relay accepts on the wire. */
+/** An Apple device's push token, hex: what the app uploads (`routes/health.ts`) and what the relay accepts on the wire. */
 export const PUSH_TOKEN = /^[0-9a-f]{16,512}$/;
+
+/** A push token as Life names it to the voice server (`POST /notifications`, `except`): never itself in a path. */
+export const pushTokenDigest = (token: string): string =>
+  new Bun.CryptoHasher("sha256").update(token).digest("hex").slice(0, 32);
 
 export interface PushRequest {
   body: string;
@@ -29,8 +36,8 @@ export interface PushResponse {
   /** How many requests it took (transport retries and the other host included), when this process sent it itself. */
   attempts?: number | undefined;
   body: string;
-  /** The APNs host that gave this answer, when this process sent it itself. */
-  host?: ApnsHost | undefined;
+  /** The APNs host that gave this answer, or Google, when this process sent it itself. */
+  host?: ApnsHost | "google" | undefined;
   status: number;
 }
 export type Transport = (
@@ -326,6 +333,10 @@ const ALERTS: Record<
     body: "Tap to see what's new and update your computer.",
     title: "Life update ready",
   },
+  "notifications.test": {
+    body: "This is how Life reaches you.",
+    title: "Notifications work",
+  },
   "requestForOwner.new": {
     body: "Tap to see what it asks.",
     category: "life.requestForOwner",
@@ -374,29 +385,71 @@ const SECONDS = 1000;
 const ANSWER_STAYS_S = 300;
 const END_STAYS_S = 900;
 
+/** Apple takes 4 KB: what a state may weigh here, with `aps` and a start's alert around it. */
+const MAX_CONTENT_BYTES = 3600;
+
 /**
- * A Hey Life Live Activity push (`liveactivity`, its own topic): the phone's state as `content-state`, Apple's
+ * An ask by voice also as an app on 0.17.0 or older reads it, its own keys beside the new ones: each app ignores the
+ * other's. When both don't fit, the ones of the app as old as the computer that sent it.
+ * shortcut: goes with `HeyLifeActivityPush`.
+ */
+const stateForAnyPhone = (
+  state: LifeActivityState,
+  isFromOlder: boolean
+): object => {
+  if (!("heyLife" in state.lead)) {
+    return state;
+  }
+  const older = state.lead.heyLife.state;
+  const both = { ...older, ...state };
+  if (Buffer.byteLength(JSON.stringify(both)) <= MAX_CONTENT_BYTES) {
+    return both;
+  }
+  return isFromOlder ? older : state;
+};
+
+/** An older computer's push as today's: nothing beside the ask, written now. */
+const asLifeActivity = ({
+  event,
+  staleAt,
+  state,
+}: HeyLifeActivityPush): LifeActivityPush => ({
+  event,
+  kind: "liveActivity",
+  priority: 10,
+  state: {
+    ...NOTHING_AROUND,
+    at: referenceSecondsOf(Date.now()),
+    id: state.id,
+    lead: { heyLife: { state } },
+  },
+  ...(staleAt === undefined ? {} : { staleAt }),
+  ...(event === "end"
+    ? { stays: "answered" in state.phase ? ANSWER_STAYS_S : END_STAYS_S }
+    : {}),
+});
+
+/**
+ * A Live Activity push (`liveactivity`, its own topic): the phone's state as `content-state`, Apple's
  * `timestamp` so the newest wins, its `stale-date`. A start is push-to-start: the activity's type, an alert (Apple
  * requires one, so the phone lights up as its local start does) and `input-push-token` (iOS 18: the system wakes the
- * app with the new activity's update token). Always priority 10: only a state's change is ever pushed, never its level
- * or words as he speaks, so Apple's budget pays for news alone.
+ * app with the new activity's update token). Apple's budget pays for priority 10, so its composer keeps that for news.
  */
 const liveActivityOf = (
-  push: HeyLifeActivityPush,
-  topic: string
+  push: LifeActivityPush,
+  topic: string,
+  isFromOlder = false
 ): Omit<PushRequest, "path"> => ({
   body: JSON.stringify({
     aps: {
-      "content-state": push.state,
+      "content-state": stateForAnyPhone(push.state, isFromOlder),
       event: push.event,
       timestamp: Math.floor(Date.now() / SECONDS),
       ...(push.staleAt === undefined ? {} : { "stale-date": push.staleAt }),
-      // An end stays as the phone's own does (`HeyLifeActivityStep`): an answer 5 minutes, a reason 15.
       ...(push.event === "end"
         ? {
             "dismissal-date":
-              Math.floor(Date.now() / SECONDS) +
-              ("answered" in push.state.phase ? ANSWER_STAYS_S : END_STAYS_S),
+              Math.floor(Date.now() / SECONDS) + (push.stays ?? 0),
           }
         : {}),
       ...(push.event === "start"
@@ -404,14 +457,16 @@ const liveActivityOf = (
             // No sound: the phone's own notification already sounded for this wake (`HeyLifeLiveActivity`).
             alert: HEARD,
             attributes: {},
-            "attributes-type": "HeyLifeActivityAttributes",
+            "attributes-type": isFromOlder
+              ? "HeyLifeActivityAttributes"
+              : "LifeActivityAttributes",
             "input-push-token": 1,
           }
         : {}),
     },
   }),
   headers: {
-    "apns-priority": "10",
+    "apns-priority": String(push.priority),
     "apns-push-type": "liveactivity",
     "apns-topic": `${topic}.push-type.liveactivity`,
   },
@@ -421,15 +476,20 @@ const liveActivityOf = (
  * One push, composed: what it says and how it interrupts. An alert carries the kind's fixed words, `level` as Apple's
  * `interruption-level` (a passive one makes no sound), and the app's own `kind` beside `aps` for local wording:
  * the phone routes on it and names it among his notifications (`apns-collapse-id`), and a card's or an appointment's
- * category lets it rewrite the words from the connector. A background push has no alert, sound or badge (Apple refuses
+ * category lets it rewrite the words from the connector. A new card's also wakes the app (`content-available`), which
+ * reads the cards again for the Home Screen widget. A background push has no alert, sound or badge (Apple refuses
  * them on one) and goes at priority 5, where iOS may hold it: what it says is also read in the foreground.
  */
 export const apnsRequestOf = (
   push: RelayPush,
   topic: string
 ): Omit<PushRequest, "path"> => {
-  if (push.kind === "heyLife.activity") {
+  if (push.kind === "liveActivity") {
     return liveActivityOf(push, topic);
+  }
+  if (push.kind === "heyLife.activity") {
+    // Its phone is most likely as old: one that isn't knows no such activity, and its notification stands in.
+    return liveActivityOf(asLifeActivity(push), topic, true);
   }
   if (push.kind === "requestsForOwner.removed") {
     return backgroundOf(topic, { removed: push.removed });
@@ -444,7 +504,12 @@ export const apnsRequestOf = (
     body: JSON.stringify({
       aps: {
         alert: { body, title },
+        ...(push.kind === "requestForOwner.new"
+          ? { "content-available": 1 }
+          : {}),
         "mutable-content": 1,
+        // An answer may have set or moved a reminder: the app is woken to take its rings (`ringing`).
+        ...(push.kind === "thread.answered" ? { "content-available": 1 } : {}),
         ...(category ? { category } : {}),
         ...(thread ? { "thread-id": thread } : {}),
         ...(level ? { "interruption-level": level } : {}),
@@ -462,9 +527,8 @@ export const apnsRequestOf = (
   };
 };
 
-// A Hey Life ask's Live Activity state as the Mac pushes it (`HeyLifeActivityPush`): one composer for the voice server
-// (start, transcribing) and Life's states it forwards (answering, answered, ended), so both write the phone's
-// `HeyLifeState` the same way.
+// The Live Activity's state as the Mac pushes it (`LifeActivityPush`): one composer, so every sender writes the phone's
+// `LifeActivityState` the same way.
 
 /** 1 January 2001 in seconds since 1970: the phone's default `Date` coding counts from it. */
 const REFERENCE_EPOCH_S = 978_307_200;
@@ -472,8 +536,10 @@ const REFERENCE_EPOCH_S = 978_307_200;
 const MAX_WORDS = 300;
 /** How long after its join window an ask with no entry turns stale (the phone's `HeyLifeState.noNewsAfter`). */
 export const NO_NEWS_AFTER_MS = 180_000;
-/** How long an answering ask with no newer step stays trusted (the phone's `answeringStaleAfter`). */
-export const ANSWERING_STALE_AFTER_MS = 600_000;
+/** Life posts what it is doing at least this often while an activity lives, so its phone can tell a quiet computer. */
+export const ACTIVITY_HEARTBEAT_MS = 300_000;
+/** How long a state Life posted stays trusted: two heartbeats missed, and a minute. */
+export const ACTIVITY_STALE_AFTER_MS = 2 * ACTIVITY_HEARTBEAT_MS + 60_000;
 
 /** An instant (ms since 1970) as the phone decodes a `Date`. */
 export const referenceSecondsOf = (ms: number) =>
@@ -530,68 +596,111 @@ export interface Wake {
   start: number;
 }
 
-type Phase = HeyLifeActivityState["phase"];
-
-/** When a state turns stale, in seconds since 1970: before an entry its no-news bound, answering its step's bound. */
-const staleAtOf = (phase: Phase, joinsUntilMs: number, nowMs: number) => {
-  if ("listening" in phase || "transcribing" in phase) {
-    return Math.ceil((joinsUntilMs + NO_NEWS_AFTER_MS) / MS_PER_SECOND);
-  }
-  if ("answering" in phase) {
-    return Math.ceil((nowMs + ANSWERING_STALE_AFTER_MS) / MS_PER_SECOND);
-  }
-  return undefined;
-};
-
 /** Whether nothing moves the ask on after this phase: an answer, or an entry ended without one. */
-export const isFinalPhase = (phase: Phase) =>
+export const isFinalPhase = (phase: HeyLifePhase) =>
   "answered" in phase || "entryEnded" in phase;
 
-/**
- * The push for a wake's state: `start` for its first, `end` when `isTerminal` (defaults to `isFinalPhase(phase)`),
- * `update` otherwise so an answered activity can stay alive while follow-up speech may still arrive. `joinsUntil`
- * defaults to the wake's end (Life no longer knows the join window once the entry exists).
- */
-export function heyLifeActivityPushOf({
+/** Nothing beside the ask: what a state holds before Life took it. */
+const NOTHING_AROUND: ActivityAround = {
+  agentCount: 0,
+  agents: [],
+  agentsLead: false,
+};
+
+/** When a state turns stale, in seconds since 1970: before Life took the ask its no-news bound, then Life's heartbeats. */
+const staleAtOf = (phase: HeyLifePhase, joinsUntilMs: number, nowMs: number) =>
+  Math.ceil(
+    ("listening" in phase || "transcribing" in phase
+      ? joinsUntilMs + NO_NEWS_AFTER_MS
+      : nowMs + ACTIVITY_STALE_AFTER_MS) / MS_PER_SECOND
+  );
+
+/** The most a state may weigh: Apple takes 4 KB with what the relay and `aps` add around it. */
+const MAX_STATE_BYTES = 3200;
+
+/** `state` within `MAX_STATE_BYTES`: past it the agents go and their count stays, never the ask's own words. */
+const withinBytes = (state: LifeActivityState): LifeActivityState =>
+  Buffer.byteLength(JSON.stringify(state)) > MAX_STATE_BYTES
+    ? { ...state, agents: [] }
+    : state;
+
+/** An ask as the Mac names it: one typed in the app by the phone's id, one by voice by its first wake too. */
+export interface ActivityAsk {
+  id: string;
+  /** How long speech may still join it (ms): Life no longer knows once the entry exists, so its wake's end by default. */
+  joinsUntil?: number;
+  wake?: Wake;
+}
+
+const leadOf = (
+  { id, joinsUntil, wake }: ActivityAsk,
+  phase: HeyLifePhase,
+  asked: string | undefined
+): LifeActivityState["lead"] => {
+  const words = asked === undefined ? {} : { asked };
+  if (wake !== undefined) {
+    const until = referenceSecondsOf(joinsUntil ?? wake.end);
+    const { end, start } = wake;
+    return {
+      heyLife: {
+        state: {
+          ...words,
+          id,
+          joinsUntil: until,
+          phase,
+          wakes: [
+            { end: referenceSecondsOf(end), start: referenceSecondsOf(start) },
+          ],
+        },
+      },
+    };
+  }
+  if ("listening" in phase || "transcribing" in phase) {
+    throw new Error("only an ask by voice is heard before Life takes it");
+  }
+  return { asked: { state: { ...words, phase } } };
+};
+
+/** The push of an ask's state: `event` says whether it opens the activity, moves it on or ends it. */
+export function lifeActivityPushOf({
+  around = NOTHING_AROUND,
+  ask,
   asked,
-  id,
-  isStart = false,
-  isTerminal,
-  joinsUntil,
+  event,
+  isNews = true,
   now,
   phase,
-  wake,
 }: {
+  around?: ActivityAround;
+  ask: ActivityAsk;
   asked?: string | null | undefined;
-  /** The ask's id: the phone's, which names it from its first wake (`activityIdOf` of `wake.start` by default). */
-  id?: string;
-  isStart?: boolean;
-  /** Explicitly controls whether a final phase sends a terminal APNs `end` or a nonterminal `update`. */
-  isTerminal?: boolean;
-  joinsUntil?: number;
+  event: LifeActivityPush["event"];
+  /** False for agents alone or a sign of life: Apple may hold it. */
+  isNews?: boolean;
   now: number;
-  phase: Phase;
-  wake: Wake;
-}): HeyLifeActivityPush {
-  const until = joinsUntil ?? wake.end;
-  const words = activityWordsOf(asked);
-  const terminal = !isStart && (isTerminal ?? isFinalPhase(phase));
-  const staleAt = staleAtOf(phase, until, now);
+  phase: HeyLifePhase;
+}): LifeActivityPush {
+  const until = ask.joinsUntil ?? ask.wake?.end ?? now;
   return {
-    event: isStart ? "start" : terminal ? "end" : "update",
-    kind: "heyLife.activity",
-    state: {
-      ...(words === undefined ? {} : { asked: words }),
-      id: id ?? activityIdOf(wake.start),
-      joinsUntil: referenceSecondsOf(until),
-      phase,
-      wakes: [
-        {
-          end: referenceSecondsOf(wake.end),
-          start: referenceSecondsOf(wake.start),
-        },
-      ],
-    },
-    ...(staleAt === undefined ? {} : { staleAt }),
+    event,
+    kind: "liveActivity",
+    priority: isNews || event !== "update" ? 10 : 5,
+    state: withinBytes({
+      ...around,
+      at: referenceSecondsOf(now),
+      id: ask.id,
+      lead: leadOf(ask, phase, activityWordsOf(asked)),
+    }),
+    ...(event === "end"
+      ? { stays: "answered" in phase ? ANSWER_STAYS_S : END_STAYS_S }
+      : { staleAt: staleAtOf(phase, until, now) }),
   };
 }
+
+/** The phase a pushed state's ask is in, whichever way it was asked. */
+export const phaseOf = ({ lead }: LifeActivityState): HeyLifePhase =>
+  "heyLife" in lead ? lead.heyLife.state.phase : lead.asked.state.phase;
+
+/** The words of a pushed state's ask. */
+export const askedOf = ({ lead }: LifeActivityState): string | undefined =>
+  "heyLife" in lead ? lead.heyLife.state.asked : lead.asked.state.asked;

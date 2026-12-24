@@ -1,14 +1,21 @@
 import LifeMessaging
+import LifeReadState
 import LifeWire
 import LifeUI
 import SwiftUI
 import TipKit
 
+/// One chat row of a list: the row as he sees it, a tap opening its chat page out of it, its swipes and its menu
+/// (`ChatListStore.acts`), each a chat mark tap through `ChatListStore.mark` (one `change_local_chat_state`, its `ActionState`
+/// in `markRuns`). Out of reach the row reads as ever, at full contrast, and still opens; it doesn't swipe and its
+/// menu's entries, Mute's menu included, are off.
 struct ChatRowCell: View {
     let list: ChatListStore
     let row: ChatRow
     @Environment(\.isEveryAppInstalled) private var isEveryAppInstalled
     @Environment(LifeStore.self) private var life
+    @Environment(PartyBook.self) private var parties
+    @Environment(MessagingStore.self) private var messaging
     @Environment(OutsideThreadDoor.self) private var door
 
     private var marks: ChatMarks { list.marks(of: row) }
@@ -74,8 +81,6 @@ struct ChatRowCell: View {
             typing: typing, draft: row.draft?.preview, isPinned: marks.pinned != nil, isMuted: list.isMuted(row),
             failure: failure, more: more
         )
-        // A group's own picture is the chat's, held in memory only; everyone else's face is a person's.
-        .environment(\.facePictures, (isOwnPicture ? life.messaging.chatPictures : life.parties.pictures).images)
     }
 
     private static func isRead(_ act: ChatRowActs.Act) -> Bool { act == .tap(.read) || act == .tap(.unread) }
@@ -107,7 +112,7 @@ struct ChatRowCell: View {
         case .tap(let mark):
             let (title, image) = Self.words(of: mark, isInMenu: isInMenu)
             let note: String? =
-                mark == .read && acts.isEnabled && !life.messaging.isUnpairedToSend
+                mark == .read && acts.isEnabled && !messaging.isUnpairedToSend
                 ? readReceiptNote(row.readReceiptSources) : nil
             Button {
                 tap(mark)
@@ -140,11 +145,9 @@ struct ChatRowCell: View {
 
     private func tap(_ mark: ChatMarkTap) { Task { await list.mark(row, mark) } }
 
-    private var isOwnPicture: Bool { !row.pictureIDs.chat.isEmpty }
-
     /// Its faces, and a group's members past them.
-    private var faces: [ChatFace] { ChatFace.of(row.picture, name: row.name).faces }
-    private var more: Int { ChatFace.of(row.picture, name: row.name).more }
+    private var faces: [ChatFace] { ChatFace.of(row.picture, name: row.name, kind: row.partyKind).faces }
+    private var more: Int { ChatFace.of(row.picture, name: row.name, kind: row.partyKind).more }
 
     private var typing: String? {
         let names = list.typing(in: row)
@@ -154,7 +157,8 @@ struct ChatRowCell: View {
     }
 
     private var previewMark: Glyph.Mark? {
-        switch row.last.kind {
+        guard row.reaction == nil else { return nil }
+        return switch row.last.kind {
         case .photo, .gif: .photo
         case .video: .camera
         case .voice: .wave

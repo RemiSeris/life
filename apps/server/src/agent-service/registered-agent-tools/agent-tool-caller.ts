@@ -18,10 +18,10 @@ import {
   sendCardOnHisAsk,
   withAskedOutcomeOf,
 } from "../../host/owner-requests/send-on-his-ask";
+import { submitOwnerRequest } from "../../memory/needs-owner/submit-owner-request";
+import { agentQuestionVersionOf } from "../../memory/needs-owner/submitted-request-summary";
 import { askedOrRecentMailWarningOf } from "../../memory/owner-requests/owner-request-preview";
 import type { OwnerRequestSubmission } from "../../memory/owner-requests/request-submission";
-import { submitOwnerRequest } from "../../memory/owner-requests/submit-owner-request";
-import { agentQuestionVersionOf } from "../../memory/owner-requests/submitted-request-summary";
 import { readSubmittedRequestById } from "../../memory/owner-requests/submitted-requests";
 import { locate } from "../../memory/units/quote-check";
 import {
@@ -29,10 +29,12 @@ import {
   askLifeRefOf,
   changedOn,
   faceIdInAppOf,
+  hisQuotedEntryOf,
   hisWordsIn,
   hisWordsOfThisTurn,
   isSpokenWords,
   keepAct,
+  sendHoldOf,
 } from "../main-session/main-session-turn-state";
 import { submitAgentRequest } from "../owner-requests/owner-request-asks";
 import type { AgentService } from "../store/agent-service-writes";
@@ -78,7 +80,7 @@ export function agentToolCallerOf(
   const { word } = can;
   const hisWords = (
     said: string | undefined,
-    mode?: "act" | "quote"
+    mode?: "act" | "consent" | "quote"
   ): string =>
     word === "his"
       ? hisWordsIn(agentService, turn?.id, said ?? "", mode)
@@ -233,7 +235,11 @@ export function agentToolCallerOf(
                   why: error instanceof Error ? error.message : String(error),
                 };
               }
-              return { ...asked, ...(await sendCardOnHisAsk(asked, call)) };
+              const heldNow = sendHoldOf(agentService, turn?.id, said ?? "");
+              return {
+                ...asked,
+                ...(await sendCardOnHisAsk(asked, { ...call, heldNow })),
+              };
             }),
         }
       : {}),
@@ -244,6 +250,10 @@ export function agentToolCallerOf(
       from: isSpoken(said ?? "") ? "spoken" : "typed",
       said: hisWords(said),
     }),
+    hisQuotedEntryOf: (said) =>
+      word === "his"
+        ? hisQuotedEntryOf(agentService, turn?.id, said)
+        : undefined,
     hisWords,
     isSpoken,
     needsTapConfirm: false,

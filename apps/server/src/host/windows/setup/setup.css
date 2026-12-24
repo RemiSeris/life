@@ -231,10 +231,10 @@ summary {
   border-radius: 9px;
 }
 
-/* Life's L, inlined: 22 px at full size, at the L's MARK_SCALE (scripts/gen/life-l.ts, 0.9), as the Mac's setup mark. */
+/* Life's L, inlined: 22 px at full size, at the brand's --mark-scale, as the Mac's setup mark. */
 .mark svg {
-  width: 20px;
-  height: 20px;
+  width: calc(22px * var(--mark-scale));
+  height: calc(22px * var(--mark-scale));
 }
 
 h2.q {
@@ -260,6 +260,15 @@ h2.q {
   align-items: center;
   padding-top: 16px;
   margin-top: auto;
+}
+
+/* Skip sits beside the answer, also where no dots push them there */
+#skip {
+  margin-left: auto;
+}
+
+#skip:not([hidden]) + .go {
+  margin-left: 0;
 }
 
 .dots {
@@ -331,6 +340,17 @@ h2.q {
   background: var(--tint);
 }
 
+/* a control in the step that can't be used now */
+.body button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+
+/* agent accounts while the memory AI signs in */
+.body > [inert] {
+  opacity: 0.5;
+}
+
 /* blocks */
 .tile {
   display: flex;
@@ -339,6 +359,55 @@ h2.q {
   padding: 14px 16px;
   background: var(--tile);
   border-radius: var(--block-radius);
+}
+
+/* the voice step: the sentence to read, the wait for it, and the clip he plays */
+.hint {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.big {
+  font-size: 20px;
+  font-weight: 550;
+  line-height: 1.4;
+}
+
+.wait {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  font-size: 14.5px;
+  color: var(--muted);
+}
+
+.wait .clock {
+  margin-left: 0;
+}
+
+.clip {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+}
+
+.play {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  color: var(--on);
+  background: var(--fg);
+  border-radius: 22px;
+}
+
+#skip.quiet {
+  height: 44px;
+  padding: 0 8px;
+  font-size: 14.5px;
+  font-weight: 450;
 }
 
 .kv {
@@ -511,7 +580,7 @@ h2.q {
   color: var(--ok);
 }
 
-/* an option: a radio, the name, one line of facts, its cost */
+/* an option: a radio (an AI card says where it stands instead), the name, one line of facts, its cost */
 .opts {
   display: flex;
   flex-direction: column;
@@ -529,7 +598,8 @@ h2.q {
   transition: background 0.2s;
 }
 
-.opt[aria-checked="true"] {
+.opt[aria-checked="true"],
+.opt.on {
   background: color-mix(in srgb, var(--fg) 9%, var(--tile));
 }
 
@@ -567,6 +637,19 @@ h2.q {
   font-weight: 650;
 }
 
+.opt .state {
+  margin-left: 6px;
+  font-size: 12.5px;
+}
+
+.opts[inert] {
+  opacity: 0.5;
+}
+
+.opt .state:not(.ok, .ai) {
+  color: var(--muted);
+}
+
 .opt small {
   display: block;
   margin-top: 2px;
@@ -575,7 +658,8 @@ h2.q {
   color: var(--muted);
 }
 
-.opt[aria-checked="true"] small {
+.opt[aria-checked="true"] small,
+.opt.on small {
   color: color-mix(in srgb, var(--fg) 76%, var(--bg));
 }
 
@@ -806,6 +890,353 @@ h2.q {
   font-weight: 650;
 }
 
+/* the Messaging step: a network's row and its sign-in's code */
+.irow .quiet {
+  font-size: var(--text-line);
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.irow .ok {
+  color: var(--ok);
+}
+
+.sign-in-code {
+  font-family: var(--font-mono);
+  text-align: center;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+/* "Let your computer reach you": the approved page (23 Dec 2026): the scene, its title and words, three rows with a dot */
+.reach {
+  /* a sheet on the tile: the dark theme's paper is the tile's own colour, near enough to vanish on it */
+  --reach-paper: light-dark(
+    var(--paper),
+    color-mix(in srgb, var(--fg) 5%, var(--tile))
+  );
+
+  position: relative;
+  flex: none;
+  height: 216px;
+  overflow: hidden;
+  background: var(--tile);
+  border-radius: var(--block-radius);
+}
+
+.reach * {
+  animation-delay: -5.6s !important;
+}
+
+.reach .mac {
+  position: absolute;
+  top: 30px;
+  left: 8%;
+  width: 54%;
+  height: 156px;
+  padding: 14px;
+  background: var(--reach-paper);
+  border-radius: var(--control-radius);
+}
+
+.reach .lights {
+  display: flex;
+  gap: 5px;
+  margin-bottom: 16px;
+}
+
+.reach .lights i {
+  width: 7px;
+  height: 7px;
+  background: var(--tint);
+  border-radius: 50%;
+}
+
+.reach .check {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  width: max-content;
+  max-width: 100%;
+  padding: 12px;
+  font-size: 13px;
+  font-weight: 500;
+  background: var(--tile);
+  border-radius: 10px;
+}
+
+.reach .box {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  font-weight: 700;
+  color: var(--ok);
+  background: var(--tint);
+  border-radius: 6px;
+}
+
+.reach .box b {
+  opacity: 0;
+  animation: reach-tick 9s infinite;
+}
+
+.reach .line {
+  position: relative;
+  height: 18px;
+  margin-top: 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.reach .line span {
+  position: absolute;
+  inset: 0;
+  white-space: nowrap;
+  opacity: 0;
+}
+
+.reach .a {
+  animation: reach-stuck 9s infinite;
+}
+
+.reach .line .b {
+  color: var(--ok);
+  animation: reach-done 9s infinite;
+}
+
+.reach .phone {
+  position: absolute;
+  top: 22px;
+  right: 9%;
+  width: 96px;
+  height: 176px;
+  padding: 16px 8px 8px;
+  background: var(--bg);
+  border-radius: 20px;
+  animation: reach-phone 9s infinite;
+}
+
+.reach .phone p {
+  margin: 0 2px 9px;
+  font-size: 9.5px;
+  line-height: 1.25;
+  animation: reach-mini 9s infinite;
+}
+
+.reach .mini {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  padding: 9px 7px;
+  font-size: 9px;
+  font-weight: 500;
+  background: var(--reach-paper);
+  border-radius: 9px;
+  animation: reach-mini 9s infinite;
+}
+
+.reach .mini .box {
+  width: 14px;
+  height: 14px;
+  font-size: 9px;
+  border-radius: 4px;
+}
+
+.reach .tap {
+  position: absolute;
+  top: 58px;
+  left: 15px;
+  width: 22px;
+  height: 22px;
+  background: var(--fg);
+  border-radius: 50%;
+  opacity: 0;
+  animation: reach-tap 9s infinite;
+}
+
+@keyframes reach-phone {
+  0%,
+  14%,
+  100% {
+    opacity: 0.35;
+  }
+  22%,
+  92% {
+    opacity: 1;
+  }
+}
+
+@keyframes reach-mini {
+  0%,
+  20% {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  28%,
+  92% {
+    opacity: 1;
+    transform: none;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes reach-tap {
+  0%,
+  42% {
+    opacity: 0;
+    transform: scale(1.5);
+  }
+  47% {
+    opacity: 0.35;
+    transform: scale(1);
+  }
+  52% {
+    opacity: 0.35;
+    transform: scale(0.8);
+  }
+  57%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes reach-tick {
+  0%,
+  51% {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+  55%,
+  94% {
+    opacity: 1;
+    transform: none;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes reach-stuck {
+  0%,
+  4%,
+  54%,
+  100% {
+    opacity: 0;
+  }
+  9%,
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes reach-done {
+  0%,
+  56%,
+  100% {
+    opacity: 0;
+  }
+  61%,
+  94% {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 480px) {
+  .reach .mac {
+    left: 4%;
+    width: 62%;
+    padding: 12px;
+  }
+
+  .reach .phone {
+    right: 4%;
+    width: 88px;
+  }
+
+  .reach .line {
+    font-size: 11px;
+  }
+
+  .reach .check {
+    padding: 10px;
+    font-size: 12px;
+  }
+}
+
+/* still: solved, as the last beat shows it */
+@media (prefers-reduced-motion: reduce) {
+  .reach .box b,
+  .reach .line .b {
+    opacity: 1;
+  }
+}
+
+h2.reach-title {
+  margin-top: 8px;
+  font-size: var(--text-onboarding-title);
+  font-weight: 600;
+  line-height: 1.12;
+  text-wrap: balance;
+}
+
+.reach-lead {
+  color: var(--fg);
+}
+
+.reach-rows {
+  gap: 0;
+  padding: 4px 16px;
+  margin: 6px 0 0;
+  list-style: none;
+}
+
+.reach-rows li {
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  padding: 12px 0;
+}
+
+.reach-rows .tx {
+  flex: 1;
+  min-width: 0;
+}
+
+.reach-rows b,
+.reach-rows small {
+  display: block;
+  font-size: var(--text-body);
+  font-weight: 600;
+}
+
+.reach-rows small {
+  font-size: var(--text-line);
+  font-weight: 450;
+  color: var(--muted);
+}
+
+.reach-rows .dot {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ok);
+  background: var(--tint);
+  border-radius: 50%;
+}
+
+.reach-rows .chip {
+  flex: none;
+  align-self: center;
+}
+
 /* meaning: it worked, it needs him, a guess of Life's */
 .ok {
   font-weight: 650;
@@ -849,6 +1280,75 @@ h2.q {
     center / contain no-repeat;
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2'%3E%3Crect x='5' y='11' width='14' height='10' rx='2'/%3E%3Cpath d='M8 11V7a4 4 0 0 1 8 0v4'/%3E%3C/svg%3E")
     center / contain no-repeat;
+}
+
+.priv.eye::before {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2'%3E%3Cpath d='M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2'%3E%3Cpath d='M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12'/%3E%3Ccircle cx='12' cy='12' r='3'/%3E%3C/svg%3E");
+}
+
+.priv.link::before {
+  -webkit-mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M9 17H7A5 5 0 0 1 7 7h2M15 7h2a5 5 0 0 1 0 10h-2M8 12h8'/%3E%3C/svg%3E");
+  mask-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.2' stroke-linecap='round'%3E%3Cpath d='M9 17H7A5 5 0 0 1 7 7h2M15 7h2a5 5 0 0 1 0 10h-2M8 12h8'/%3E%3C/svg%3E");
+}
+
+/* the web address: its name drawn large between the scheme and the domain, and where that name stands under it */
+.web-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  font-size: 22px;
+  font-weight: 500;
+}
+
+.web-line b {
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.web-line span {
+  color: var(--muted);
+}
+
+.web-line span:first-child {
+  margin-right: 2px;
+  font-size: 15px;
+}
+
+.web-line input {
+  flex: 0 1 auto;
+  min-width: 5ch;
+  max-width: 100%;
+  padding: 2px 0;
+  font: inherit;
+  font-weight: 600;
+  color: var(--fg);
+  outline: 0;
+  background: none;
+  border: 0;
+  field-sizing: content;
+}
+
+.web-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-height: 36px;
+}
+
+.web-status .say:first-child,
+.web-status .why:first-child,
+.web-status .spin + .say {
+  flex: 1;
+}
+
+.web-status .ok {
+  color: var(--ok);
+}
+
+.web-names {
+  flex-basis: 100%;
 }
 
 /* a step's own failure, and the one fix it offers */
@@ -903,6 +1403,13 @@ h2.q {
   font-weight: 600;
   background: var(--tint);
   border-radius: 18px;
+}
+
+a.chip {
+  display: inline-flex;
+  align-items: center;
+  color: inherit;
+  text-decoration: none;
 }
 
 .chip.sm {

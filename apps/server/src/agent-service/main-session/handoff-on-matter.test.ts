@@ -1,14 +1,17 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 
 import { assignmentOf } from "../../agent-service-reads/agent-service-read";
+import { askFilePathOf } from "../../agent-service-reads/ask-files";
 import { undeliveredWork } from "../../agent-service-reads/handed-work-reads";
 import { threadEntriesAskedIn } from "../../agent-service-reads/thread-reads";
 import { clock, DAY, MIN } from "../../core/clock";
 import * as platform from "../../core/platform";
 import { setSettings } from "../../core/settings";
 import { MATTER_WOKE } from "../../host/matters/matter-waits";
+import * as corrections from "../../memory/corrections/corrections";
 import { readLedgerAskById } from "../../memory/ledger/ledger-store";
+import { readLedger } from "../../memory/ledger/read-ledger";
 import { LEDGER, MATTER_LOG } from "../../memory/store/memory-paths";
 import { seedMatterEvents } from "../../test-data/test-matters";
 import {
@@ -16,11 +19,13 @@ import {
   register,
   setAssignmentWakeConditions,
 } from "../assignments/assignment-writes";
+import { applyAgentChanges } from "../moves/agent-changes";
 import {
   recordToldWork,
   saveSpokenAndForwardedOwnerAsksCursor,
 } from "../store/agent-service-writes";
 import { stopAgent } from "../store/agent-session-writes";
+import { readForwardedOwnerAsk } from "../store/forwarded-ask-reads";
 import type { TestAgentService } from "../test-support/test-agent-service";
 import {
   ANA,
@@ -97,9 +102,14 @@ const asked = async (
   t: TestAgentService,
   words: string,
   hand: (main: string) => Promise<string>,
-  answer = "Handed."
+  answer = "Handed.",
+  files?: Parameters<typeof askLife>[1]["files"]
 ): Promise<string> => {
-  const end = askLife(t.agentService, { key: words, words }, () => undefined);
+  const end = askLife(
+    t.agentService,
+    { files, key: words, words },
+    () => undefined
+  );
   await flush();
   const told = await hand(mainOf(t));
   const ref = t.fake.said.at(-1)?.ref ?? "";
@@ -530,4 +540,241 @@ test("an unknown, merged, other or stopped agent's matter, or a question on one 
     expect(told).toContain(why);
   }
   expect(count()).toBe(before);
+});
+
+/** His ask `words`, on which the main session starts an agent quoting `said` (on `step`, when given), and what it handed over. */
+const startedOn = async (
+  { t }: ReturnType<typeof opened>,
+  words: string,
+  { isTap, said = words, step }: { isTap?: true; said?: string; step?: string }
+) => {
+  const sleep = spyOn(Bun, "sleep");
+  // The tool polls for the agent service, which applies his word here as its tick would.
+  sleep.mockImplementation(() => applyAgentChanges(t.agentService));
+  try {
+    const end = askLife(
+      t.agentService,
+      { key: words, words, ...(isTap && { tap: true }) },
+      () => undefined
+    );
+    await flush();
+    const told = await call(t, mainOf(t), "change_registered_agent", {
+      action: "start",
+      said,
+      ...(step !== undefined && { step }),
+    });
+    expect(told).not.toContain("Not done");
+    const ref = t.fake.said.at(-1)?.ref ?? "";
+    t.fake.hear(ref, { kind: "words", text: "Started." });
+    t.fake.exit(ref);
+    await end;
+  } finally {
+    sleep.mockRestore();
+  }
+  await receiveSpokenAndForwardedOwnerAsks(t.agentService);
+  const asking = threadEntriesAskedIn(t.agentService.db, "", "9999").find(
+    (e) => e.words === words
+  )?.id;
+  return {
+    asking,
+    handed: t.agentService.db
+      .query<
+        {
+          agent: string;
+          assignment: string;
+          entry: number;
+          matter: string | null;
+        },
+        []
+      >(
+        "select s.agent_id as agent, s.id as assignment, h.entry_id as entry, s.matter_id as matter from handed_work h join assignment s on s.id = h.assignment_id"
+      )
+      .all(),
+  };
+};
+
+describe("start-in-his-words-is-his-ask", () => {
+  // Each case applies every start of the ledger: it holds its own alone.
+  beforeEach(() => rmSync(LEDGER, { force: true }));
+  afterEach(() => rmSync(LEDGER, { force: true }));
+
+  test.each([
+    { name: "a new agent on no matter", step: undefined },
+    { name: "a matter no agent held", step: LAMP },
+    { held: true, name: "a matter an agent already held", step: TAP },
+  ])(
+    "a Start he asks in his own words hands them over, and its result comes back to him once: $name",
+    async ({ held, step }) => {
+      const c = opened();
+      const { t, worker } = c;
+      if (held) {
+        openAssignment(t.agentService, worker, {
+          matter: step,
+          openedBy: "owner",
+        });
+      }
+      const words = "Start an agent to find me a lamp shop open Sunday";
+      const { asking, handed } = await startedOn(c, words, { step });
+      expect(handed).toHaveLength(1);
+      const [work] = handed;
+      if (!work) {
+        throw new Error("nothing was handed over");
+      }
+      expect(work).toMatchObject({ entry: asking ?? 0, matter: step ?? null });
+      await tick(t);
+      expect(runningOn(t, work.agent)).toBe(work.assignment);
+      expect(
+        await call(t, work.agent, "report_work_result", {
+          text: "Lamp House opens Sunday.",
+        })
+      ).toContain("in the conversation");
+      expect(
+        threadEntriesAskedIn(t.agentService.db, "", "9999")
+          .filter((e) => e.follows === asking)
+          .map((e) => e.answer)
+      ).toEqual(["Lamp House opens Sunday."]);
+    }
+  );
+
+  test.each([
+    { isTap: true as const, name: "he only tapped" },
+    { name: "in the agent's own words", said: "Look into lamp shops" },
+  ])(
+    "a Start $name starts the agent and owes no news",
+    async ({ isTap, said }) => {
+      const c = opened();
+      const { handed } = await startedOn(c, "Start on the lamp", {
+        ...(isTap && { isTap }),
+        ...(said !== undefined && { said }),
+        step: LAMP,
+      });
+      expect(handed).toEqual([]);
+      expect(
+        c.t.agentService.db
+          .query<{ n: number }, [string]>(
+            "select count(*) as n from assignment where matter_id = ? and closed_at is null"
+          )
+          .get(LAMP)?.n
+      ).toBe(1);
+    }
+  );
+});
+
+// Regression case: handed-work-loses-what-he-meant. A worker got "Put that on a page" with neither what "that" was nor
+// the photo sent with it (review of #5142, 23 Dec 2026).
+test("handed-work-loses-what-he-meant: a worker reads the files he attached and Life's note beside his exact words, on a forward and on a start", async () => {
+  const { t, worker } = opened();
+  const context = "That: the made-up kitchen quotes, 7400 the lowest";
+  const file = {
+    id: `file_${"a".repeat(64)}`,
+    name: "kitchen.jpg",
+    type: "image/jpeg",
+  };
+  const forwarded = "Put that on a page";
+  const started = "Put that on another page";
+  await asked(
+    t,
+    forwarded,
+    handOn(t, { agent: worker, context, matter: TAP, said: forwarded }),
+    undefined,
+    [file]
+  );
+  await tick(t);
+  await endTurn(t, worker);
+  await asked(
+    t,
+    started,
+    async (main) => {
+      // This store is the test's own, which the start's wait never reads: it need not wait.
+      using poll = spyOn(Bun, "sleep");
+      poll.mockResolvedValue(undefined);
+      const done = await call(t, main, "change_registered_agent", {
+        action: "start",
+        context,
+        said: started,
+        step: BIKE,
+      });
+      await applyAgentChanges(t.agentService);
+      return done;
+    },
+    undefined,
+    [file]
+  );
+  await endTurn(t, worker);
+  await tick(t);
+  for (const words of [forwarded, started]) {
+    const told = readLedger().findLast(
+      (a) => a.instruction?.quote === words && a.after.to !== undefined
+    );
+    expect(
+      readForwardedOwnerAsk(
+        t.agentService,
+        { id: String(told?.after.to) },
+        told?.id ?? ""
+      )
+    ).toMatchObject({
+      context,
+      files: [
+        { name: file.name, path: askFilePathOf(file.id), type: file.type },
+      ],
+      words,
+    });
+    // It reaches the turn itself, not only the tool.
+    const turn = t.fake.said.find(
+      (m) =>
+        m.message.includes("read_forwarded_owner_ask") &&
+        m.message.includes(words)
+    );
+    expect(turn?.message).toContain(context);
+    expect(turn?.message).toContain(askFilePathOf(file.id));
+  }
+});
+
+// Regression case: handed-context-outlives-a-deletion (review of #5142, 23 Dec 2026): the note could restate what he
+// deleted before the worker started. A second note under the same words was lost behind a plain receipt.
+test("handed-context-outlives-a-deletion: anything he deletes after asking hides the note, never his words; a second note says it was not added", async () => {
+  const { t, worker } = opened();
+  const said = "Put that on a page";
+  let second = "";
+  let question = "";
+  await asked(t, said, async (main) => {
+    const hand = (context: string, kind = "other") =>
+      call(t, main, "forward_owner_ask_to_agent", {
+        agent: worker,
+        context,
+        kind,
+        matter: TAP,
+        said,
+      });
+    const first = await hand("The made-up secret beacon");
+    second = await hand("Another note");
+    question = await hand("A third note", "question");
+    return first;
+  });
+  expect(second).toContain("not added");
+  expect(question).toContain("a question takes no `context`");
+  await receiveSpokenAndForwardedOwnerAsks(t.agentService);
+  const told = readLedger().findLast(
+    (a) => a.instruction?.quote === said && a.after.to !== undefined
+  );
+  const read = () =>
+    readForwardedOwnerAsk(
+      t.agentService,
+      { id: String(told?.after.to) },
+      told?.id ?? ""
+    );
+  expect(read()).toMatchObject({
+    context: "The made-up secret beacon",
+    words: said,
+  });
+  const deleted = spyOn(corrections, "hasDeletedSince").mockReturnValue(true);
+  try {
+    expect(read()).toMatchObject({ words: said });
+    expect(read()).not.toHaveProperty("context");
+    expect(deleted.mock.calls[0]?.[0].getTime()).toBeLessThanOrEqual(
+      Date.parse(told?.at ?? "")
+    );
+  } finally {
+    deleted.mockRestore();
+  }
 });

@@ -53,6 +53,7 @@ struct AskActionsSection: View {
     let cancelQueued: () -> Void
     let undo: () -> Void
     @Environment(LifeStore.self) private var life
+    @Environment(ThreadRequests.self) private var cards
     @Environment(OutsideThreadDoor.self) private var door: OutsideThreadDoor?
 
     private var isSend: Bool { requestForOwner?.options.first { $0.id == tapped }?.outgoing == true }
@@ -89,10 +90,10 @@ struct AskActionsSection: View {
                 .accessibilityIdentifier(AID.askFailure(ask.ref))
         }
 
-        if life.cards.isQueued(ask.ref) {
+        if cards.isQueued(ask.ref) {
             QueuedAnswerView(
                 chosenLabel: queuedLabel(on: requestForOwner),
-                isSending: life.cards.isSendingQueued(ask.ref, isAnswerRunning: action.isRunning),
+                isSending: cards.isSendingQueued(ask.ref, isAnswerRunning: action.isRunning),
                 cancelID: AID.askCancelQueued(ask.ref),
                 cancel: cancelQueued
             )
@@ -246,7 +247,7 @@ struct AskActionsSection: View {
             : requestForOwner.isMultiSelect
                 ? AppPillID.donePicks
                 // Cream only when the server sends an explicit recommendation (SHARED-RULES §3).
-                : requestForOwner.recommended
+                : requestForOwner.filledPick
         let handedPassed = action.steps.contains { $0.kind == .handed && $0.passedAt != nil }
         let blocked = !isConfirmed && isOnce && failure?.canTryAgain == false ? tapped : nil
         let isOutOfReach = life.isOutOfReach
@@ -284,7 +285,7 @@ struct AskActionsSection: View {
                     return AnswerPills.Answer(
                         id: option.id,
                         label: label(option, look: look),
-                        icon: option.role == .showOnComputer ? .computer : nil,
+                        icon: option.role == .showOnComputer || option.showsComputer == true ? .computer : nil,
                         effect: requestForOwner.effect(for: option, now: now),
                         disabledReason: outOfReachWhy
                     )
@@ -325,6 +326,11 @@ struct AskActionsSection: View {
                 if id == AppPillID.donePicks {
                     let all = ticked(requestForOwner)
                     return answerPicks(requestForOwner.options.map(\.id).filter(all.contains))
+                }
+                // See my computer opens its screen and answers nothing: the card is still here when he is back.
+                if requestForOwner.options.contains(where: { $0.id == id && $0.showsComputer == true }) {
+                    door?.open(.computerScreen)
+                    return
                 }
                 // A sign-in card's Sign in opens its form: only the site, signed in, answers it.
                 if requestForOwner.options.contains(where: { $0.id == id && $0.signsIn == true }) {
@@ -369,7 +375,7 @@ struct AskActionsSection: View {
 
     /// Plain words for the answer waiting in the offline queue for this card, if known.
     private func queuedLabel(on requestForOwner: RequestForOwner?) -> String? {
-        guard let entry = life.cards.queued.entry(for: ask.ref) else { return nil }
+        guard let entry = cards.queued.entry(for: ask.ref) else { return nil }
         if entry.request.options == [AnswerPills.later] { return UICopy.later }
         if let name = entry.request.name, !name.isEmpty { return name }
         guard let first = entry.request.options.first else { return nil }

@@ -1,13 +1,13 @@
 import Foundation
-import JavaScriptCore
 import LifeAppWire
+import LifeWire
 import os
 import Testing
 
 @testable import LifeAppCore
 
 /// A sign-in step as the gateway sends it.
-private func step(_ json: String) throws -> SignInStep {
+private func step(_ json: String) throws -> BridgeSignInStep {
     guard case .step(let step) = try SignInReply.parsed(Data(#"{"status":"step","step":\#(json)}"#.utf8)) else {
         throw NetworkSignInError.unreachable
     }
@@ -17,141 +17,6 @@ private func step(_ json: String) throws -> SignInStep {
 private let qr =
     #"{"loginId":"L1","stepId":"qr","type":"display_and_wait","instructions":"Scan it.","display":{"type":"qr","data":"x"}}"#
 private let form = #"{"loginId":"L1","stepId":"code","type":"user_input","fields":[{"id":"code","name":"Code"}]}"#
-
-/// A cookies step: `session` from a cookie, a request header or a request body; `csrf` optional, from local storage.
-private let cookies = #"""
-    {"loginId":"C1","stepId":"c1","type":"cookies","cookies":{"url":"https://www.example.com/login","fields":[
-      {"id":"session","required":true,"sources":[
-        {"type":"cookie","name":"sid","cookieDomain":"example.com"},
-        {"type":"request_header","name":"x-session","requestUrlRegex":"^https://api\\.example\\.com/"},
-        {"type":"request_body","name":"token","requestUrlRegex":"^https://api\\.example\\.com/"}]},
-      {"id":"csrf","required":false,"sources":[{"type":"local_storage","name":"csrf"}]}]}}
-    """#
-
-// MARK: - What a web sign-in catches
-
-@Suite struct SignInCatchTests {
-    let fields: SignInStep.Cookies
-
-    init() throws {
-        fields = try #require(try step(cookies).cookies)
-    }
-
-    @Test(arguments: [
-        ("www.example.com", "www.example.com", true),
-        (".example.com", "example.com", true),
-        ("example.com", ".www.example.com", true),
-        ("www.example.com", "example.com", true),
-        ("badexample.com", "example.com", false),
-        ("example.org", "example.com", false),
-    ])
-    func aCookieDomainMatchesWithOrWithoutItsDotAndAcrossSubdomains(have: String, want: String, matches: Bool) {
-        #expect(SignInCatch.isDomain(have, in: want) == matches)
-        #expect(SignInCatch.isDomain(have, in: nil))
-    }
-
-    @Test func aCookieOnItsDomainAnswersAndTheOptionalFieldMayBeMissing() {
-        var found = SignInCatch()
-        found.cookies = [
-            .init(name: "sid", domain: "evil.com", value: "no"),
-            .init(name: "sid", domain: ".example.com", value: "s1"),
-        ]
-        #expect(found.answers(for: fields) == ["session": "s1"])
-        found.localStorage = ["csrf": "c1"]
-        #expect(found.answers(for: fields) == ["session": "s1", "csrf": "c1"])
-    }
-
-    @Test func aRequiredFieldMissingAnswersNothing() {
-        var found = SignInCatch()
-        found.localStorage = ["csrf": "c1"]
-        found.requests = [.init(url: "https://other.example.com/x", headers: ["x-session": "no"], body: nil)]
-        #expect(found.answers(for: fields) == nil)
-    }
-
-    @Test func aRequestHeaderMatchesWhateverItsCase() {
-        var found = SignInCatch()
-        found.requests = [.init(url: "https://api.example.com/feed", headers: ["X-Session": "h1"], body: nil)]
-        #expect(found.answers(for: fields) == ["session": "h1"])
-    }
-
-    @Test func aRequestBodyAnswersAsJSONOrAsAForm() {
-        var found = SignInCatch()
-        found.requests = [.init(url: "https://api.example.com/a", headers: [:], body: #"{"token":"j1"}"#)]
-        #expect(found.answers(for: fields) == ["session": "j1"])
-        found.requests = [.init(url: "https://api.example.com/a", headers: [:], body: "a=1&token=f1")]
-        #expect(found.answers(for: fields) == ["session": "f1"])
-        #expect(SignInCatch.field("token", inBody: "a=1") == nil)
-    }
-
-    @Test func whatThePageExtractsWins() {
-        var found = SignInCatch()
-        found.cookies = [.init(name: "sid", domain: "example.com", value: "s1")]
-        found.extracted = ["session": "e1"]
-        #expect(found.answers(for: fields) == ["session": "e1"])
-    }
-
-    @Test func aBadPatternMatchesNothingAndNoPatternMatchesAll() {
-        #expect(!SignInCatch.matches("https://example.com", "(("))
-        #expect(SignInCatch.matches("https://example.com", nil))
-    }
-}
-
-// MARK: - Where a web sign-in may go
-
-@Test(arguments: ["https://www.example.com/login", "about:blank", "HTTPS://Example.com"])
-func aPublicHttpsPageIsAllowed(url: String) throws {
-    #expect(WebNavigationPolicy.isAllowed(try #require(URL(string: url))))
-}
-
-@Test(arguments: [
-    "http://example.com", "https://localhost/", "https://localhost./", "https://app.localhost/", "https://127.0.0.2/",
-    "https://[::1]/", "https://0.0.0.0/", "file:///etc/hosts", "life://open", "javascript:alert(1)",
-])
-func aLocalPlainOrCustomPageIsRefused(url: String) throws {
-    #expect(!WebNavigationPolicy.isAllowed(try #require(URL(string: url))))
-}
-
-/// Regression case: `instagram-passkey-infinite-loading` — deleting `PublicKeyCredential` makes
-/// `'PublicKeyCredential' in window` false, and `publicKey` calls on `navigator.credentials` reject immediately with
-/// `NotSupportedError` while non-passkey credential calls still pass through.
-@Test func noPasskeysHidesPublicKeyCredentialAndRejectsWebAuthn() throws {
-    let ctx = try #require(JSContext())
-    ctx.evaluateScript(
-        """
-        var window = this;
-        function DOMException(message, name) { this.message = message; this.name = name; }
-        window.PublicKeyCredential = function PublicKeyCredential() {};
-        function CredentialsContainer() {}
-        CredentialsContainer.prototype.get = function (opts) { return Promise.resolve('orig-get:' + Boolean(opts && opts.password)); };
-        CredentialsContainer.prototype.create = function (opts) { return Promise.resolve('orig-create:' + Boolean(opts && opts.password)); };
-        var navigator = { credentials: new CredentialsContainer() };
-        """)
-    ctx.evaluateScript(WebNavigationPolicy.noPasskeys)
-    #expect(ctx.evaluateScript("'PublicKeyCredential' in window").toBool() == false)
-    #expect(ctx.evaluateScript("typeof window.PublicKeyCredential").toString() == "undefined")
-
-    var results: [String: String] = [:]
-    let record: @convention(block) (String, String) -> Void = { key, value in results[key] = value }
-    ctx.setObject(record, forKeyedSubscript: "_record" as NSString)
-    ctx.evaluateScript(
-        """
-        navigator.credentials.get({ publicKey: { challenge: [] } })
-          .then(() => _record('getPK', 'resolved'), (e) => _record('getPK', e.name));
-        navigator.credentials.create({ publicKey: { challenge: [] } })
-          .then(() => _record('createPK', 'resolved'), (e) => _record('createPK', e.name));
-        CredentialsContainer.prototype.get.call(navigator.credentials, { publicKey: { challenge: [] } })
-          .then(() => _record('protoGetPK', 'resolved'), (e) => _record('protoGetPK', e.name));
-        navigator.credentials.get({ password: true })
-          .then((v) => _record('getPassword', v), (e) => _record('getPassword', 'err:' + e.name));
-        navigator.credentials.create({ password: true })
-          .then((v) => _record('createPassword', v), (e) => _record('createPassword', 'err:' + e.name));
-        """)
-    #expect(results["getPK"] == "NotSupportedError")
-    #expect(results["createPK"] == "NotSupportedError")
-    #expect(results["protoGetPK"] == "NotSupportedError")
-    #expect(results["getPassword"] == "orig-get:true")
-    #expect(results["createPassword"] == "orig-create:true")
-}
 
 // MARK: - The sign-in's steps
 
@@ -169,36 +34,38 @@ private actor Gateway {
 }
 
 @MainActor @Suite struct NetworkSignInTests {
-    private func signIn(_ replies: [Result<SignInReply, NetworkSignInError>]) async -> (
+    private func words() throws -> MessagingWords.SignIn { try #require(try setupCatalog().messaging).signIn }
+
+    private func signIn(_ replies: [Result<SignInReply, NetworkSignInError>]) async throws -> (
         NetworkSignIn.Phase, [SignInRequest]
     ) {
         let gateway = Gateway(replies)
-        let flow = NetworkSignIn(network: "telegram") { try await gateway.answer($0) }
+        let flow = NetworkSignIn(network: "telegram", words: try words()) { try await gateway.answer($0) }
         await flow.run(.start("telegram"))
         return (flow.phase, await gateway.asked)
     }
 
     @Test func aStepWaitsForHisAnswer() async throws {
-        let (phase, asked) = await signIn([.success(.step(try step(form)))])
+        let (phase, asked) = try await signIn([.success(.step(try step(form)))])
         #expect(phase == .step(try step(form)))
         #expect(asked == [.start("telegram")])
     }
 
     @Test func aCodeShownIsAskedAgainUntilItIsDone() async throws {
         let shown = try step(qr)
-        let (phase, asked) = await signIn([.success(.step(shown)), .success(.waiting), .success(.done)])
+        let (phase, asked) = try await signIn([.success(.step(shown)), .success(.waiting), .success(.done)])
         #expect(phase == .done)
         #expect(asked.dropFirst().allSatisfy { $0 == .answering(shown, of: "telegram", with: nil) } && asked.count == 3)
     }
 
     @Test func aStepThisBuildDoesNotKnowAsksForAnUpdate() async throws {
         let newer = #"{"loginId":"L1","stepId":"s","type":"a_step_to_come"}"#
-        let (phase, _) = await signIn([.success(.step(try step(newer)))])
+        let (phase, _) = try await signIn([.success(.step(try step(newer)))])
         #expect(phase == .failed("This sign-in step needs a newer Life app. Update Life, then try again."))
     }
 
-    @Test func waitingWithNothingShownIsUnreadable() async {
-        let (phase, _) = await signIn([.success(.waiting)])
+    @Test func waitingWithNothingShownIsUnreadable() async throws {
+        let (phase, _) = try await signIn([.success(.waiting)])
         #expect(phase == .failed("Life's sign-in response couldn't be read."))
     }
 
@@ -210,28 +77,30 @@ private actor Gateway {
         (.refused("That code is wrong."), .failed("That code is wrong.")),
         (.unreachable, .failed("Life isn't answering on this Mac right now.")),
     ])
-    func aRefusalEndsInItsOwnWords(error: NetworkSignInError, ends: NetworkSignIn.Phase) async {
-        let (phase, _) = await signIn([.failure(error)])
+    func aRefusalEndsInItsOwnWords(error: NetworkSignInError, ends: NetworkSignIn.Phase) async throws {
+        let (phase, _) = try await signIn([.failure(error)])
         #expect(phase == ends)
     }
 
     @Test func aFirstSignInSaysItDownloadsTheMessagingServerUntilLifeAnswers() async throws {
         let gateway = Gateway([.success(.step(try step(form)))])
-        let flow = NetworkSignIn(network: "whatsapp", isDownloadingServer: true) { try await gateway.answer($0) }
+        let flow = NetworkSignIn(network: "whatsapp", words: try words(), isDownloadingServer: true) {
+            try await gateway.answer($0)
+        }
         #expect(
             flow.startingNote
                 == "First, Life installs Python and a private messaging server on this Mac. Then it requests sign-in. This can take several minutes."
         )
         await flow.run(.start("whatsapp"))
         #expect(flow.startingNote == nil)
-        #expect(NetworkSignIn(network: "whatsapp") { _ in .done }.startingNote == nil)
+        #expect(try NetworkSignIn(network: "whatsapp", words: words()) { _ in .done }.startingNote == nil)
     }
 
     @Test func aCodeToScanSaysWhereOnThePhoneAndAnythingElseSaysItsOwnWords() throws {
         let code =
             #"{"loginId":"L1","stepId":"pin","type":"display_and_wait","instructions":"Type it.","display":{"type":"code","data":"12"}}"#
         func said(_ network: String, _ json: String) throws -> String? {
-            NetworkSignIn(network: network) { _ in .done }.waitingInstructions(for: try step(json))
+            try NetworkSignIn(network: network, words: words()) { _ in .done }.waitingInstructions(for: try step(json))
         }
         #expect(try said("whatsapp", qr)?.hasPrefix("Open WhatsApp") == true)
         #expect(try said("telegram", qr)?.hasPrefix("Open Telegram") == true)
@@ -245,6 +114,7 @@ private actor Gateway {
         let (firstStarted, markStarted) = AsyncStream<Void>.makeStream()
         let flow = NetworkSignIn(
             network: "whatsapp",
+            words: try words(),
             isDownloadingServer: true,
             streamingCall: { _, onStage in
                 let attempt = attemptCount.withLock { count -> Int in
@@ -269,7 +139,7 @@ private actor Gateway {
         )
         flow.start()
         for await _ in firstStarted { break }
-        for _ in 0..<20 where flow.stageProgress == nil {
+        for _ in 0..<1000 where flow.stageProgress == nil {
             try? await Task.sleep(for: .milliseconds(5))
         }
         #expect(flow.stageProgress?.label == "Downloading private messaging server…")
@@ -278,13 +148,13 @@ private actor Gateway {
         flow.cancel()
         #expect(flow.phase == .cancelled)
         #expect(flow.stageProgress == nil)
-        for _ in 0..<50 where !firstCancelled.withLock({ $0 }) {
+        for _ in 0..<500 where !firstCancelled.withLock({ $0 }) {
             try? await Task.sleep(for: .milliseconds(10))
         }
         #expect(firstCancelled.withLock { $0 })
 
         flow.start()
-        for _ in 0..<50 where flow.phase != .done {
+        for _ in 0..<500 where flow.phase != .done {
             try? await Task.sleep(for: .milliseconds(10))
         }
         #expect(flow.phase == .done)

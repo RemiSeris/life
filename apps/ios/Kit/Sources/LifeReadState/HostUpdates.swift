@@ -43,15 +43,24 @@ public final class HostUpdates {
         let openedAt: Date
     }
 
+    /// What the paired computer runs: it stays true while the computer can't be reached or reports no update.
+    private struct Known: Codable, Equatable {
+        let origin: URL
+        let client: String?
+        let platform: HostUpdate.Platform
+    }
+
     private let defaults: UserDefaults
     private let key = "life.hostUpdateAttempt"
     private let handoffKey = "life.hostUpdatePhoneHandoff"
+    private let platformKey = "life.hostPlatform"
     private var pairing: PairedLife?
+    /// The paired computer's, as it last said; nil until it did once.
+    public private(set) var platform: HostUpdate.Platform?
     private var attempt: Attempt?
     private var handoff: PhoneHandoff?
     private var showSuccess = false
     private var completedWasCoordinated = false
-    private var visitedCompletedVersion: String?
     private var lostSince: Date?
     private var later: (offer: String, until: Date)?
     public private(set) var lastContactAt: Date?
@@ -70,7 +79,6 @@ public final class HostUpdates {
         revision += 1
         showSuccess = false
         completedWasCoordinated = false
-        visitedCompletedVersion = nil
         pairing = nil
         phone = nil
         status = nil
@@ -82,8 +90,21 @@ public final class HostUpdates {
         checkingNow = false
         lastCheckConfirmed = false
         manualCheckState = .idle
+        platform = nil
+        defaults.removeObject(forKey: platformKey)
         clearAttempt()
         clearHandoff()
+    }
+
+    private func keepPlatform(_ fresh: HostUpdate.Platform, of life: PairedLife) {
+        guard fresh != platform else { return }
+        platform = fresh
+        do {
+            let known = Known(origin: life.origin, client: life.clientID, platform: fresh)
+            defaults.set(try JSONEncoder().encode(known), forKey: platformKey)
+        } catch {
+            defaults.removeObject(forKey: platformKey)
+        }
     }
 
     private func clearAttempt() {
@@ -218,29 +239,6 @@ public final class HostUpdates {
         )
     }
 
-    /// Badge discipline: 1 when any decision or genuine recovery action is required (even if both devices need updating),
-    /// 0 while active progress is running (downloading, restarting, migrating, verifying, waiting) or while disconnected.
-    public var inboxWaitingCount: Int {
-        if isInProgress { return 0 }
-        let computerNeedsAction =
-            lostSince == nil && ((showsComputerInInbox && canChoose) || needsRecoveryAttention)
-        let phoneNeedsAction = phone?.advice != nil
-        return (computerNeedsAction || phoneNeedsAction) ? 1 : 0
-    }
-
-    public var showsInInbox: Bool { phone?.advice != nil || showsComputerInInbox }
-
-    public var showsComputerInInbox: Bool {
-        if attempt != nil || sending { return true }
-        guard let status else { return false }
-        switch status.phase {
-        case .current: return false
-        case .updated: return showSuccess && visitedCompletedVersion != status.current
-        case .available, .desktop: return status.deferred != true && (later == nil || status.offer != later?.offer)
-        default: return true
-        }
-    }
-
     public func disconnectStage(at now: Date = Date(), isPhoneOffline: Bool = false) -> DisconnectStage {
         if isPhoneOffline { return .phoneOffline }
         guard let lostSince else { return .connected }
@@ -260,12 +258,9 @@ public final class HostUpdates {
         return "Check"
     }
 
-    /// Quietly clears the Inbox completion notice after the owner visits the confirmation screen.
+    /// Clears the completion notice once the owner saw the confirmation screen.
     public func markCompletedVisited() {
-        if let current = status?.current, status?.phase == .updated {
-            visitedCompletedVersion = current
-            showSuccess = false
-        }
+        if status?.phase == .updated { showSuccess = false }
     }
 
     /// Persists handoff to TestFlight / App Store across app relaunch so return verifies the installed build honestly.
@@ -302,6 +297,14 @@ public final class HostUpdates {
     }
 
     private func loadPersisted(for life: PairedLife) {
+        if let data = defaults.data(forKey: platformKey) {
+            do {
+                let known: Known = try JSONDecoder().decode(Known.self, from: data)
+                if known.origin == life.origin, known.client == life.clientID { platform = known.platform }
+            } catch {
+                defaults.removeObject(forKey: platformKey)
+            }
+        }
         if let data = defaults.data(forKey: key) {
             do {
                 let saved: Attempt = try JSONDecoder().decode(Attempt.self, from: data)
@@ -351,6 +354,7 @@ public final class HostUpdates {
             let priorCheckedAt = status?.lastCheckedAt
             let priorOffer = status?.offer
             status = fresh
+            keepPlatform(fresh.platform, of: life)
             if manualCheckState == .unconfirmed,
                 (fresh.lastCheckedAt != nil && fresh.lastCheckedAt != priorCheckedAt) || fresh.offer != priorOffer
             {
@@ -358,7 +362,7 @@ public final class HostUpdates {
             }
             if let later {
                 if fresh.deferred != true, fresh.offer == later.offer, now < later.until {
-                    notice = "Checking reminder…"
+                    notice = "Saving your choice…"
                     return 5
                 }
                 self.later = nil
@@ -408,10 +412,10 @@ public final class HostUpdates {
                 return 5
             }
             if elapsed < 600 {
-                notice = "This is taking a little longer"
+                notice = "This is taking longer than usual"
                 return 15
             }
-            notice = "We haven’t heard from your \(deviceLabel) yet"
+            notice = "Your \(deviceLabel) isn’t answering"
             return 60
         }
         if let attempt {
@@ -422,7 +426,7 @@ public final class HostUpdates {
         return isInProgress ? 5 : 60
     }
 
-    private var unconfirmed: String { "We can’t confirm the update yet. We’ll keep checking." }
+    private var unconfirmed: String { "The update isn’t confirmed yet. Life keeps checking." }
 
     /// Passive status refresh (GET only, never queues a new feed check).
     public func refreshNow(for life: PairedLife, exchange: Exchange) async {
@@ -490,7 +494,7 @@ public final class HostUpdates {
             let decision = HostUpdate.Decision(status: shown, action: action)
         else { return }
         let isTwoDevice: Bool
-        if case .computerFirst(thenPhone: true, _) = coordination {
+        if coordination == .computerFirst {
             isTwoDevice = true
         } else {
             isTwoDevice = false
@@ -513,11 +517,11 @@ public final class HostUpdates {
             if (action == .later || action == .skip), let offer = shown.offer {
                 later = (offer, Date().addingTimeInterval(30))
             }
-            notice = action == .update || action == .retry ? "Starting the update…" : "Request received. Checking Life…"
+            notice = action == .update || action == .retry ? "Starting the update…" : "Saving your choice…"
         case .stale, .unavailable:
             clearAttempt()
             status = nil
-            notice = "Offer unavailable. Checking Life…"
+            notice = "This update is no longer available. Checking again…"
         default:
             lostSince = Date()
             notice = "Waiting for Life to reconnect…"

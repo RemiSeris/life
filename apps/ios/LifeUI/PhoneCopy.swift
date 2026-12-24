@@ -9,12 +9,15 @@ nonisolated public enum PhoneCopy {
     public static let connectToChangeChats: String = "Connect to change chats"
     public static let scanAgain = "Scan again"
     public static let cancel = "Cancel"
+    /// A file could not be copied: no room on the phone's disk.
+    public static let phoneIsFull: String = "This iPhone is full."
     /// A voice clip's or a recording's Play while its audio loads, and after it couldn't.
     public static let loadingTheRecording = "Loading the recording"
     public static let couldntLoadTheRecording = "Couldn’t load it. Try again"
     /// A cited conversation's player, over its length.
     public static let theRecording = "The recording"
     public static let tryAgain = "Try again"
+    public static let olderComputer = "Update Life on your computer to see this here."
     public static let backToChat = "Back to chat"
     // Pairing this phone with Life, as each pairing screen says it.
     public static let pairThisPhone = "Pair this phone"
@@ -22,8 +25,11 @@ nonisolated public enum PhoneCopy {
     public static let paired = "Paired"
     public static let notPaired = "Not paired"
     public static let pairAgainToSend = "Pair again to send from Messaging"
-    /// Sheet title for alternate pairing paths.
-    public static let pairOtherWaysTitle: String = "Other ways to pair"
+    /// Where the pairing code is, for who doesn't see it.
+    public static let pairWhereTitle: String = "It hides behind the L"
+    /// The way to it: the L is Life's own mark in the bar.
+    public static let pairWhereMessage: String =
+        "Click the L in your computer’s menu bar or taskbar, then Pair an app."
     /// Camera pairing option title.
     public static let pairCameraScanTitle: String = "Scan with iPhone Camera"
     /// Camera pairing option explanation.
@@ -44,22 +50,12 @@ nonisolated public enum PhoneCopy {
     public static let seeFullChat: String = "See full chat"
     /// A draft that replaced an older one.
     public static let replacesOlderDraft: String = "Replaces an older draft"
-    /// In place of Send while Life redrafts a draft: never tappable.
-    public static let updatingReply: String = "Updating reply…"
     /// A send its network didn't confirm: inspect only, never a second Send.
     public static func mayHaveGoneLine(_ network: String) -> String {
         "It may have gone. \(network) didn’t confirm it."
     }
-    /// Opens the draft's chat in its network's app, to check a send.
-    public static let openTheChat: String = "Open the chat ↗"
-    /// Copies a draft's words, to send them himself.
-    public static let copyTheText: String = "Copy the text"
-    /// His words about the whole draft, in Ask Life's field.
-    public static let changeSomething: String = "Change something…"
     /// ••• under a draft, for VoiceOver.
     public static let moreAnswers: String = "More answers"
-    /// The chat page's way to a draft's whole card.
-    public static let seeCard: String = "See card"
     /// Translation attribution on a message.
     public static let translation: String = "Translation"
     /// A message hidden only in Life.
@@ -70,6 +66,8 @@ nonisolated public enum PhoneCopy {
     public static func confirmPeople(_ count: Int) -> String {
         count == 1 ? "Confirm one person" : "Confirm \(count) people"
     }
+    /// The row every voice to name folds into.
+    public static func nameVoices(_ count: Int) -> String { count == 1 ? "Name one voice" : "Name \(count) voices" }
     /// Forward sheet title naming the destination chat.
     public static func forwardTo(_ chatName: String) -> String { "Forward to \(chatName)" }
     /// While a chat's newest messages load.
@@ -80,8 +78,6 @@ nonisolated public enum PhoneCopy {
     public static let matterProofHide: String = "Hide what proved it"
     /// Copies a place answer address.
     public static let copyAddress: String = "Copy address"
-    /// Attachment too large for Life.
-    public static let fileTooLarge: String = "Too large: Life takes files up to 25 MB."
     /// Message action: copy.
     public static let copyTheMessage: String = "Copy the message"
     /// Message action: copy one or more images.
@@ -89,7 +85,7 @@ nonisolated public enum PhoneCopy {
     /// Message action: reply.
     public static let reply: String = "Reply"
     /// Message action: forward.
-    public static let forward: String = "Forward…"
+    public static let forward: String = "Forward"
     /// Unsend confirmation title.
     public static let unsendForEveryone: String = "Unsend for everyone?"
     /// Message action: unhide.
@@ -152,10 +148,7 @@ nonisolated public enum PhoneCopy {
     }
     /// Row long-press menu action that copies the row’s title.
     public static let copyTitle: String = "Copy title"
-    /// Subheadings inside the expanded "Done, or still on?" Home section.
-    public static let looksDone: String = "Looks done"
-    public static let stillOpen: String = "Still open"
-    /// Pinned header pill that folds an expanded Home section back to its first rows.
+    /// Folds a list back to its first rows.
     public static let showLess: String = "Show less"
     /// Remaining row count inside the "Show 10 more" pill.
     public static func moreLeft(_ count: Int) -> String { "\(count) left" }

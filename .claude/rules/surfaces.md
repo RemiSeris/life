@@ -2,6 +2,8 @@
 paths:
   - "apps/ios/**"
   - "apps/mac/**"
+  - "apps/android/**"
+  - "apps/server/src/host/windows/setup/**"
   - "apps/design/**"
   - "docs/design/**"
   - "apps/server/src/host/outputs/report*.ts"
@@ -11,11 +13,13 @@ paths:
 
 # What he sees: product, brand, designs
 
-Start from `.claude/skills/life-design/SKILL.md`; `docs/design/sources-of-truth.md` is the lookup.
+Start from `.claude/skills/life-ui-ux-design/SKILL.md`; `docs/design/sources-of-truth.md` is the lookup.
 Optional SwiftUI references in `.claude/skills/` include `apple-motion-feel`, `liquid-glass`, `liquid-glass-motion`, `swiftui-ui-patterns`, `swiftui-animation`, `mobile-ios-design`, `swiftui-performance-audit`, `debugging-instruments` and `argent-profiler`.
 
 - Nightly mail's exception is in the brief; the report implementation is documented in `docs/operations.md`,
   "The nightly report".
+- Setup has a Mac twin (`apps/mac`, `SetupSteps/`) and a Windows twin (`host/windows/setup/`): a setup fix changes both, or
+  its PR says why the other needs nothing. A page one lacks is in `MAC_ONLY` (`setup-state.js`) with its reason.
 - Brand token copies and literals are checked by `scripts/gates/brand.test.ts`; the tokens win over global brand skills.
 
 - The Mac serves designs from the live checkout, fast-forwarded to main every minute. Catalog the dated file and
@@ -31,6 +35,7 @@ Optional SwiftUI references in `.claude/skills/` include `apple-motion-feel`, `l
 - Every copy-pasteable text block on a card (every `text` need unless `copy: false`, and any draft he has to paste
   himself, tracked in #2856) gets the native `CopyButton` view (round glass button + 2 s "Copied" capsule) by
   default, never a plain uncopyable box (owner's ruling, 9 Dec 2026).
+- Setup is one flow on two computers: a fix to one names its twin (`apps/server/src/host/windows/setup/`, `apps/mac/Sources/LifeApp/SetupSteps/`) and does both.
 - Use the existing live-proof procedure in the brief for implemented changes; the PR records the actual request,
   log and screenshot comparison, never personal data in the repo.
 
@@ -38,8 +43,8 @@ Optional SwiftUI references in `.claude/skills/` include `apple-motion-feel`, `l
 
 - For substantial autonomous UI work (new screens, interaction flows, layout redesigns or motion), run a back-to-back builder ↔ independent UI reviewer loop; skip minor tweaks (copy, single-token/spacing or narrow bug fixes) without justification.
 - Builder captures light + dark renders (and short clips when motion matters) on both **iPhone 18** (`iPhone 18 Pro` or standard) and **iPhone Duo** using synthetic/inert data; captures stay local, never committed.
-- Pick an independent reviewer (different model from the builder) via `model-router` (`--task design`; pair Astra with `design-taste-frontend` or Opus with `frontend-design`).
-- Limit the reviewer's scope strictly to the captures, the flow's goal and `.claude/skills/life-design/SKILL.md`: visual, hierarchy, contrast, spacing, motion and UX feedback only — no code reading, edits or architecture review.
+- Pick an independent reviewer (a fresh session, never the builder) via `model-router` (`--task design`), with the design skill the brief names for its model.
+- Limit the reviewer's scope strictly to the captures, the flow's goal and `.claude/skills/life-ui-ux-design/SKILL.md`: visual, hierarchy, contrast, spacing, motion and UX feedback only — no code reading, edits or architecture review.
 - Keep **one warm reviewer session** across back-to-back rounds of the same review to save tokens, re-capturing only affected screens/flows; stop early when it looks right (2–3 rounds max). Builder overrides reviewer advice that conflicts with explicit owner picks.
 
 ## Live owner design iteration (fast loop)
@@ -51,12 +56,12 @@ Optional SwiftUI references in `.claude/skills/` include `apple-motion-feel`, `l
 ## Owner UI rulings (21 Dec 2026)
 
 - **Composer chrome:** slightly lighter Liquid Glass (`Metrics.Opacity.barTint = 0.18`), symmetrical outer padding (`Metrics.Spacing.s`), calm focused top padding (`Metrics.Spacing.m`) aligned with `+`, unfocused left breathing room (`Metrics.Spacing.xs`).
-- **Send button:** Lucide `arrow-up` (`size: 20`, weight `2.2`), hidden when empty and idle; fades in (`.opacity` on `Motion.keyboard`) inside a locked frame when typing, dictating, or sending, pushing the mic left.
-- **Loading & dictation:** keep the `Palette.tint` disc lit around Stop's `.regular` spinner; use a visible `track:` ring on inverted `SendKey`'s `.regular` spinner; no muted grey tentative words; live host previews stay still on Stop while non-live modes sweep in via `HeardWordsText`; keyboard stays put when starting dictation (focused stays up, unfocused stays down).
+- **Send button:** Lucide `arrow-up` (`size: 20`, weight `2.2`), hidden when empty and idle; fades in (`.opacity` on `Motion.keyboard`) inside a locked frame when typing, dictating, or sending, pushing the mic left; in a chat with no draft open its slot is held by the sparkle, so the mic never moves.
+- **Loading & dictation:** keep the `Palette.tint` disc lit around Stop's `.regular` spinner; use a visible `track:` ring on inverted `SendKey`'s `.regular` spinner; no muted grey tentative words; a dictation's words sweep in at its end via `HeardWordsText`; keyboard stays put when starting dictation (focused stays up, unfocused stays down).
 - **Composer errors:** every error inside the composer wraps its content in the reusable concentric translucent `ComposerErrorCard` (`Palette.fg.opacity(0.04)` + `0.5 pt` hairline, `outerRadius - inset`); single-line `.threadCaption` title + muted subtitle, single-line `.fixedSize()` action chip (no mic icon), compact circular `×`.
-- **iPhone Duo rail & icons:** Pendant above Settings, split into separate glass pills via `ToolbarSpacer(.fixed, placement: .topBarTrailing)`; Settings uses Lucide's minimalist 6-tooth gear (`lucide-static 1.89.0`).
+- **iPhone Duo rail & icons:** in the rail, Pendant above Settings on every tab and pushed page; elsewhere Settings top left and the Pendant top right of each tab (`PhoneControls`, the owner, 23 Dec 2026), two system buttons side by side, never merged (`ToolbarSpacer(.fixed)`), the system's own glass and gap; Settings uses Lucide's minimalist 6-tooth gear (`lucide-static 1.89.0`).
 - **Links:** subtle blue (`sky` for web/system, `Palette.ai` for `life:`), clean solid underline on the label only, non-wrapping `↗` with a hair space (`\u{2060}\u{200A}\u{2197}`) and no underline on the arrow.
 - **Fast phone iteration:** skip pushes, unit tests, and reviews until the owner ends the batch; copy edited Swift files into `derived/install-build` and run warm incremental Release USB builds straight to the iPhone (`devicectl`).
 
-- **Thread rhythm & glow:** Follow the numbered `#1–#14` scroll & composer acceptance grid in `docs/design/thread-scroll-acceptance.md` whenever editing `ThreadView`, `AskComposer`, `ChatComposer`, or `RootView`'s bottom bar. `lineSpacing: 9`, owner bubble padding `18×14` (single-line) and `18×18` (multi-line, `height > 32 pt`), `speakerGap: 28`, `turnGap: 20` (visually `~30 pt` matching `speakerGap`), consecutive interrupting owner bubbles grouped at `12 pt`, streaming AI answers use the same `LiveWords` (`RevealInk`) glyph-by-glyph sweep as dictation preview (falling back to `AnswerView` for code fences/tables), a circular Liquid Glass Lucide `arrow-down` (`Glyph.arrowDown`) scroll-to-bottom button floats above `AgentWorkPill` and the composer once scrolled `> 1` screen height up, and original `OnboardingAmbientGlow()` sits behind the main chat.
+- **Thread rhythm & glow:** Follow the numbered `#1–#15` scroll & composer acceptance grid in `docs/design/thread-scroll-acceptance.md` whenever editing `ThreadView`, `AskComposer`, `ChatComposer`, or `RootView`'s bottom bar. `lineSpacing: 9`, owner bubble padding `18×14` (single-line) and `18×18` (multi-line, `height > 32 pt`), `speakerGap: 28`, `turnGap: 20` (visually `~30 pt` matching `speakerGap`), consecutive interrupting owner bubbles grouped at `12 pt`, streaming AI answers use the same `LiveWords` (`RevealInk`) glyph-by-glyph sweep as dictation preview (falling back to `AnswerView` for code fences/tables), a circular Liquid Glass Lucide `arrow-down` (`Glyph.arrowDown`) scroll-to-bottom button floats above `AgentWorkPill` and the composer once scrolled `> 1` screen height up, and original `OnboardingAmbientGlow()` sits behind the main chat.
 - **Wake-word ("Hey Life") composer & sent bubbles:** Live pendant listening/confirming lives inside the composer pill (not a separate bubble in the thread; only `.ended` error/offline notices appear in the thread). While active, `+` and the audio visualizer disappear; live pendant words fill the stacked top area (`"Hey Life…"` placeholder until words arrive), and the bottom foot row shows the animated `HeyLifeMark` bars while listening or the standard `Spinner(size: .small)` while confirming/transcribing + status label on the left with `×` cancel + `↑` send (`SendKey`) on the right. Sent pendant bubbles (`spoken != nil`) use the exact same bubble styling as regular owner bubbles, always show the full transcript (no `"Show full transcript"` / `"Show opening"` toggle), and display a quiet right-aligned `.meta` caption underneath: `Glyph(.wave, size: 12)` + italic `From the pendant`. Live Activity stays active even in-app; its Answered state uses `"Answered"` as an eyebrow title, a compact 3-line answer preview, and `"Tap to show more"`.

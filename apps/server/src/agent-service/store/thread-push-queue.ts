@@ -16,13 +16,13 @@ const THREAD_PUSH_RETRY_CAP_MS: number = THREAD_PUSH_RETRY_CAP_MINUTES * MIN;
 const BACKOFF_BASE = 2;
 
 export interface UnsentThreadPush {
-  /** The outcome's alert reached Apple: a retry owes only the Hey Life Live Activity's final state. */
-  alerted?: boolean;
   at: string;
   attempts: number;
   entryId: number;
   kind: "thread.answered" | "thread.failed";
   nextAt: string;
+  /** The instant its news is too late: never sent from then on. */
+  until?: string;
 }
 
 const isUnsentThreadPush = (value: unknown): value is UnsentThreadPush => {
@@ -39,8 +39,7 @@ const isUnsentThreadPush = (value: unknown): value is UnsentThreadPush => {
     "kind" in value &&
     (value.kind === "thread.answered" || value.kind === "thread.failed") &&
     "nextAt" in value &&
-    typeof value.nextAt === "string" &&
-    (!("alerted" in value) || typeof value.alerted === "boolean")
+    typeof value.nextAt === "string"
   );
 };
 
@@ -96,11 +95,12 @@ export const oweThreadPush = (
   db: Database,
   kind: UnsentThreadPush["kind"],
   entryId: number,
-  now: Date
+  now: Date,
+  until?: string
 ): void => {
   const at = now.toISOString();
   saveUnsentThreadPushes(db, [
     ...readUnsentThreadPushes(db).filter((item) => item.entryId !== entryId),
-    { at, attempts: 0, entryId, kind, nextAt: at },
+    { at, attempts: 0, entryId, kind, nextAt: at, until },
   ]);
 };

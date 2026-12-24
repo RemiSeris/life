@@ -4,20 +4,21 @@ import LifeUI
 import LifeWire
 import SwiftUI
 
-/// One chat filter (Settings → Messaging, "Keep out of my list"): its words, whether it is on, the chats it keeps out now,
+/// One chat filter (Settings’ Chat filters): its words, whether it is on, the chats it keeps out now,
 /// each with why and "Keep in my list", and Remove. With no id, the page that adds one.
 struct ChatFilterPage: View {
     /// The filter's id; nil: a new one.
     let id: String?
 
     @Environment(LifeStore.self) private var life
+    @Environment(MessagingStore.self) private var messaging
     @Environment(OutsideThreadDoor.self) private var door
     @Environment(\.dismiss) private var dismiss
     @State private var words = ""
     @State private var isFilled = false
     @FocusState private var focused: Bool
 
-    private var list: ChatListStore { life.messaging.list }
+    private var list: ChatListStore { messaging.list }
     private var filter: ListedChatFilter? { id.flatMap { id in list.read.value?.filters.first { $0.id == id } } }
     private var key: ChatMarkKey { .filter(id) }
     private var typed: String { words.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -117,8 +118,9 @@ private struct ChatFilterCaught: View {
     let isOn: Bool
 
     @Environment(LifeStore.self) private var life
+    @Environment(MessagingStore.self) private var messaging
 
-    private var caught: ChatListStore { life.messaging.caught(by: filter.id) }
+    private var caught: ChatListStore { messaging.caught(by: filter.id) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metrics.Spacing.s) {
@@ -156,14 +158,14 @@ private struct ChatFilterCaught: View {
     private func chat(_ row: ChatRow) -> some View {
         VStack(alignment: .leading, spacing: Metrics.Spacing.xs) {
             HStack(spacing: Metrics.Spacing.s) {
-                NetworkMark(network: row.source)
+                ProductTile(product: KnownProduct(id: row.source), name: row.source)
                 Text(row.name).font(.rowTitle).foregroundStyle(Palette.fg)
             }
             if let why = row.caught.first(where: { $0.filter == filter.id })?.why {
                 Text(why).font(.line).foregroundStyle(Palette.muted).fixedSize(horizontal: false, vertical: true)
             }
             QuietChip("Keep in my list", isBusy: caught.markRuns[.row(row.target)]?.isRunning == true) {
-                Task { await life.messaging.keepInList(row, from: filter.id) }
+                Task { await messaging.keepInList(row, from: filter.id) }
             }
             .accessibilityLabel("Keep \(row.name) in my list")
             .accessibilityIdentifier(AID.chatFilterKeep)
@@ -180,13 +182,6 @@ enum ChatFilterWords {
     static let add = "Add a filter"
 
     static func chats(_ count: Int) -> String { count == 1 ? "1 chat" : "\(count) chats" }
-
-    /// A filter's value on its row: off, how many chats it keeps out, or that it is still reading them.
-    static func state(of filter: ListedChatFilter, isOn: Bool) -> String? {
-        if !isOn { return GlanceCopy.off }
-        if filter.caught > 0 { return chats(filter.caught) }
-        return filter.toRead > 0 ? "Checking…" : nil
-    }
 }
 
 extension ChatListStore {

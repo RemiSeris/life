@@ -1,4 +1,5 @@
 import LifeNavigation
+import LifeReadState
 import LifeWire
 import LifeUI
 import SwiftUI
@@ -34,21 +35,27 @@ extension ProfilePart {
 struct ProfilePage: View {
     let part: ProfilePart
     @Environment(LifeStore.self) private var life
+    @Environment(ReadStore<SettingsView>.self) private var settings
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var failure: String?
     @State private var isSaving = false
 
-    private var profile: ProfileSummary? { life.settings.value?.profile }
+    private var profile: ProfileSummary? { settings.value?.profile }
 
     var body: some View {
         SettingsScroll {
-            switch part {
-            case .called: field("Your name", initial: profile?.called) { .called($0) }
-            case .about: field("A short note about you", initial: profile?.about) { .about($0) }
-            case .mayKeep: field("What Life may and may not keep", initial: profile?.mayKeep) { .mayKeep($0) }
-            case .goals: GoalsEditor(goals: profile?.goals ?? [])
-            case .languages: LanguagesEditor(initial: profile?.languages ?? [])
+            // An editor starts from what is stored: opened on nothing, its Save would replace it.
+            if let profile {
+                switch part {
+                case .called: field("Your name", initial: profile.called) { .called($0) }
+                case .about: field("A short note about you", initial: profile.about) { .about($0) }
+                case .mayKeep: field("What Life may and may not keep", initial: profile.mayKeep) { .mayKeep($0) }
+                case .goals: GoalsEditor(goals: profile.goals)
+                case .languages: LanguagesEditor(initial: profile.languages)
+                }
+            } else {
+                ReadWait(state: settings[""])
             }
             if let failure { Text(failure).font(.line).foregroundStyle(Palette.flag) }
         }
@@ -76,6 +83,10 @@ struct ProfilePage: View {
             .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .onAppear { text = initial ?? "" }
+        // Opened by a link, the page draws before its read lands: words he hasn't touched follow the stored ones.
+        .onChange(of: initial) { old, new in
+            if text == old ?? "" { text = new ?? "" }
+        }
     }
 }
 
@@ -200,6 +211,9 @@ private struct LanguagesEditor: View {
         .buttonStyle(.pill(.filled, isBusy: isSaving))
         .disabled(codes.isEmpty || codes == initial)
         .onAppear { codes = initial }
+        .onChange(of: initial) { old, new in
+            if codes == old { codes = new }
+        }
         if let failure { Text(failure).font(.line).foregroundStyle(Palette.flag) }
     }
     private func save() {

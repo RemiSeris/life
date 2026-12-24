@@ -37,7 +37,8 @@ const BUILT = embeddedT3Dir();
 const GUARD = join(import.meta.dir, "..", "send-guard-hook.ts");
 const isBuilt = BUILT !== undefined;
 const dir = mkdtempSync(join(tmpdir(), "life-t3-isolation-"));
-afterAll(() => rmSync(dir, { force: true, recursive: true }));
+// Two servers' folders: slow to remove on a busy Mac.
+afterAll(() => rmSync(dir, { force: true, recursive: true }), 60_000);
 
 /** A loopback port free now. */
 function freePort() {
@@ -49,7 +50,7 @@ function freePort() {
 
 const sentinel = (k: string) => `SENTINEL-${k}-7Q`;
 const agentOf = (k: string, over: Partial<Agent> = {}): Agent => ({
-  // A permanent key arms no tool bridge: this test is about instructions alone.
+  // A permanent key names no turn: this test is about instructions alone.
   agentToolConnection: { key: `permanent-${k}`, url: "http://127.0.0.1:1/mcp" },
   folder: join(dir, "work"),
   id: `agt_${k}`,
@@ -149,7 +150,7 @@ for (const provider of ["codex", "claude"] as const) {
             provider === "codex"
               ? {
                   codex: {
-                    config: { binaryPath: CODEX, homePath: codexHome },
+                    config: { binaryPath: CODEX },
                     driver: "codex",
                     enabled: true,
                     environment: environment({}),
@@ -190,6 +191,7 @@ for (const provider of ["codex", "claude"] as const) {
             base,
             env: {
               BUN_BE_BUN: "1",
+              CODEX_HOME: codexHome,
               [AGENT_ACTS_ENV]: join(dir, `acts-${provider}.jsonl`),
               [ROOT_SESSIONS_ENV]: join(dir, `roots-${provider}.json`),
               [SEND_FACTS_ENV]: JSON.stringify({ ownAddresses: [] }),
@@ -242,6 +244,37 @@ for (const provider of ["codex", "claude"] as const) {
           rt.send(agentOn("B"), b.ref, "MSG-B-2 follow-up"),
         ]);
         await Promise.all([a2.ended, b2.ended]);
+        // The main session stays warm between his asks: a change reaches its next one all the same, once, and again
+        // after a compaction, which may drop what a prompt carried (T3 patch 0016).
+        // Its brief is as long as a real one, past the 10,000 characters Claude Code takes from one hook: over that the
+        // model gets a preview and a file's path (case claude-changed-brief-arrives-whole).
+        const longRules = `You are ${sentinel("W")}.\n${"Règle: 規則は守る — соблюдать.\n".repeat(700)}\nTAIL-W-END`;
+        let main: string | null = null;
+        const askMain = async (message: string, priority: string) => {
+          const run = await rt.talk(
+            agentOn("W", {
+              inForce: priority,
+              isMainSession: true,
+              rules: longRules,
+            }),
+            main,
+            message,
+            () => undefined,
+            undefined,
+            main === null
+          );
+          main = run.ref;
+          expect(await run.ended).toMatchObject({ ok: true });
+        };
+        const FIRST = "Priority: WARM-FIRST.";
+        const SECOND = "Priority: WARM-SECOND.";
+        await askMain("MSG-W-1 hello", FIRST);
+        await askMain("MSG-W-2 after a change", SECOND);
+        await askMain("MSG-W-3 unchanged", SECOND);
+        if (provider === "claude") {
+          await askMain("/compact", SECOND);
+        }
+        await askMain("MSG-W-4 later", SECOND);
         // A changed priority reaches A's next turn, after the server restarts (T3 holds nothing across it).
         await server?.stop();
         await server?.exited;
@@ -289,6 +322,27 @@ for (const provider of ["codex", "claude"] as const) {
           }
         }
       }
+      const warmOf = (n: number) =>
+        requestsOf(models.heard, "W").findLast(
+          (r) =>
+            r.body.includes(`MSG-W-${n}`) && !r.body.includes(`MSG-W-${n + 1}`)
+        )?.body ?? "";
+      expect(warmOf(1)).toContain("WARM-FIRST");
+      expect(warmOf(1)).not.toContain("WARM-SECOND");
+      expect(warmOf(2)).toContain("MSG-W-1");
+      expect(warmOf(2)).toContain("WARM-SECOND");
+      // Claude: the first brief in the system prompt, then the whole changed one with the prompt.
+      expect(
+        provider === "codex" || warmOf(2).split("TAIL-W-END").length === 3
+      ).toBe(true);
+      expect(warmOf(2)).not.toContain("persisted-output");
+      expect(warmOf(3).split("WARM-SECOND")).toHaveLength(
+        warmOf(2).split("WARM-SECOND").length
+      );
+      expect(warmOf(4)).toContain("WARM-SECOND");
+      // T3 adds its delegation rules alone: the visuals Life's guard refuses are never offered as instructions.
+      expect(developerTextOf(warmOf(1))).toContain("orchestrator_capabilities");
+      expect(developerTextOf(warmOf(1))).not.toContain("### Visuals");
       const lastA = requestsOf(models.heard, "A").filter((r) =>
         r.body.includes("MSG-A-3")
       );

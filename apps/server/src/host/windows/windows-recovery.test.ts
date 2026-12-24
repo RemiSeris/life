@@ -1,22 +1,35 @@
 import { expect, test } from "bun:test";
-import { generateKeyPairSync, sign as cryptoSign } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { readJson } from "../../core/files";
+import { clearParkedUpdate } from "../updates/parked-update";
 import type { FeedAsset } from "./feed-asset";
 import { updateLoopOf } from "./update";
 import {
   isRecoverableFullAsset,
   mayOffer,
+  isRecoveryRunning,
   outcome,
   publishWindows,
   recoveryWatcherArgsOf,
   takeDecision,
-  verifyFeedAssetMetadata,
-  verifySignedReleaseMetadata,
+  windowsVersion,
 } from "./windows-recovery";
+
+interface PublishedStatus {
+  phase?: string;
+  recoveryOfferId?: string;
+  target?: string;
+}
 
 const shape = "a".repeat(64);
 const full: FeedAsset = {
@@ -29,12 +42,12 @@ const full: FeedAsset = {
   RollbackShape: shape,
 };
 
-test("only an exact Full with the installed store shape can qualify without signed v2 metadata, release defaults off", () => {
+test("only an exact Full with a known store shape can qualify, and only on an installed Windows app", () => {
   expect(isRecoverableFullAsset(full, shape)).toBe(true);
   expect(mayOffer(full)).toBe(false);
   for (const patch of [
     { RollbackShape: undefined },
-    { RollbackShape: "b".repeat(64) },
+    { RollbackShape: "bad" },
     { Type: "Delta" },
     { FileName: "LifeApp-1.2.4-full.nupkg" },
     { FileName: "C:bad" },
@@ -42,6 +55,39 @@ test("only an exact Full with the installed store shape can qualify without sign
     { Size: -1 },
   ]) {
     expect(isRecoverableFullAsset({ ...full, ...patch }, shape)).toBe(false);
+  }
+});
+
+test("a parked update clears once Life runs again; one still being recovered never does", () => {
+  const state = mkdtempSync(join(tmpdir(), "parked-"));
+  const dir = join(state, "host-update");
+  const id = crypto.randomUUID();
+  const journal = join(dir, "transaction.json");
+  const write = (phase: string, old: string, target: string) => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(journal, JSON.stringify({ id, old, phase, target }));
+  };
+  try {
+    for (const phase of ["migrating", "validating", "restoring", "updated"]) {
+      write(phase, "0.0.1", windowsVersion);
+      clearParkedUpdate(windowsVersion, state);
+      expect(existsSync(journal)).toBe(true);
+    }
+    write("repairNeeded", "0.0.1", windowsVersion);
+    expect(outcome(dir)?.phase).toBe("manual");
+    clearParkedUpdate(windowsVersion, state);
+    expect(outcome(dir)).toBeUndefined();
+    expect(existsSync(join(dir, id, "transaction.json"))).toBe(true);
+    // The previous version is the one running: the release that failed here isn't offered as if new.
+    write("manual", windowsVersion, "99.0.0");
+    clearParkedUpdate(windowsVersion, state);
+    expect(outcome(dir)).toEqual({ phase: "failed", target: "99.0.0" });
+    // Unreadable: the recovery script's to move, never this one's.
+    writeFileSync(journal, "");
+    clearParkedUpdate(windowsVersion, state);
+    expect(existsSync(journal)).toBe(true);
+  } finally {
+    rmSync(state, { force: true, recursive: true });
   }
 });
 
@@ -301,7 +347,7 @@ test("explicit check reopens a suppressed cold-start target on desktop only", as
 test("recoveryWatcherArgsOf passes installed -Shape, target -TargetShape, and -RecoveryProtocol to recover-update.ps1", () => {
   const targetShape = "b".repeat(64);
   const args = recoveryWatcherArgsOf({
-    asset: { ...full, RecoveryProtocol: 2, RollbackShape: targetShape },
+    asset: { ...full, RollbackShape: targetShape },
     attemptId: "11111111-2222-4333-8444-555555555555",
     installedShape: shape,
     previousVersion: "1.2.2",
@@ -424,6 +470,39 @@ test.skipIf(process.platform !== "win32")(
         $r3 = Recover
         if ($r3 -ne 'repairNeeded') { throw "Expected repairNeeded after disk reload restart, got $r3" }
         if ($t.restored) { throw "Must never restore after writeBoundaryAt" }
+
+        # Case 4: an unreadable journal is moved aside only while an app is installed.
+        $exe = Join-Path $dir 'life.exe'
+        if ((Read-Journal).id -ne $attemptId) { throw 'A good journal was not read' }
+        [IO.File]::WriteAllBytes($journal, [byte[]]@())
+        $kept = $false
+        try { $null = Read-Journal } catch { $kept = $true }
+        if (!$kept -or !(Test-Path -LiteralPath $journal)) { throw 'Moved a journal aside with no app installed' }
+        [IO.File]::WriteAllText($exe, 'app')
+        if (Read-Journal) { throw 'Read an empty journal' }
+        if ((Test-Path -LiteralPath $journal) -or !(Test-Path -LiteralPath "$journal.unreadable")) { throw 'Unreadable journal left in place' }
+
+        # Case 5: a copy that can't be moved in puts the replaced app back.
+        $failed = Join-Path $work 'failed'
+        $current = Join-Path $dir 'current'
+        $ready = Join-Path $work 'ready'
+        foreach ($folder in @($current, $ready, $backup)) { $null = New-Item -ItemType Directory -Path $folder }
+        [IO.File]::WriteAllText((Join-Path $current 'life.exe'), 'new')
+        $held = [IO.File]::Open((Join-Path $ready 'life.exe'), 'Create', 'Write', 'None')
+        function Fingerprint($path) { return 'tree' }
+        function Stop-Replacement { }
+        $t = [pscustomobject]@{id=$attemptId; old='1.2.2'; target='1.2.3'; shape='${shape}'; targetShape='${shape}'; tree='tree';
+          recoveryProtocol=2; writeBoundaryAt=$null; migrationHeartbeatAt=$null; restored=$false; phase='restoring'; watcher=$PID}
+        $refused = $false
+        try { $null = Recover } catch { $refused = $true } finally { $held.Dispose() }
+        if (!$refused -or (Test-Path -LiteralPath $failed) -or [IO.File]::ReadAllText((Join-Path $current 'life.exe')) -ne 'new') { throw 'A failed restore left no app installed' }
+        Remove-Item -LiteralPath $current, $ready, $backup -Recurse -Force
+
+        # Case 6: old app copies go, records stay.
+        $null = New-Item -ItemType Directory -Path $backup
+        [IO.File]::WriteAllText((Join-Path $backup 'life.exe'), 'old app')
+        Remove-OldCopies
+        if ((Test-Path -LiteralPath $backup) -or !(Test-Path -LiteralPath $ackPath)) { throw 'Old copies not cleaned' }
       `;
       const run = Bun.spawnSync(
         [ps, "-NoProfile", "-NonInteractive", "-Command", harness],
@@ -433,73 +512,50 @@ test.skipIf(process.platform !== "win32")(
           stdout: "pipe",
         }
       );
-      expect(run.stderr.toString()).toBe("");
+      // Case 4's damaged journal is logged, and nothing else goes wrong.
+      expect(run.stderr.toString().trim()).toMatch(
+        /^\S+ line=\d+ Unreadable recovery journal moved aside$/u
+      );
       expect(run.exitCode).toBe(0);
     } finally {
       rmSync(tempDir, { force: true, recursive: true });
     }
-  }
+  },
+  // PowerShell starts twice.
+  120_000
 );
 
-test("isRecoverableFullAsset wires verifySignedReleaseMetadata for authenticated cross-shape upgrades and rejects tampered metadata", () => {
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
-  const pubPem = publicKey.export({ format: "pem", type: "spki" }).toString();
-  const nextShape = "b".repeat(64);
-  const metadata = {
-    platform: "windows" as const,
-    recoveryProtocol: 2,
-    rollbackShape: nextShape,
-    sha256: full.SHA256.toLowerCase(),
-    size: full.Size,
-    targetPhoneProtocolRange: "1-2",
-    targetProtocolRange: "1-2",
-    version: full.Version,
-  };
-  const canonical = JSON.stringify({
-    platform: metadata.platform,
-    recoveryProtocol: metadata.recoveryProtocol,
-    rollbackShape: metadata.rollbackShape,
-    sha256: metadata.sha256,
-    size: metadata.size,
-    targetPhoneProtocolRange: metadata.targetPhoneProtocolRange,
-    targetProtocolRange: metadata.targetProtocolRange,
-    version: metadata.version,
-  });
-  const sig = cryptoSign(
-    null,
-    Buffer.from(canonical, "utf8"),
-    privateKey
-  ).toString("base64");
-
-  expect(verifySignedReleaseMetadata(metadata, sig, pubPem)).toBe(true);
-  const signedAsset: FeedAsset = {
-    ...full,
-    RecoveryProtocol: 2,
-    ReleaseMetadataSignature: sig,
-    RollbackShape: nextShape,
-    TargetPhoneProtocolRange: "1-2",
-    TargetProtocolRange: "1-2",
-  };
-  expect(verifyFeedAssetMetadata(signedAsset, pubPem)).toBe(true);
-  // Authenticated v2 metadata unlocks cross-shape upgrades (nextShape !== installed shape).
+test("an update that changes stored data can be offered", () => {
   expect(
-    isRecoverableFullAsset(signedAsset, shape, { publicKeyPem: pubPem })
+    isRecoverableFullAsset({ ...full, RollbackShape: "b".repeat(64) }, shape)
   ).toBe(true);
-  // Tampering any signed field or removing signature with pinned key fails closed.
-  expect(
-    isRecoverableFullAsset(
-      { ...signedAsset, TargetProtocolRange: "2-2" },
-      shape,
-      { publicKeyPem: pubPem }
-    )
-  ).toBe(false);
-  expect(
-    isRecoverableFullAsset(
-      { ...signedAsset, ReleaseMetadataSignature: undefined },
-      shape,
-      { publicKeyPem: pubPem }
-    )
-  ).toBe(false);
+});
+
+test("the recovery script holds an update only while it runs: one that died leaves Life's restart to Life", () => {
+  const dir = mkdtempSync(join(tmpdir(), "test-win-recovery-holds-"));
+  const write = (phase: string, watcher: number) =>
+    writeFileSync(
+      join(dir, "transaction.json"),
+      JSON.stringify({
+        id: crypto.randomUUID(),
+        old: windowsVersion,
+        phase,
+        target: "99.0.0",
+        watcher,
+      })
+    );
+  try {
+    expect(isRecoveryRunning(dir)).toBe(false);
+    write("installing", process.pid);
+    expect(isRecoveryRunning(dir)).toBe(true);
+    write("failed", process.pid);
+    expect(isRecoveryRunning(dir)).toBe(false);
+    const ended = Bun.spawnSync([process.execPath, "-e", ""]).pid;
+    write("installing", ended);
+    expect(isRecoveryRunning(dir)).toBe(false);
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
 });
 
 test("Windows advertises only executable capabilities, omits unverified dataState on repairNeeded, and enforces bounded recovery retry and skip", async () => {
@@ -546,13 +602,6 @@ test("Windows advertises only executable capabilities, omits unverified dataStat
     ).toEqual(["check", "retry", "skip"]);
 
     // 3. updateLoopOf issues a real recoveryOfferId on rolledBack, executes retry, and permanently skips a skipped version until newer arrives.
-    interface PublishedStatus {
-      phase?: string;
-      recoveryOfferId?: string;
-      target?: string;
-      targetPhoneProtocolRange?: string;
-      targetProtocolRange?: string;
-    }
     const published: PublishedStatus[] = [];
     const decisions = new Map<string, "later" | "retry" | "skip" | "update">();
     let feed: FeedAsset | undefined = full;
@@ -664,49 +713,77 @@ test("Windows advertises only executable capabilities, omits unverified dataStat
     await Bun.sleep(20);
     expect(retried).toBe(true);
     expect(armCount).toBe(1);
-
-    // 4. Authenticated targetProtocolRange & targetPhoneProtocolRange are forwarded ONLY when metadata signature verifies.
-    const rangePublished: PublishedStatus[] = [];
-    let allowMeta = true;
-    const rangedAsset: FeedAsset = {
-      ...full,
-      TargetPhoneProtocolRange: "1-2",
-      TargetProtocolRange: "2-2",
-    };
-    const rangeLoop = updateLoopOf(
-      { isIdle: () => false, quit: () => undefined },
-      {
-        check: () => Promise.resolve(rangedAsset),
-        download: () => Promise.resolve("C:\\packages\\unused.nupkg"),
-        handoffOf: () => undefined,
-        phone: {
-          arm: () => Promise.resolve(() => true),
-          eligible: () => true,
-          enabled: () => true,
-          publish: (fields) => {
-            rangePublished.push(fields);
-          },
-          refused: () => undefined,
-          result: () => undefined,
-          take: () => undefined,
-          verifyMetadata: () => allowMeta,
-        },
-      }
-    );
-    await rangeLoop.look();
-    rangeLoop.heartbeat();
-    expect(rangePublished.at(-1)).toMatchObject({
-      phase: "available",
-      targetPhoneProtocolRange: "1-2",
-      targetProtocolRange: "2-2",
-    });
-    allowMeta = false;
-    rangeLoop.heartbeat();
-    expect("targetProtocolRange" in (rangePublished.at(-1) ?? {})).toBe(false);
-    expect("targetPhoneProtocolRange" in (rangePublished.at(-1) ?? {})).toBe(
-      false
-    );
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
+});
+
+// Regression case newer-release-after-a-parked-update.
+test("after an update that needs repair, only a newer release is offered, and at the computer alone", async () => {
+  const repair = { phase: "manual", stage: "recovering", target: "1.2.3" };
+  let parked: { phase: string; target: string | undefined } = repair;
+  let feed: FeedAsset = full;
+  let requested = false;
+  const published: PublishedStatus[] = [];
+  const events: string[] = [];
+  const loop = updateLoopOf(
+    {
+      isIdle: () => true,
+      quit: (handoff) => {
+        void handoff();
+      },
+    },
+    {
+      check: () => Promise.resolve(feed),
+      download: () => Promise.resolve("file"),
+      handoffOf: () => () => {
+        events.push("apply");
+        return Promise.resolve();
+      },
+      phone: {
+        arm: () => {
+          events.push("arm");
+          return Promise.resolve(() => true);
+        },
+        // What `mayOffer` answers while an update is parked.
+        eligible: () => false,
+        enabled: () => true,
+        publish: (fields) => {
+          published.push(fields);
+        },
+        refused: () => undefined,
+        result: () => parked,
+        take: () => undefined,
+      },
+      takeCheck: () => requested,
+    }
+  );
+  const offered = async () => {
+    await loop.look();
+    loop.heartbeat();
+    return loop.trayUpdate()?.version;
+  };
+  // The release that failed, never again by itself.
+  expect(await offered()).toBeUndefined();
+  feed = { ...full, FileName: "LifeApp-1.2.4-full.nupkg", Version: "1.2.4" };
+  // A check he asks for looks, parked or not.
+  requested = true;
+  loop.heartbeat();
+  requested = false;
+  await Bun.sleep(1);
+  expect(loop.trayUpdate()?.version).toBe("1.2.4");
+  // His phone still says it needs the computer.
+  expect(published.at(-1)).toMatchObject({ phase: "manual", target: "1.2.3" });
+  // Still under way, or a journal no one can read: nothing.
+  for (const other of [
+    { phase: "checking", target: "1.2.3" },
+    { phase: "manual", target: undefined },
+  ]) {
+    parked = other;
+    expect(await offered()).toBeUndefined();
+  }
+  parked = repair;
+  expect(await offered()).toBe("1.2.4");
+  await loop.accept("1.2.4");
+  expect(events).toEqual(["apply"]);
 });

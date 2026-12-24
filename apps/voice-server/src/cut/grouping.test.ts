@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
 
@@ -13,6 +13,7 @@ import {
   transcriptionJobs,
 } from "@voice/db/schema";
 import { asc, eq } from "drizzle-orm";
+import { z } from "zod";
 
 import { createApp } from "../app";
 import { setOwnerTitle } from "../intelligence/titles";
@@ -465,7 +466,6 @@ test("waiting reasons follow what blocks the conversation", async () => {
   const deps = {
     creditsOut: () => creditsOut,
     macAble: () => true,
-    macStuckSince: () => null,
   };
   refreshWaiting(env.db, deps);
   expect(reason()).toBe("creditsOut");
@@ -478,24 +478,6 @@ test("waiting reasons follow what blocks the conversation", async () => {
   refreshWaiting(env.db, deps);
   expect(reason()).toBeNull();
   expect(live()[0]?.waitingSince).toBeNull();
-});
-
-test("a stuck Mac watermark shows macAway on the conversations it holds", async () => {
-  await timeline(100, [span(0, [0, 300], [[0, 60]])]);
-  const [conversation] = live();
-  const end = conversation?.captureEndedAt.getTime() ?? 0;
-  const deps = (stuck: Date | null) => ({
-    creditsOut: () => false,
-    macAble: () => true,
-    macStuckSince: () => stuck,
-  });
-  const reason = () => live()[0]?.waitingReason;
-  refreshWaiting(env.db, deps(new Date(end + 1000)));
-  expect(reason()).toBeNull();
-  refreshWaiting(env.db, deps(new Date(end - 1000)));
-  expect(reason()).toBe("macAway");
-  refreshWaiting(env.db, deps(null));
-  expect(reason()).toBeNull();
 });
 
 test("forward-only: a change regroups up to the first closed conversation after it, never past", async () => {
@@ -617,7 +599,6 @@ test("phoneQuiet only while the conversation's own audio is behind", async () =>
   const deps = {
     creditsOut: () => false,
     macAble: () => true,
-    macStuckSince: () => null,
   };
   env.db
     .insert(heartbeats)
@@ -667,4 +648,30 @@ test("a regroup that throws is recorded, and its range stays dirty for the tick"
     .where(eq(sources.id, "broken"))
     .get();
   expect(source?.dirtyFrom?.getTime()).toBe(from);
+});
+
+// Regression case voice-server-silent-in-a-timeline (23 Dec 2026): a dictation's preview waited seconds beside a timeline upload, and nothing said whether the save held the server.
+test("voice-server-silent-in-a-timeline: a save that held the server says for how long, without what it holds", async () => {
+  const held = () =>
+    env.db.select().from(events).where(eq(events.name, "timeline.held")).all();
+  const before = held().length;
+  let now = 0;
+  const clocked = spyOn(performance, "now").mockImplementation(() => {
+    now += 400;
+    return now;
+  });
+  try {
+    expect((await timeline(300, [])).status).toBe(200);
+  } finally {
+    clocked.mockRestore();
+  }
+  const [event] = held().slice(before);
+  expect(Object.keys(event?.fields ?? {}).toSorted()).toEqual([
+    "groupMs",
+    "saveMs",
+    "spans",
+  ]);
+  expect(event?.fields).toMatchObject({ spans: 0 });
+  const { groupMs } = z.object({ groupMs: z.number() }).parse(event?.fields);
+  expect(groupMs).toBeGreaterThanOrEqual(400);
 });

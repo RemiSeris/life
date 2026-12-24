@@ -72,7 +72,11 @@ function newestPassages(db: Db) {
           turn.speakerLabel,
           turn.turnIndex
         );
-        const { text } = shownWords(turn, row?.status === "media", quiet);
+        const { text } = shownWords(
+          turn,
+          row?.status === "media",
+          quiet(jobId)
+        );
         return text.trim() ? [{ row, text, turn }] : [];
       }),
     }))
@@ -97,7 +101,7 @@ type JobPassage = {
  * A wake his phone marked and the jobs after it on the same source, each starting within Life's join gap
  * (`ASK_JOIN_GAP_MS`) of the passage's last word, are one passage: the cutter closes a marked job at a short pause (the
  * fast track), so one stretch of his talk would otherwise read as two. A job with its own wake starts a passage of its
- * own, as Life hears a new ask. Every word stays, in the order spoken; a joined job's turn numbers follow the ones
+ * own, as Life hears a new ask, and so does one starting after the request closed (`closed`). Every word stays, in the order spoken; a joined job's turn numbers follow the ones
  * before it, so a passage's are unique.
  */
 function joinWakes(db: Db, passages: JobPassage[]) {
@@ -119,13 +123,17 @@ function joinWakes(db: Db, passages: JobPassage[]) {
     const source = job?.sourceId;
     const head = typeof source === "string" ? latestOf.get(source) : undefined;
     const headJob = head && jobs.get(head.jobId);
+    const wake = headJob?.settings.wake;
+    const isPastClose =
+      wake?.closed === true && startOf(p) > (wake.speechEnd ?? Infinity);
     const lastWord = Math.max(
       0,
       ...(head?.all.map((t) => t.endAt.getTime()) ?? [])
     );
     if (
       head &&
-      headJob?.settings.wake !== undefined &&
+      wake !== undefined &&
+      !isPastClose &&
       job?.settings.wake === undefined &&
       startOf(p) - lastWord <= ASK_JOIN_GAP_MS
     ) {
@@ -292,20 +300,10 @@ export function latestPassages(
 }
 
 // Speech held without words yet, what holds it, and what of the last day will never have any.
-export function wordless(
-  db: Db,
-  { isTranscribing, macStuckSince }: WordlessInputs
-) {
+export function wordless(db: Db, { isTranscribing }: WordlessInputs) {
   const held = heldSpeech(db, clock().getTime() - DAY);
-  const isHeld = held.gathering + held.queued + held.writing > 0;
-  let blockedBy: (typeof wordlessBlockers)[number] | null = null;
-  if (!isTranscribing()) {
-    blockedBy = "transcription_off";
-  } else if (isHeld && macStuckSince()) {
-    blockedBy = "mac_away";
-  }
   return {
-    blockedBy,
+    blockedBy: isTranscribing() ? null : ("transcription_off" as const),
     gatheringSeconds: held.gathering,
     gaveUpSeconds: held.gaveUp,
     queuedSeconds: held.queued,
@@ -314,8 +312,7 @@ export function wordless(
     writingSeconds: held.writing,
   };
 }
-export const wordlessBlockers = ["mac_away", "transcription_off"] as const;
+export const wordlessBlockers = ["transcription_off"] as const;
 interface WordlessInputs {
   isTranscribing: () => boolean;
-  macStuckSince: () => Date | null;
 }

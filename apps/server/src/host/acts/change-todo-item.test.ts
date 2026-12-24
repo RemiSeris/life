@@ -7,11 +7,13 @@ import { releasePath, takeOwned } from "../../core/lock";
 import { LIFE_STATE_DIR } from "../../core/paths";
 import { TimedOut } from "../../core/proc";
 import { setSettings, settings } from "../../core/settings";
+import { itemsToReopenOf } from "../../memory/matters/move-ended";
 import { LEDGER } from "../../memory/store/memory-paths";
 import type { LedgerEntry } from "../../records/ledger-entry";
 import { observationOf, unitOf } from "../../test-data/index-history";
 import { reminders, unshared } from "../../todo-list/remctl";
-import { readSettingsView } from "../settings/settings-gate";
+import { todoItemsOf } from "../../todo-list/todo-items-from-ledger";
+import { readSettingsView } from "../setup/settings-view";
 import {
   AutoAdded,
   autoAddedFrom,
@@ -121,23 +123,17 @@ test("the auto-add permission refuses a chat or mail observation, another speake
   );
 });
 
-test("the auto-add permission adds at most 3 in his day; the 4th is refused, yesterday's don't count", () => {
-  const three = ["1", "2", "3"].map((n) =>
-    line("add", `reminder:${n}`, `obs_00000000000${n}`)
+test("the auto-add permission stops a flood at 20 in his day; yesterday's don't count", () => {
+  const twenty = Array.from({ length: 20 }, (_, n) =>
+    line("add", `reminder:${n}`, `obs_${String(n).padStart(12, "0")}`)
   );
   expect(
-    autoAddRefusal({ ...mine, actions: [yes, ...three.slice(0, 2)] })
+    autoAddRefusal({ ...mine, actions: [yes, ...twenty.slice(1)] })
   ).toBeUndefined();
-  expect(autoAddRefusal({ ...mine, actions: [yes, ...three] })).toContain(
-    "3 today"
+  expect(autoAddRefusal({ ...mine, actions: [yes, ...twenty] })).toContain(
+    "20 today"
   );
-  // His `autoAddDaily`: 1 stops at the first; 0 pauses it, his yes still standing.
-  expect(
-    autoAddRefusal({ ...mine, actions: [yes, ...three.slice(0, 1)], daily: 1 })
-  ).toContain("1 today");
-  expect(autoAddRefusal({ ...mine, daily: 0 })).toContain("paused");
-  expect(autoAddRefusal({ ...mine, daily: 5 })).toBeUndefined();
-  const yesterday = three.map((a) => ({
+  const yesterday = twenty.map((a) => ({
     ...a,
     at: "2026-10-20T10:00:00.000Z",
   }));
@@ -145,7 +141,7 @@ test("the auto-add permission adds at most 3 in his day; the 4th is refused, yes
     autoAddRefusal({ ...mine, actions: [yes, ...yesterday] })
   ).toBeUndefined();
   // His own asks are not the auto-add permission's.
-  const asked = three.map((a) => line("add", a.target, "connector:x"));
+  const asked = twenty.map((a) => line("add", a.target, "connector:x"));
   expect(autoAddRefusal({ ...mine, actions: [yes, ...asked] })).toBeUndefined();
 });
 
@@ -315,6 +311,66 @@ test("a tick the list app refused is no tick: the ticks throw with its error, so
   } finally {
     refused.mockRestore();
     reported.mockRestore();
+    writeWhole(LEDGER, before);
+  }
+});
+
+test("lost-item-done-tap: his Done or Drop on an item his list no longer has asks nothing of the list app, and its Undo goes on", async () => {
+  const before = existsSync(LEDGER) ? readFileSync(LEDGER, "utf-8") : "";
+  mkdirSync(dirname(LEDGER), { recursive: true });
+  const key = "entry_00000000cafe";
+  const line = {
+    after: { title: "Pay the plumber" },
+    at: "2026-11-10T10:00:00.000Z",
+    id: key,
+    kind: "add",
+    result: "ok",
+    schemaVersion: 1,
+    target: "reminder:42",
+    via: "session",
+    why: "he asked",
+  } as const;
+  const lost = {
+    ...line,
+    after: { lost: true },
+    at: "2026-11-11T10:00:00.000Z",
+    id: "entry_00000000caff",
+    kind: "edit",
+    via: "todo_list",
+  } as const;
+  const written = `${before}${JSON.stringify(line)}\n${JSON.stringify(lost)}\n`;
+  writeWhole(LEDGER, written);
+  const asked = spyOn(reminders, "info").mockRejectedValue(
+    new Error("remctl: no such reminder")
+  );
+  try {
+    expect(await changeMatterTodoItems([key], "It is done.", "done")).toEqual(
+      []
+    );
+    expect(await changeMatterTodoItems([key], "Drop it.", "remove")).toEqual(
+      []
+    );
+    expect(asked).not.toHaveBeenCalled();
+    expect(readFileSync(LEDGER, "utf-8")).toBe(written);
+    expect(
+      itemsToReopenOf(
+        {
+          at: "2026-11-12T10:00:00.000Z",
+          items: [key],
+          kind: "move-ended",
+          matter: "matter_00000000cafe",
+          ref: "move:entry_00000000cafe",
+          schemaVersion: 1,
+          steps: [key],
+          title: "Pay the plumber",
+        },
+        todoItemsOf([line, lost]),
+        () => true,
+        "reminder"
+      )
+    ).toEqual({ keys: [] });
+  } finally {
+    asked.mockRestore();
     writeWhole(LEDGER, before);
   }
 });
@@ -570,17 +626,21 @@ for (const prefix of ["reminder", "gtask"]) {
       after: intent.after,
     };
     const tomorrow = "2026-10-22T12:00:00.000Z";
-    const status = (actions: LedgerEntry[], daily = 1, now = NOW) =>
-      autoAddRefusal({ ...mine, actions, daily, now });
+    // The other 19 of his day, so one more is the last.
+    const others = Array.from({ length: 19 }, (_, n) =>
+      line("add", `${prefix}:o${n}`, `obs_1${String(n).padStart(11, "0")}`)
+    );
+    const status = (actions: LedgerEntry[], now = NOW, today = others) =>
+      autoAddRefusal({ ...mine, actions: [...today, ...actions], now });
     for (const actions of [
       [yes, intent],
       [yes, intent, manual],
     ]) {
-      expect(status(actions, 3, tomorrow)).toContain("confirm");
+      expect(status(actions, tomorrow)).toContain("confirm");
       const again = [...actions, { ...yes, at: NOW }];
-      expect(status(again)).toContain("1 today");
-      expect(status(again, 2)).toBeUndefined();
-      expect(status(again, 1, tomorrow)).toBeUndefined();
+      expect(status(again)).toContain("20 today");
+      expect(status(again, NOW, others.slice(1))).toBeUndefined();
+      expect(status(again, tomorrow)).toBeUndefined();
       expect(autoAddedFrom(again, ref)).toBe(intent);
       expect(autoAddedFrom(again, "obs_000000000010")).toBeUndefined();
       const failed = [...actions, { ...intent, result: "failed" as const }];
@@ -592,11 +652,10 @@ for (const prefix of ["reminder", "gtask"]) {
         target: `${prefix}:8`,
         at: tomorrow,
       };
-      expect(status([...actions, ok], 1, tomorrow)).toBeUndefined();
+      expect(status([...actions, ok], tomorrow)).toBeUndefined();
       expect(
         status(
           [...actions, ok, line("remove", ok.target, "session:r", tomorrow)],
-          3,
           tomorrow
         )
       ).toContain("undid");
@@ -620,7 +679,7 @@ for (const landed of [true, false]) {
       });
       const shared = spyOn(reminders, "shared").mockResolvedValue(false);
       const voice = spyOn(
-        await import("../../sources/voice-server/voice-store"),
+        await import("../../voice-server/voice-store"),
         "withStore"
       ).mockResolvedValue(true);
       const auto = (n: number, title: string) =>
