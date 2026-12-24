@@ -1,7 +1,11 @@
 import type { Database } from "bun:sqlite";
 
+import { z } from "zod";
+
 import { SECOND } from "../core/clock";
+import { parseJsonWith } from "../core/json";
 import { deletionsNow } from "../memory/corrections/corrections";
+import { threadEntryRefOf } from "../memory/refs/refs";
 import type { VisualBody } from "../wire/answer-blocks";
 import { blockSplitter, parseBlock, visualOf } from "../wire/answer-blocks";
 import { isProviderFailure } from "../wire/main-session-wire";
@@ -13,11 +17,11 @@ import {
 import { hasTable } from "./agent-service-shape";
 import type { HandedKind } from "./agent-service-turn-reads";
 import { HANDED_END, HANDED_END_JOINS } from "./agent-service-turn-reads";
-import { isAskSqlOf } from "./ask-files";
+import { askFileNamesSqlOf, isAskSqlOf } from "./ask-files";
 
 // The agent service store's reads behind his thread: his thread entries and their handed work, his words told on a matter and
 // the agents' quiet lines. Raw rows only; the thread's shaping, its joins with memory and its wakes stay with their
-// callers (`host/owner-requests/life-thread.ts`).
+// callers (`host/life-thread/life-thread.ts`).
 
 export const SPOKEN_KEY = /^entry_[a-f0-9]{12}$/u;
 
@@ -37,6 +41,7 @@ export const deletedThreadEntriesOf = (
     .all(JSON.stringify([...gone]));
 
 interface OwnerAskRow {
+  askKey: string | null;
   id: number;
   screen: string | null;
   words: string;
@@ -212,7 +217,7 @@ export const recentOwnerAsksBefore = (
 ): OwnerAskRow[] =>
   db
     .query<OwnerAskRow, [number]>(
-      `select id, words, screen from thread_entry where id < ? and deleted_at is null and turn_id is not null and words != '' order by id desc limit 10`
+      `select id, ask_key as askKey, words, screen from thread_entry where id < ? and deleted_at is null and turn_id is not null and words != '' order by id desc limit 10`
     )
     .all(entry);
 
@@ -225,11 +230,13 @@ export interface Exchange {
   files: string | null;
   follows: number | null;
   id: number;
+  /** `first_message` on what Life said first (`firstMessagesSince`). */
+  kind: string | null;
   refs: string;
   words: string | null;
 }
 
-/** The `limit` newest exchanges before entry `entry` that ended, newest first, not deleted. */
+/** The `limit` newest exchanges before entry `entry` that ended, newest first, not deleted; a reminder's ring is none (`remindersTold`). */
 export const exchangesBefore = (
   db: Database,
   entry: number,
@@ -237,9 +244,68 @@ export const exchangesBefore = (
 ): Exchange[] =>
   db
     .query<Exchange, [number, number]>(
-      `select e.id, e.ask_key as askKey, e.words, e.answer, e.error, e.refs, e.follows, e.acts, (select group_concat(name, ', ') from thread_entry_file f where f.entry_id = e.id) as files from thread_entry e where e.id < ? and e.deleted_at is null and ((e.answered_at is not null and ${isAskSqlOf("e")}) or (e.words is null and e.answer is not null)) order by e.id desc limit ?`
+      `select e.id, e.ask_key as askKey, e.words, e.answer, e.error, e.refs, e.follows, e.kind, e.acts, ${askFileNamesSqlOf("e")} as files from thread_entry e where e.id < ? and e.deleted_at is null and e.kind is not 'reminder' and ((e.answered_at is not null and ${isAskSqlOf("e")}) or (e.words is null and e.answer is not null)) order by e.id desc limit ?`
     )
     .all(entry, limit);
+
+/** Life's own notices on his thread (`insertNoticeEntry`), not deleted: what each says, of which message on which matter. */
+export const noticesOf = (db: Database) =>
+  db
+    .query<{ answer: string; at: string; matter: string; message: string }, []>(
+      "select answer, asked_at as at, refs ->> 0 as message, refs ->> 1 as matter from thread_entry where words is null and follows is null and kind is null and answer is not null and deleted_at is null and refs ->> 1 is not null"
+    )
+    .all();
+
+/** Whether Life has spoken first since `sinceIso`: a deleted entry counts. */
+export const hasSpokenFirstSince = (db: Database, sinceIso: string) =>
+  db
+    .query(
+      "select 1 from thread_entry where kind = 'first_message' and asked_at >= ? limit 1"
+    )
+    .get(sinceIso) !== null;
+
+/** What he asked Life since `sinceIso`, and his last 10 asks whatever their age, oldest first, not deleted: his words, his files' names, or both. */
+export const ownerAsksSince = (db: Database, sinceIso: string) =>
+  db
+    .query<
+      {
+        at: string;
+        files: string | null;
+        id: number;
+        refs: string;
+        words: string;
+      },
+      [string]
+    >(
+      `with asks as (select e.id, e.asked_at as at, e.refs, e.words, ${askFileNamesSqlOf("e")} as files from thread_entry e where ${isAskSqlOf("e")} and e.deleted_at is null)
+       select * from asks where at >= ? or id in (select id from asks order by id desc limit 10) order by id`
+    )
+    .all(sinceIso);
+
+/** Life's first messages since `sinceIso`, oldest first, not deleted: what each said, his reactions, and what he first asked Life in the `withinMs` after it (his files' names when he sent them alone). */
+export const firstMessagesSince = (
+  db: Database,
+  sinceIso: string,
+  withinMs: number
+) =>
+  db
+    .query<
+      {
+        at: string;
+        id: number;
+        next: string | null;
+        reactions: string;
+        refs: string;
+        said: string;
+      },
+      [string, number]
+    >(
+      `select e.id, e.asked_at as at, e.answer as said, e.refs, e.reactions,
+        (select coalesce(nullif(n.words, ''), ${askFileNamesSqlOf("n")}) from thread_entry n where n.id > e.id and ${isAskSqlOf("n")} and n.deleted_at is null
+          and unixepoch(n.asked_at) - unixepoch(e.asked_at) <= ?2 / 1000 order by n.id limit 1) as next
+       from thread_entry e where e.kind = 'first_message' and e.asked_at >= ?1 and e.deleted_at is null order by e.id`
+    )
+    .all(sinceIso, withinMs);
 
 /** An ask and how it ended, when it ended without an answer. */
 export interface EndedAsk {
@@ -251,7 +317,7 @@ export interface EndedAsk {
   words: string | null;
 }
 
-/** The `limit` newest entries of his before `entry`, newest first, not deleted. */
+/** The `limit` newest entries of his before `entry`, newest first, not deleted; never a notice of Life's own (`insertNoticeEntry`). */
 export const endedAsksBefore = (
   db: Database,
   entry: number,
@@ -259,7 +325,7 @@ export const endedAsksBefore = (
 ): EndedAsk[] =>
   db
     .query<EndedAsk, [number, number]>(
-      "select id, ask_key as askKey, words, error, acts, refs from thread_entry where id < ? and follows is null and deleted_at is null order by id desc limit ?"
+      "select id, ask_key as askKey, words, error, acts, refs from thread_entry where id < ? and follows is null and deleted_at is null and (words is not null or answer is null) order by id desc limit ?"
     )
     .all(entry, limit);
 
@@ -294,29 +360,60 @@ export const isEntryUnderWay = (db: Database, entry: number): boolean =>
     )
     .get(entry) !== null;
 
-/** Entry `entry`'s handed work, oldest first: its kind, since when, its assignment and that one's matter, and whether it runs. */
-export const handedWorkOfEntry = (db: Database, entry: number) =>
-  db
+/**
+ * Entry `entry`'s handed work, oldest first, one row per assignment: its oldest ask still owed a result (the
+ * one its running turn began on), else its newest. Each with its kind, since when, its matter, and whether it runs.
+ */
+export const handedWorkOfEntry = (db: Database, entry: number) => {
+  const rows = db
     .query<
       {
+        ask: string;
         assignment_id: string;
         handed_at: string;
         kind: HandedKind;
         matter: string | null;
+        owed: number;
         running: number;
       },
       [number]
     >(
-      `select h.kind, h.handed_at, h.assignment_id, s.matter_id as matter, ${HANDED_END} is null as running from handed_work h ${HANDED_END_JOINS} where h.entry_id = ? group by h.entry_id, h.assignment_id order by h.handed_at`
+      `select c.value is not null and json_extract(c.value, '$.deliveredAt') is null as owed, h.ask, h.kind, h.handed_at, h.assignment_id, s.matter_id as matter, ${HANDED_END} is null as running from handed_work h ${HANDED_END_JOINS}
+        left join cursor c on c.name = 'work:' || h.entry_id || ':' || h.ask
+        where h.entry_id = ? group by h.ask order by h.handed_at, h.rowid`
     )
     .all(entry);
+  const shown = new Map<string, (typeof rows)[number]>();
+  for (const h of rows) {
+    if (shown.get(h.assignment_id)?.owed !== 1) {
+      shown.set(h.assignment_id, h);
+    }
+  }
+  return [...shown.values()].sort((a, b) =>
+    a.handed_at.localeCompare(b.handed_at)
+  );
+};
+
+/** Whether an agent works now on something entry `entry` handed over: its assignment has an open turn, or it was handed over after `since` and no turn on it ended yet. Queued or waiting work doesn't count. */
+export const isHandedWorkRunning = (
+  db: Database,
+  entry: number,
+  since: string
+) =>
+  db
+    .query(
+      `select 1 from handed_work h ${HANDED_END_JOINS} where h.entry_id = ?1
+        group by h.ask
+        having (h.handed_at >= ?2 and ${HANDED_END} is null)
+          or exists (select 1 from turn o where o.assignment_id = h.assignment_id and o.ended_at is null and o.${AGENT_SERVICE_RUN})`
+    )
+    .get(entry, since) !== null;
 
 /** The phone needs a begun turn, not the estimate window used for handed work. A delivered update remains visible after later turns. */
 export function handedActivityOf(
   db: Database,
   entry: number,
-  assignment: string,
-  since: string
+  h: { ask: string; assignment_id: string; handed_at: string }
 ) {
   return (
     db
@@ -324,7 +421,7 @@ export function handedActivityOf(
         {
           activity: "reported" | "running" | "failed" | "unknown" | "assigned";
         },
-        [string, number, string]
+        [string, number, string, string]
       >(
         `select case
       when json_extract(c.value, '$.result.isFailure') = 1 then 'failed'
@@ -334,11 +431,11 @@ export function handedActivityOf(
       when t.begun_at is not null and t.ended_at is null then 'running'
       else 'assigned' end as activity
     from assignment s
-    left join cursor c on c.name = 'work:' || ?2 || ':' || s.id
+    left join cursor c on c.name = 'work:' || ?2 || ':' || ?4
     left join turn t on t.id = (select id from turn where assignment_id = ?1 and started_at >= ?3 and ${AGENT_SERVICE_RUN} order by id desc limit 1)
     where s.id = ?1`
       )
-      .get(assignment, entry, since)?.activity ?? "unknown"
+      .get(h.assignment_id, entry, h.handed_at, h.ask)?.activity ?? "unknown"
   );
 }
 
@@ -356,16 +453,42 @@ export const hasPendingEventMatching = (
       .get(base, glob)
   );
 
-/** Entry `entry` unless deleted: its words, when, and what it cited. */
+/** What Life told him now since `since`, oldest first (`kind` `told_now`). */
+export const toldNowSince = (db: Database, since: string) =>
+  db
+    .query<{ at: string; id: number; refs: string; said: string }, [string]>(
+      "select id, asked_at as at, answer as said, refs from thread_entry where kind = 'told_now' and deleted_at is null and asked_at >= ? order by asked_at, id"
+    )
+    .all(since);
+
+/** Entry `entry` unless deleted: its words, when, what it cited and its kind. */
 export const threadEntryOf = (db: Database, entry: number) =>
   db
     .query<
-      Pick<ThreadEntryRow, "asked_at" | "id" | "refs" | "words">,
+      Pick<ThreadEntryRow, "asked_at" | "id" | "refs" | "words"> & {
+        kind: string | null;
+      },
       [number]
     >(
-      "select id, asked_at, words, refs from thread_entry where id = ? and deleted_at is null"
+      "select id, asked_at, words, refs, kind from thread_entry where id = ? and deleted_at is null"
     )
     .get(entry);
+
+/** Whether a thread entry is hidden: a deletion (`gone`, its refs) names it, or its answer cites what one removed. */
+export const isGoneOf = (
+  gone: ReadonlySet<string>,
+  e: Pick<ThreadEntryRow, "id" | "refs">
+) =>
+  gone.has(threadEntryRefOf(e.id)) ||
+  parseJsonWith(e.refs, z.array(z.string()), "thread entry refs").some((r) =>
+    gone.has(r)
+  );
+
+/** His thread entry `entry` as he still sees it (its words and when), none when it was deleted (`isGoneOf`): what may leave the thread for an agent or his directory. */
+export function shownEntryOf(db: Database, entry: number) {
+  const e = threadEntryOf(db, entry);
+  return e && !isGoneOf(deletionsNow().refs, e) ? e : undefined;
+}
 
 /** Grounded live step recorded for an in-flight thread entry, or null when settled or none. */
 export function threadEntryProgressOf(
@@ -430,14 +553,17 @@ export const threadEntriesUpTo = (
     )
     .all(from, at, entry, before + 1);
 
-/** Every entry not yet blanked: its words, answer, refs and acts. */
+/** Every entry not yet blanked: its words, answer, refs and acts, and how it was asked. */
 export const undeletedThreadEntriesOf = (db: Database) =>
   db
     .query<
-      Pick<ThreadEntryRow, "acts" | "answer" | "id" | "refs" | "words">,
+      Pick<
+        ThreadEntryRow,
+        "acts" | "answer" | "askKey" | "id" | "refs" | "wakeStart" | "words"
+      >,
       []
     >(
-      "select id, words, answer, refs, acts from thread_entry where deleted_at is null order by id"
+      "select id, ask_key as askKey, wake_start as wakeStart, words, answer, refs, acts from thread_entry where deleted_at is null order by id"
     )
     .all();
 
@@ -445,7 +571,7 @@ export const undeletedThreadEntriesOf = (db: Database) =>
 export const latestAskedAtOf = (db: Database) =>
   db
     .query<{ at: string | null }, []>(
-      "select max(asked_at) as at from thread_entry"
+      "select max(asked_at) as at from thread_entry where kind is null"
     )
     .get()?.at ?? null;
 
@@ -453,7 +579,7 @@ export const latestAskedAtOf = (db: Database) =>
 export const toldOnMatterOf = (db: Database, id: string) =>
   db
     .query<{ at: string; kind: string; words: string }, [string]>(
-      "select h.handed_at as at, h.kind, e.words from handed_work h join assignment s on s.id = h.assignment_id join thread_entry e on e.id = h.entry_id where s.matter_id = ? and e.deleted_at is null and e.words is not null order by h.handed_at, h.rowid"
+      "select min(h.handed_at) as at, h.kind, e.words from handed_work h join assignment s on s.id = h.assignment_id join thread_entry e on e.id = h.entry_id where s.matter_id = ? and e.deleted_at is null and e.words is not null group by h.entry_id, h.kind order by min(h.handed_at), h.rowid"
     )
     .all(id);
 

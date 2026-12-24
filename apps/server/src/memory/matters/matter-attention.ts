@@ -2,22 +2,31 @@ import { DAY } from "../../core/clock";
 import type { Preferences } from "../../core/preferences";
 import { PREFERENCE_DEFAULTS } from "../../core/preferences";
 import type { MatterNow } from "../../records/matter-event";
-import type {
-  InstructionSubject,
-  OwnerInstruction,
-} from "../ledger/instructions";
-import { effectOf, instructionsOn } from "../ledger/instructions";
+import { ASK_WITHIN_DAYS } from "../asks/what-waits";
+import type { InstructionSubject, OwnerInstruction } from "./instructions";
+import { effectOf, instructionsOn } from "./instructions";
 
 export type MatterOverrides = readonly Pick<
   OwnerInstruction,
   "at" | "effect"
 >[];
-export type MinImpact = NonNullable<Preferences["minInterruptImpact"]>;
-const IMPACTS: readonly MinImpact[] = ["low", "medium", "high"];
+export type InterruptionLevel = Required<Preferences>["minInterruptImpact"];
+type Impact = NonNullable<MatterNow["impact"]>;
+
+/**
+ * The level Life's own work goes by (which matters an agent takes, when a step is read again): Only what I ask quiets
+ * what he is told, never what Life works on.
+ */
+export const workLevelOf = (level: InterruptionLevel): InterruptionLevel =>
+  level === "asked" ? PREFERENCE_DEFAULTS.minInterruptImpact : level;
+
+/** Whether `impact` is too small to lead the open requests at `level`. */
+const isBelow = (impact: Impact, level: InterruptionLevel) =>
+  impact === "low" || (level === "high" && impact !== "high");
 
 /** One instruction precedence for both the current gate and the retiring book projection. */
 export function withAttentionInstructions<
-  M extends { delivery?: "offer" | "private"; impact?: MinImpact },
+  M extends { delivery?: "offer" | "private"; impact?: Impact },
 >(m: M, subject: InstructionSubject, instructions: MatterOverrides): M {
   const on = instructionsOn(instructions, subject);
   const offer = effectOf(on, "offer", "private");
@@ -34,13 +43,15 @@ export function attentionGateOf(
   m: {
     delivery?: "offer" | "private";
     evidence?: "strong" | "uncertain";
-    impact?: MinImpact;
+    impact?: Impact;
+    /** He asked for it: he opened the matter, or his `interrupt` covers it. */
+    isAsked?: boolean;
     deferredAt?: string;
     snoozedUntil?: string | null;
   },
   changed: boolean,
   now: Date,
-  minImpact: MinImpact = PREFERENCE_DEFAULTS.minInterruptImpact
+  level: InterruptionLevel = PREFERENCE_DEFAULTS.minInterruptImpact
 ): "hidden" | "quiet" | undefined {
   if (
     (m.deferredAt && !changed) ||
@@ -50,7 +61,8 @@ export function attentionGateOf(
   }
   return (m.delivery ?? "private") === "private" ||
     m.evidence === "uncertain" ||
-    IMPACTS.indexOf(m.impact ?? "medium") < IMPACTS.indexOf(minImpact)
+    (level === "asked" && m.isAsked !== true) ||
+    isBelow(m.impact ?? "medium", level)
     ? "quiet"
     : undefined;
 }
@@ -94,11 +106,10 @@ export const interruptsOf = (
 export const askLookAtOf = (
   dues: readonly string[],
   at: string,
-  askWithinDays: number,
   isHiddenAt: (when: Date) => boolean
 ) => {
   const looks = dues
-    .map((due) => Date.parse(due) - (askWithinDays + 1) * DAY)
+    .map((due) => Date.parse(due) - (ASK_WITHIN_DAYS + 1) * DAY)
     .filter((look) => look > Date.parse(at) && !isHiddenAt(new Date(look)));
   return looks.length ? Math.min(...looks) : undefined;
 };

@@ -96,9 +96,19 @@ public final class Supervisor {
     private var generation = 0
     private var integrationRead = 0
     private var voiceRefresh: Task<Void, Never>?
+    private var voiceRefreshNumber = 0
+    /// Voice's jobs may be stopped or out of date: each pass tries again until a refresh works.
+    private var isVoiceStale = false
+    /// A backup's recovery key is being made or is on setup's page unsaved: stopping the app now would lose it.
+    var isRecoveryKeyWaiting = false
     public var loginItemNeedsApproval = false
     public var onOpenAtLogin: ((Bool) -> Void)?
     public var onOpenLoginItems: (() -> Void)?
+    /// `life voice export|import`'s exit when its place already holds something (`RECORDINGS_OCCUPIED`,
+    /// voice-recordings-export.ts).
+    private static let recordingsOccupied: Int32 = 3
+    /// The archive actions refused for that: trying again can't work.
+    private var occupied: Set<Operation> = []
     public var onUpdateChecks: ((Bool) -> Void)?
     public var onFirstInfo: ((Info) -> Void)?
 
@@ -119,8 +129,14 @@ public final class Supervisor {
             switch operation {
             case .computer, .automation: reason = "Life couldn't check this Mac."
             case .voiceRefresh: reason = "Life couldn't refresh voice."
-            case .voiceExport: reason = "Life couldn't export these recordings."
-            case .voiceImport: reason = "Life couldn't import these recordings."
+            case .voiceExport:
+                reason =
+                    occupied.contains(operation)
+                    ? "Choose an empty folder." : "Life couldn't export these recordings."
+            case .voiceImport:
+                reason =
+                    occupied.contains(operation)
+                    ? "This computer already has recordings." : "Life couldn't import these recordings."
             default: reason = "Life couldn't read its status."
             }
             rows.append(
@@ -244,16 +260,10 @@ public final class Supervisor {
                 }
                 if first || previous?.updateChecks != loaded.updateChecks { onUpdateChecks?(loaded.updateChecks) }
                 let changed = startHelpers(previous: previous)
-                if first || changed || previous?.settingsFingerprint != loaded.settingsFingerprint {
-                    let previousRefresh = voiceRefresh
-                    let voiceGeneration = generation
-                    voiceRefresh = Task { [weak self] in
-                        await previousRefresh?.value
-                        guard !Task.isCancelled, let self, !self.isStopped, !self.isAsleep else { return }
-                        let code = await self.refreshVoice()
-                        guard !Task.isCancelled, !self.isStopped, self.generation == voiceGeneration else { return }
-                        self.report(HelperRead.failure(code: code), for: .voiceRefresh)
-                    }
+                if first || changed || previous?.settingsFingerprint != loaded.settingsFingerprint
+                    || (isVoiceStale && voiceRefresh == nil)
+                {
+                    startVoiceRefresh()
                 }
                 if first { let hook = onFirstInfo; onFirstInfo = nil; hook?(loaded) }
                 readRetrySeconds = 1
@@ -268,6 +278,26 @@ public final class Supervisor {
             startHandoffsWatcher()
             if !hasPendingRefresh { return }
         }
+    }
+
+    private func startVoiceRefresh() {
+        let previous = voiceRefresh
+        let current = generation
+        voiceRefreshNumber += 1
+        let number = voiceRefreshNumber
+        isVoiceStale = true
+        voiceRefresh = Task { [weak self] in
+            await previous?.value
+            await self?.runVoiceRefresh(generation: current)
+            if let self, self.voiceRefreshNumber == number { self.voiceRefresh = nil }
+        }
+    }
+
+    private func runVoiceRefresh(generation current: Int) async {
+        guard !Task.isCancelled, !isStopped, !isAsleep else { return }
+        let code = await refreshVoice()
+        guard !Task.isCancelled, !isStopped, generation == current else { return }
+        report(HelperRead.failure(code: code), for: .voiceRefresh)
     }
 
     private func scheduleRecovery(after seconds: Int) {
@@ -402,6 +432,7 @@ public final class Supervisor {
 
     public func report(_ failure: HelperReadFailure?, for operation: Operation) {
         operationFailures[operation] = failure
+        if operation == .voiceRefresh { isVoiceStale = failure != nil }
     }
 
     /// Setup reads expire with their window; refresh/archive errors can also be dismissed explicitly.
@@ -419,7 +450,9 @@ public final class Supervisor {
     }
 
     public func perform(_ operation: Operation, command: @MainActor () async -> Int32) async {
-        report(HelperRead.failure(code: await command()), for: operation)
+        let code = await command()
+        if code == Self.recordingsOccupied { occupied.insert(operation) } else { occupied.remove(operation) }
+        report(HelperRead.failure(code: code), for: operation)
     }
 
     public func start() async { isStopped = false; await refresh() }
@@ -463,10 +496,22 @@ public final class Supervisor {
     }
 
     public var canDrain: Bool {
-        updateWorkers != nil && !isReading && nightly?.isRunning != true && voiceRefresh == nil && handoffs.isEmpty
+        updateWorkers != nil && !isReading && nightly?.isRunning != true && info?.importRunning != true
+            && voiceRefresh == nil && handoffs.isEmpty && !isRecoveryKeyWaiting
+    }
+
+    /// A routine refresh ends within seconds: it is waited for briefly, so it never costs an update he asked for.
+    private func waitForRead() async {
+        for _ in 0..<100 where isReading {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+        }
     }
 
     public func drainForUpdate() async -> Bool {
+        // `info` can be a minute old: an import begun since is asked for again before anything stops.
+        await waitForRead()
+        guard canDrain, case .success(let latest) = await readInfo(), latest.importRunning != true else { return false }
+        await waitForRead()
         guard canDrain else { return false }
         let workers = commands.values.compactMap(\.process)
         stop()
@@ -482,7 +527,7 @@ public final class Supervisor {
         isStopped = true; hasPendingRefresh = false; generation += 1; integrationRead += 1
         recovery?.cancel(); recovery = nil
         handoffsWatcher?.cancel(); handoffsWatcher = nil; handoffs = []; handoffsVersion = nil
-        voiceRefresh?.cancel(); voiceRefresh = nil
+        voiceRefresh?.cancel(); voiceRefresh = nil; voiceRefreshNumber += 1
         readRetrySeconds = 1
         timer?.invalidate(); timer = nil
         endServices()

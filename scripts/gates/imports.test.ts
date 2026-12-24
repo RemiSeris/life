@@ -6,13 +6,12 @@ import { repoFiles } from "@life/server/src/core/git";
 import { LIFE_CODE_DIR } from "@life/server/src/core/paths";
 
 import { SourceName } from "../../apps/server/src/core/source-name";
+import { takesFrom, TEST_FILE } from "./gate-source.test";
 
 const listedTest = test.skipIf(!process.env.LIFE_LISTED);
 
 const FROM = /\bfrom\s+"(\.{1,2}\/[^"]+)"/g;
 const SPEC = /\bfrom\s+"([^"]+)"/g;
-const NAMED = /import\s*\{([^}]*)\}\s*from\s*"([^"]+)"/g;
-const SPACE = /\s+/;
 const REMCTL = /"bin",\s*"remctl"/;
 const GOG = /"gog"/;
 const GH = /"gh"/;
@@ -74,7 +73,7 @@ const READS_LITERAL = new RegExp(
 const MODEL_CALL_FILES = [
   "apps/server/src/models/providers/api-routes.ts",
   "apps/server/src/models/providers/claude.ts",
-  "apps/server/src/models/providers/codex.ts",
+  "apps/server/src/models/providers/codex/codex.ts",
   "apps/server/src/models/providers/local-photo.ts",
 ];
 // Files over 800 lines, each at its line count: 8 Nov 2026 debt audit (search.ts reached 1592 lines). Legacy total-line caps only shrink; a file leaves once it reaches 800 lines.
@@ -106,24 +105,19 @@ const texts = () => new Map(codeUnder("apps/server/src"));
 const withScripts = () =>
   new Map([...codeUnder("apps/server/src"), ...codeUnder("scripts")]);
 
-/** The files that import any of `names` (aliased too) from a path ending in `module`. */
+/** The files that can call any of `names` of a path ending in `module` (`takesFrom`). */
 const importers = (names: string[], module: string, among = texts()) =>
-  [...among.keys()].filter((f) =>
-    [...(among.get(f) ?? "").matchAll(NAMED)].some(
-      ([, what = "", path = ""]) =>
-        path.endsWith(`/${module}`) &&
-        what
-          .split(",")
-          .some((w) => names.includes(w.trim().split(SPACE)[0] ?? ""))
-    )
-  );
+  [...among]
+    .filter(([f, text]) => takesFrom(f, text, module, names))
+    .map(([f]) => f);
 const running = (program: RegExp, among = texts()) =>
   [...among.keys()].filter((f) => program.test(among.get(f) ?? ""));
 
 // 2 Nov 2026: the agent boards wrote his Reminders beside `changeTodoItem`, so the minute pass read each of their items back as
 // his new to-do and the board added it again: 147 copies in 85 minutes. One writer: only `changeTodoItem` reaches a backend.
 test("only changeTodoItem writes his to-do list: it alone imports the backend, only the backend imports its implementations, and only they run remctl or gog tasks", () => {
-  expect(importers(["backend", "write"], "backend")).toEqual([
+  // Every other export of it that can write: `todo-list-writers.test.ts`.
+  expect(importers(["backend", "write"], "todo-list/backend")).toEqual([
     "apps/server/src/host/acts/change-todo-item.ts",
   ]);
   expect([
@@ -158,7 +152,7 @@ test("only changeTodoItem writes his to-do list: it alone imports the backend, o
 // Life sends only a card's draft, on his answer to its outgoing option (.claude/rules/acts-and-sends.md): one path, from his answer to the bridge.
 test("only his answer to a decision sends: answerSubmittedRequest alone calls sendDraft, which sends through a source's send path, and only matrixSend, the one Matrix send, is built by the sources", () => {
   expect(importers(["sendDraft"], "draft-send")).toEqual([
-    "apps/server/src/memory/owner-requests/answer-submitted-request.ts",
+    "apps/server/src/memory/needs-owner/answer-submitted-request.ts",
   ]);
   // The entry's one production caller hands it the version his answer named and the card's as shown.
   const entryCallers = [...texts()].filter(
@@ -167,7 +161,7 @@ test("only his answer to a decision sends: answerSubmittedRequest alone calls se
       t.includes("await answerSubmittedRequest(")
   );
   expect(entryCallers.map(([f]) => f)).toEqual([
-    "apps/server/src/memory/owner-requests/answer-owner-request.ts",
+    "apps/server/src/memory/needs-owner/answer-owner-request.ts",
   ]);
   // The version his answer named and the card's as shown, side by side (with the matter's closing steps it read).
   expect(entryCallers[0]?.[1]).toMatch(
@@ -288,14 +282,23 @@ test("only the payments backend imports money, and only money.ts runs the money 
 // both check a next step's context), his answer to a check (`answer-owner-request.ts`) and a start's goal
 // (`change-registered-agent.ts`) record one.
 // Every write to the voice server goes through writeVoiceServer (logged, refused in a copy, VOICE_SERVER_WRITES):
-// a new caller is a new write path and must be named here; the settings gate writes voice's settings.
+// a new caller is a new write path and must be named here; the settings gate writes voice's settings, `call-sound.ts` the Mac's calls.
 test("writeVoiceServer has only its known importers", () => {
   expect(importers(["writeVoiceServer"], "voice-server-call")).toEqual([
+    "apps/server/src/host/processes/call-sound.ts",
     "apps/server/src/host/processes/voice-switches.ts",
     "apps/server/src/host/settings/settings-gate.ts",
-    "apps/server/src/sources/voice-server/voice-server-corrections.ts",
-    "apps/server/src/sources/voice-server/voice-server-push.ts",
-    "apps/server/src/sources/voice-server/voice-server-speakers.ts",
+    "apps/server/src/phone-push/voice-server-push.ts",
+    "apps/server/src/voice-server/teach-owner-voice.ts",
+    "apps/server/src/voice-server/voice-server-corrections.ts",
+    "apps/server/src/voice-server/voice-server-speakers.ts",
+  ]);
+});
+
+// His yes on whose voice is his: setup's helper command alone, refused to an agent (OWNER_WRITES).
+test("confirmOwnerVoice has only the voice command", () => {
+  expect(importers(["confirmOwnerVoice"], "teach-owner-voice")).toEqual([
+    "apps/server/src/host/commands/voice-command.ts",
   ]);
 });
 
@@ -305,8 +308,8 @@ test("forward and recordCorrection have only their known importers", () => {
   ]);
   expect(importers(["recordCorrection"], "record-corrections")).toEqual([
     "apps/server/src/host/matters/correct-matter.ts",
-    "apps/server/src/memory/corrections/delete-from-memory.ts",
-    "apps/server/src/memory/owner-requests/answer-owner-request.ts",
+    "apps/server/src/memory/delete-from-memory.ts",
+    "apps/server/src/memory/needs-owner/answer-owner-request.ts",
   ]);
   expect(importers(["recordHisCorrection"], "correct-matter")).toEqual([
     "apps/server/src/host/commands/memory-command.ts",
@@ -337,9 +340,8 @@ test("his settings have one writer: setSettings is imported by the gate and the 
       .toSorted()
   ).toEqual([
     "apps/server/src/host/backups/backup.ts",
-    "apps/server/src/host/http/tailscale.ts",
+    "apps/server/src/host/bridges/bridges.ts",
     "apps/server/src/host/http/web-address.ts",
-    "apps/server/src/host/messaging/bridges.ts",
     "apps/server/src/host/settings/reporting-consents.ts",
     "apps/server/src/host/settings/settings-gate.ts",
     "apps/server/src/host/setup/setup-reporting.ts",
@@ -355,8 +357,9 @@ test("his settings have one writer: setSettings is imported by the gate and the 
     "apps/server/src/host/http/tools/setting-tools.ts",
     "apps/server/src/host/owner-requests/answer-result.ts",
     "apps/server/src/host/setup/connect-google.ts",
-    "apps/server/src/host/setup/connect-whatsapp.ts",
     "apps/server/src/host/setup/setup-languages.ts",
+    "apps/server/src/host/status/overview-controls.ts",
+    "apps/server/src/host/windows/connect-whatsapp.ts",
   ]);
 });
 
@@ -666,10 +669,16 @@ test("no two of the server's files export a function of the same name", () => {
 
 // askOnce requires reads from readsOf, so each memory call names its inputs.
 test("every model call is made in a known file, and every memory call goes through askOnce with reads made by readsOf", () => {
-  expect(importers(["askOnce"], "llm", withScripts()).toSorted()).toEqual([
+  // A test harness holds the whole module to stub it.
+  expect(
+    importers(["askOnce"], "llm", withScripts())
+      .filter((f) => !TEST_FILE.test(f))
+      .toSorted()
+  ).toEqual([
     "apps/server/src/memory/runs/run.ts",
     "apps/server/src/memory/runs/tally.ts",
     "apps/server/src/models/describer.ts",
+    "scripts/evals/compare-observer-prompts.ts",
     "scripts/evals/prompt-versions.ts",
   ]);
   expect(
@@ -762,12 +771,15 @@ const DAY_WRITERS = [
   "matter-observer-actions",
   "matter-reread",
   "matter-sweep",
+  "owner-step-look",
 ];
 test("case observer-reads-project-entry: no day-time matter writer imports a reader of the night's summaries", () => {
   const all = texts();
   expect(
     DAY_WRITERS.flatMap((w) => {
-      const text = all.get(`apps/server/src/memory/matters/${w}.ts`);
+      const text = all.get(
+        `apps/server/src/memory/${w === "matter-candidates" ? "matters" : "observer"}/${w}.ts`
+      );
       if (text === undefined) {
         return [`${w} is missing`];
       }

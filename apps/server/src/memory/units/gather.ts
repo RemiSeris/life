@@ -3,13 +3,16 @@ import type { Engine } from "../../core/engine";
 import { log } from "../../core/log";
 import type { SourceName } from "../../core/source-name";
 import type { Unit } from "../../records/unit";
-import type { Store } from "../../sources/voice-server/voice-store";
+import type { Store } from "../../voice-server/voice-store";
 import {
+  readCaughtUpStore,
   requireCaughtUp,
   withStore,
-} from "../../sources/voice-server/voice-store";
-import { readConversations } from "../../sources/voice-server/voice-turns";
+} from "../../voice-server/voice-store";
+import type { VoiceConversation } from "../../voice-server/voice-turns";
+import { readConversations } from "../../voice-server/voice-turns";
 import { deletionsNow } from "../corrections/corrections";
+import type { Deletions } from "../corrections/deletions";
 import type { Truth } from "../identity/read-truth";
 import {
   dayStart,
@@ -34,9 +37,11 @@ import {
   SOURCES,
   safely,
 } from "./sources";
+import { readTwinDeletions } from "./twin-deletions";
 import { frozenBuilt, frozenUnits } from "./unit-chapters";
 import { applyRules, sourceUnitsOf } from "./unit-rules";
 import type { Built, Resolve } from "./units";
+import { isFrozen } from "./units";
 import { voiceNames, voiceUnitsOf } from "./voice-units";
 
 /**
@@ -45,6 +50,9 @@ import { voiceNames, voiceUnitsOf } from "./voice-units";
  * (`describeFiles`) only on messages of these days: an older one stays a tag. Today's are described on arrival too.
  */
 export const DAYS = 7;
+/** The instant from which messages' files are read (`DAYS`): an older one is never read on its own. */
+export const filesReadSince = (): Date =>
+  dayStart(lastDays(clock(), DAYS).from);
 
 /**
  * The evidence of a window of local days: every source (the voice server,
@@ -68,6 +76,7 @@ export async function gather(
     voice?: false;
   } = {}
 ) {
+  const at = clock();
   const ranges = windowRanges(window, readZones());
   const since = ranges[0]?.from
     ? new Date(ranges[0].from)
@@ -102,7 +111,7 @@ export async function gather(
       )
     : [];
   // The recent messages' files are described, then every message's shown; only a chat's audio is heard.
-  const recent = dayStart(lastDays(clock(), DAYS).from).toISOString();
+  const recent = filesReadSince().toISOString();
   const readable = read.flatMap(({ events, s }) =>
     events.map((e) => asChatOrNot(e, s.kind === "chat"))
   );
@@ -145,6 +154,8 @@ export async function gather(
     counts[s.name] = events.length;
   }
   return {
+    /** When its reading started: a deletion since may have taken some of its words (`refuseIfDeletedSince`). */
+    at,
     built,
     conversations: voiceConversations,
     engine: options.engine,
@@ -174,23 +185,22 @@ export type Evidence = Awaited<ReturnType<typeof gather>>;
  */
 export async function readSourceEvents(
   ranges: InstantRange[],
-  guard: typeof safely = safely
+  guard: typeof safely = safely,
+  sources = readySources()
 ) {
   const failed: string[] = [];
   const read = await Promise.all(
-    readySources()
-      .filter(hasReader)
-      .map(async (s) => ({
-        events: await guard(
-          s.name,
-          () =>
-            ranges.flatMap(({ from, to }) =>
-              readEventsOf(s, new Date(from ?? 0), new Date(to))
-            ),
-          failed
-        ),
-        s,
-      }))
+    sources.filter(hasReader).map(async (s) => ({
+      events: await guard(
+        s.name,
+        () =>
+          ranges.flatMap(({ from, to }) =>
+            readEventsOf(s, new Date(from ?? 0), new Date(to))
+          ),
+        failed
+      ),
+      s,
+    }))
   );
   return { failed, read };
 }
@@ -207,6 +217,41 @@ export async function hearChatVoiceNotes(window: Window) {
   return heard ?? { read: 0 };
 }
 
+/** These conversations' days as units, under `deletions`; one of `chapters` stays as it is. */
+const builtOf = (
+  store: Store,
+  conversations: VoiceConversation[],
+  chapters: readonly Unit[],
+  deletions: Deletions
+) =>
+  voiceUnitsOf(
+    conversations,
+    new Set(chapters.map((u) => u.key)),
+    deletions,
+    readTwinDeletions(
+      store,
+      conversations.flatMap((c) => c.turns.map((t) => t.jobId)),
+      deletions
+    )
+  );
+
+/** The hash each of these voice units would have, read again under `deletions`; none for one no longer built, or a chapter. */
+export const readVoiceHashes = (
+  units: readonly Unit[],
+  truth: Truth,
+  deletions: Deletions
+): ReadonlyMap<string, string> =>
+  readCaughtUpStore((store) => {
+    const ids = [...new Set(units.map((u) => u.key))];
+    const read = readConversations(store, { ids }, voiceNames(truth));
+    return new Map(
+      builtOf(store, read, units.filter(isFrozen), deletions).map((b) => [
+        b.unit.id,
+        b.unit.hash,
+      ])
+    );
+  });
+
 /**
  * The voice units from `since` on, composed once for both writers (`gather`, `syncVoiceUnits`): the conversations
  * the voice server has that end at or after it, built into conversation-days; `have`, the stored voice units they replace (of a
@@ -214,10 +259,10 @@ export async function hearChatVoiceNotes(window: Window) {
  * among them (`frozenUnits`).
  */
 export async function voiceUnits(store: Store, since: Date, truth: Truth) {
-  const conversations = store.db.transaction(() => {
+  const conversations = store.transaction(() => {
     requireCaughtUp(store);
     return readConversations(store, since, voiceNames(truth));
-  })();
+  });
   const read = new Set(conversations.map((c) => c.id));
   const from = [since.toISOString(), ...conversations.map((c) => c.startedAt)]
     .map(localDate)
@@ -229,11 +274,7 @@ export async function voiceUnits(store: Store, since: Date, truth: Truth) {
   );
   const chapters = frozenUnits(store, have);
   return {
-    built: voiceUnitsOf(
-      conversations,
-      new Set(chapters.map((u) => u.key)),
-      deletionsNow()
-    ),
+    built: builtOf(store, conversations, chapters, deletionsNow()),
     chapters,
     conversations,
     have,

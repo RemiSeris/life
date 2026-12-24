@@ -7,23 +7,33 @@ import StoreKit
 import SwiftUI
 import UIKit
 
-/// Single phone-first update stage shared by Inbox and Settings (`SettingsPath.updates`).
+/// Single phone-first update stage (`SettingsPath.updates`).
 /// Reuses existing navigation stack (zero modals/banners), remains reachable even when MCP reads fail,
 /// and guides single-device, two-device, live progress, restart/disconnect, and truthful recovery states.
 struct UpdatesPage: View {
     @Environment(LifeStore.self) private var life
+    @Environment(HostUpdates.self) private var updates
     @Environment(\.openURL) private var openURL
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expandedNotes = false
     @State private var distributionChannel: DistributionChannel = .unknown
 
-    private enum DistributionChannel {
+    /// Where this app came from, only as StoreKit verified it.
+    enum DistributionChannel {
         case appStore
         case testFlight
         case unknown
+
+        static func read() async -> Self {
+            do {
+                guard case .verified(let app) = try await AppTransaction.shared else { return .unknown }
+                return app.environment == .sandbox ? .testFlight : .appStore
+            } catch {
+                return .unknown
+            }
+        }
     }
 
-    private var updates: HostUpdates { life.hostUpdates }
     private var device: String { updates.deviceLabel }
     private var isPhoneOffline: Bool { !life.hasPath }
     private var installedBuild: String? {
@@ -97,7 +107,7 @@ struct UpdatesPage: View {
         }
         .task(id: life.pairedLife) { await followWhileOpen() }
         .task {
-            await detectDistributionChannel()
+            distributionChannel = await DistributionChannel.read()
         }
         .onChange(of: headline) { _, next in
             UIAccessibility.post(notification: .announcement, argument: next)
@@ -112,17 +122,10 @@ struct UpdatesPage: View {
         }
     }
 
-    private func detectDistributionChannel() async {
-        guard let result = try? await AppTransaction.shared else { return }
-        if case .verified(let tx) = result {
-            distributionChannel = (tx.environment == .sandbox) ? .testFlight : .appStore
-        }
-    }
-
     private var stepEyebrow: String? {
         if updates.isTwoDeviceStepTwo { return "Step 2 of 2" }
         switch updates.coordination {
-        case .computerFirst(thenPhone: true, _), .phoneFirst:
+        case .computerFirst, .phoneFirst:
             return "Step 1 of 2"
         default:
             return nil
@@ -149,9 +152,9 @@ struct UpdatesPage: View {
             case .waiting:
                 return "Waiting for Life to reconnect…"
             case .takingLonger:
-                return "This is taking a little longer"
+                return "This is taking longer than usual"
             case .prolongedSilence:
-                return "We haven’t heard from your \(device) yet"
+                return "Your \(device) isn’t answering"
             case .connected:
                 break
             }
@@ -160,16 +163,16 @@ struct UpdatesPage: View {
             case .downloading: return "Downloading Life…"
             case .waiting:
                 if updates.isWaitingForClickOnMac { return "Finish on your computer" }
-                return updates.status?.stage == "preparing" ? "Getting ready…" : "Finishing up…"
+                return updates.status?.stage == "preparing" ? "Preparing the update…" : "Waiting to restart…"
             case .installing: return "Installing Life…"
             case .checking:
                 switch updates.lastKnownStage {
-                case "preparing": return "Getting ready…"
-                case "backingUp": return "Making a safety copy…"
+                case "preparing": return "Preparing the update…"
+                case "backingUp": return "Backing up your data…"
                 case "restarting": return "Restarting Life…"
                 case "migrating": return "Updating your data…"
-                case "verifying": return "Checking everything…"
-                default: return "Checking everything…"
+                case "verifying": return "Checking the update…"
+                default: return "Checking the update…"
                 }
             default:
                 return "Updating Life…"
@@ -185,8 +188,7 @@ struct UpdatesPage: View {
                 if status.reason == "download" { return "The download stopped" }
                 return "The update couldn’t finish"
             case .manual:
-                if status.dataState == "backupVerified" { return "The update paused" }
-                return "Life paused to protect your data"
+                return "The update stopped"
             default:
                 break
             }
@@ -204,18 +206,16 @@ struct UpdatesPage: View {
 
         switch updates.coordination {
         case .phoneFirst:
-            return updates.phone?.advice == .updatePhone
-                ? "Update this iPhone to reconnect Life"
-                : "First, update this iPhone"
+            return "Update this iPhone to reconnect Life"
         case .phoneOnly:
             return updates.phone?.advice == .updatePhone
                 ? "Update this iPhone to reconnect Life"
                 : "Update Life on this iPhone"
-        case .computerFirst(thenPhone: true, _):
+        case .computerFirst:
             return updates.phone?.advice == .updateComputer
                 ? "Update your \(device) to reconnect Life"
                 : "First, update your \(device)"
-        case .computerFirst(thenPhone: false, _), .computerOnly:
+        case .computerOnly:
             if updates.phone?.advice == .updateComputer {
                 return "Update your \(device) to reconnect Life"
             }
@@ -224,7 +224,7 @@ struct UpdatesPage: View {
         case .checking:
             return "Checking which update you need…"
         case .upToDate:
-            if updates.manualCheckState == .unconfirmed { return "Couldn’t confirm right now" }
+            if updates.manualCheckState == .unconfirmed { return "Couldn’t check for updates" }
             return updates.isConfirmedUpToDate ? "Life is up to date" : "Updates on your \(device)"
         }
     }
@@ -243,32 +243,34 @@ struct UpdatesPage: View {
         if updates.isInProgress {
             switch disconnect {
             case .phoneOffline:
-                return "We’ll check again when your iPhone reconnects."
+                return "Life will check again when your iPhone is back online."
             case .expectedRestart:
-                return "A short break in the connection is expected."
+                return "Your iPhone will lose contact with your \(device) for a moment."
             case .waiting(let seconds):
                 return "Your \(device) is restarting (\(seconds)s)."
             case .takingLonger:
                 return "The update may still be running on your \(device)."
             case .prolongedSilence:
-                return "We can’t reach your \(device) right now. The update may still be running."
+                return "The update may still be running. Check that your \(device) is on and online."
             case .connected:
                 break
             }
             switch updates.status?.phase {
             case .downloading: return "You can leave this screen. Life will keep updating on your \(device)."
             case .waiting:
-                if updates.isWaitingForClickOnMac { return "Life is downloaded. Choose Install and Relaunch to continue." }
+                if updates.isWaitingForClickOnMac {
+                    return "Life is downloaded. Choose Install and Relaunch to continue."
+                }
                 return "Life is finishing its current work before restarting."
             case .installing: return "Your \(device) will reconnect when Life restarts."
             case .checking:
                 switch updates.lastKnownStage {
                 case "preparing": return "Checking that your \(device) has everything it needs."
-                case "backingUp": return "Life is saving a copy of your data before updating it."
-                case "restarting": return "A short break in the connection is expected."
-                case "migrating": return "Your safety copy is ready. This may take a little longer."
-                case "verifying": return "Life is back. We’re making sure everything works."
-                default: return "Life is back. We’re making sure everything works."
+                case "backingUp": return "Your data is copied first, in case the update fails."
+                case "restarting": return "Your iPhone will lose contact with your \(device) for a moment."
+                case "migrating": return "Your data is backed up. This step can take longer."
+                case "verifying": return "Life has restarted and is checking that it works."
+                default: return "Life has restarted and is checking that it works."
                 }
             default:
                 return "You can leave this screen. Life will keep updating on your \(device)."
@@ -287,9 +289,11 @@ struct UpdatesPage: View {
             }
             switch status.dataState {
             case "restored", "untouched", "verified":
-                return "Your data is safe. Your \(device) is running Life \(status.current). You can try again there."
+                let canRetryHere = status.supports("retry") && status.recoveryOffer != nil
+                return "Your data is safe. Your \(device) is running Life \(status.current). "
+                    + (canRetryHere ? "You can try again." : "You can try again on your \(device).")
             case "backupVerified":
-                return "Your safety copy is ready."
+                return "Your data is backed up."
             default:
                 return "Open Life on your \(device) to check what happened and continue."
             }
@@ -315,11 +319,9 @@ struct UpdatesPage: View {
         switch updates.coordination {
         case .phoneFirst, .phoneOnly:
             return phoneStoreInstruction
-        case .computerFirst(thenPhone: true, reconnectNote: true):
-            return "First, update your \(device). Then update this iPhone to reconnect."
-        case .computerFirst(thenPhone: true, reconnectNote: false):
-            return "Life will restart briefly on your \(device), then we’ll update this iPhone."
-        case .computerFirst(thenPhone: false, _), .computerOnly:
+        case .computerFirst:
+            return "Life will restart on your \(device). Then you update this iPhone."
+        case .computerOnly:
             if updates.isAcceptedOnComputerOnly {
                 return "Install this one from your \(device). You can follow it here."
             }
@@ -331,7 +333,7 @@ struct UpdatesPage: View {
                 return "Life on your \(device) didn’t finish checking yet. Try again in a moment."
             }
             if updates.isConfirmedUpToDate {
-                return "Your iPhone and \(device) work together."
+                return "Your iPhone and \(device) have versions that work together."
             }
             return "Check for updates in Life on your \(device)."
         }
@@ -374,7 +376,7 @@ struct UpdatesPage: View {
         switch step {
         case .download: "Download"
         case .install: "Install and restart"
-        case .data: "Safety copy and data update"
+        case .data: "Backup and data update"
         case .check: "Final check"
         }
     }

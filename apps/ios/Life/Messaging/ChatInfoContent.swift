@@ -86,7 +86,7 @@ struct ChatInfoContent: View {
         .motion(Motion.standard, value: marks)
         .motion(Motion.standard, value: person)
         .motion(Motion.standard, value: failure)
-        .sensoryFeedback(.selection, trigger: marks)
+        .haptic(.selection, trigger: marks)
     }
 
     private var identity: some View {
@@ -94,7 +94,7 @@ struct ChatInfoContent: View {
             if faces.count > 1 {
                 StackedFaces(faces: faces, size: Metrics.Chat.rowFace, more: more)
             } else {
-                Face(name: faces.first?.name ?? name, pictureID: faces.first?.pictureID, size: Metrics.profileFace)
+                (faces.first ?? ChatFace(name: name, kind: nil)).drawn(size: Metrics.profileFace)
             }
             Text(name).font(.profileName).foregroundStyle(Palette.fg).multilineTextAlignment(.center)
                 .padding(.top, Metrics.Spacing.xs)

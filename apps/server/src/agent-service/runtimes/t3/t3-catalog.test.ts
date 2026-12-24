@@ -11,9 +11,11 @@ import {
   withReasoningOf,
 } from "../../../agent-service-reads/agent-choices";
 import { clock } from "../../../core/clock";
+import { memoryCodexHome } from "../../../core/codex-login";
 import type { SelectionOption } from "../../../core/model-selection";
 import { ModelSelection } from "../../../core/model-selection";
 import {
+  planUsagesOf,
   agentChoicesOf,
   readT3Catalog,
   readT3Refusal,
@@ -59,10 +61,10 @@ const provider = {
   ],
   status: "ready",
 };
-/** The settings Life writes for T3: the send guard as tool hooks, his own hooks and plugins off, web search off on reads threads. */
+/** The settings Life writes for T3: the send guard as tool hooks, his own provider setup off, web search off on reads threads. */
 const lifeSettings = {
   hostedWebSearchOffThreads: ["life-reads-"],
-  personalHooksAndPlugins: false,
+  personalConfig: false,
   toolHooks: [{ argv: ["guard"], event: "preToolUse" }],
 };
 const config = {
@@ -108,10 +110,7 @@ test("the catalog lists only instances T3 refuses nothing (t3RefusalOf): a missi
         Promise.resolve({ providers: lacking, settings: lifeSettings }),
     })
   ).toEqual([]);
-  for (const settings of [
-    {},
-    { ...lifeSettings, personalHooksAndPlugins: true },
-  ]) {
+  for (const settings of [{}, { ...lifeSettings, personalConfig: true }]) {
     expect(
       await readT3Catalog({
         config: () => Promise.resolve({ ...config, settings }),
@@ -373,7 +372,7 @@ test("signed-out accounts point to Life’s account menu without exposing raw pr
 test("a driver short of any host hook refuses, naming each it lacks", async () => {
   const { hostHooks: _, ...bare } = provider;
   expect(await refusalOf([bare])).toBe(
-    "its unfamiliar driver lacks the send guard's tool hooks, host instructions, keeping his own hooks and plugins out"
+    "its unfamiliar driver lacks the send guard's tool hooks, host instructions, keeping his own provider setup out"
   );
   expect(
     await refusalOf([
@@ -382,7 +381,44 @@ test("a driver short of any host hook refuses, naming each it lacks", async () =
         hostHooks: { hostInstructions: true, toolHooks: true },
       },
     ])
-  ).toBe("its unfamiliar driver lacks keeping his own hooks and plugins out");
+  ).toBe("its unfamiliar driver lacks keeping his own provider setup out");
+});
+
+test("a Codex account T3's settings take off Life's Codex home is refused, saying why", async () => {
+  const codex = { ...provider, driver: "codex" };
+  const refusalFor = (entry: unknown) =>
+    refusalOf([codex], {
+      ...lifeSettings,
+      providerInstances: { studio_one: entry },
+    });
+  const why =
+    "its codex driver lacks Life's own Codex home (this account names a home of its own, or is set up as managed)";
+  for (const entry of [
+    { config: { homePath: "~/.codex" } },
+    { config: { setupMode: "managed" } },
+    { environment: [{ name: "CODEX_HOME", value: "/made-up/home" }] },
+    { environment: [{ name: "Codex_Home", value: "" }] },
+    { environment: [{ name: "CODEX_HOME", sensitive: true }] },
+    { config: "unreadable" },
+  ]) {
+    expect(await refusalFor(entry)).toBe(why);
+  }
+  for (const entry of [
+    undefined,
+    { driver: "codex" },
+    { config: { homePath: " ", shadowHomePath: "/made-up/account" } },
+    { config: { homePath: memoryCodexHome } },
+    { environment: [{ name: "CODEX_HOME", value: memoryCodexHome }] },
+  ]) {
+    expect(await refusalFor(entry)).toBeUndefined();
+  }
+  // Another driver's `homePath` is its own.
+  expect(
+    await refusalOf([provider], {
+      ...lifeSettings,
+      providerInstances: { studio_one: { config: { homePath: "/elsewhere" } } },
+    })
+  ).toBeUndefined();
 });
 
 test("T3 on its defaults (it rejected Life's settings) runs no agent, whatever its drivers report", async () => {
@@ -392,11 +428,9 @@ test("T3 on its defaults (it rejected Life's settings) runs no agent, whatever i
   expect(
     await refusalOf([provider], {
       ...lifeSettings,
-      personalHooksAndPlugins: true,
+      personalConfig: true,
     })
-  ).toBe(
-    "T3 lets his own hooks and plugins run (it didn't take Life's settings)"
-  );
+  ).toBe("T3 loads his own provider setup (it didn't take Life's settings)");
   expect(
     await refusalOf([provider], {
       ...lifeSettings,
@@ -418,6 +452,11 @@ test("setup subscription requires the primary signed-in account and one declared
     ["claudeAgent", "claude_max_20x_subscription"],
     ["claudeAgent", "claude_pro_subscription"],
     ["claudeAgent", "claude_max_subscription"],
+    // Regression case (#4632): T3 passes on a plan name Life had not listed.
+    ["claudeAgent", "Claude Ultra"],
+    ["claudeAgent", "Claude Pro"],
+    ["claudeAgent", "Claude Max"],
+    ["claudeAgent", "a plan named tomorrow"],
   ] as const) {
     const account = {
       ...provider,
@@ -457,6 +496,42 @@ test("setup subscription requires the primary signed-in account and one declared
       ],
     ])
       await expect(check(...accounts)).rejects.toThrow(SelectionRefused);
+  }
+});
+
+test("a Claude account that is not a personal paid plan never runs setup's pick", async () => {
+  // Vertex, Foundry and gateways come without a type.
+  for (const type of [
+    undefined,
+    "",
+    "apiKey",
+    "Claude API",
+    "bedrock",
+    "customEndpoint",
+    "free",
+    "team",
+    "enterprise",
+    "Claude Free",
+    "Claude Team",
+    "Claude Enterprise",
+    "claude_team_subscription",
+    "team_premium",
+  ]) {
+    const account = {
+      ...provider,
+      auth: { status: "authenticated", type },
+      driver: "claudeAgent",
+      instanceId: "claudeAgent",
+    };
+    await expect(
+      requireT3Selection(
+        {
+          config: () => Promise.resolve({ ...config, providers: [account] }),
+        },
+        { instanceId: "claudeAgent", setupProvider: "claudeAgent" }
+      ),
+      String(type)
+    ).rejects.toThrow("Claude Pro or Max");
   }
 });
 
@@ -546,4 +621,77 @@ test("a removed OpenRouter default cannot silently become the first Pi model", a
   expect(catalog[0]?.models.map((m) => [m.slug, m.isDefault])).toEqual([
     [flash, false],
   ]);
+});
+
+test("each signed-in account's plan usage is its own row, with no email, token or fingerprint, and unknown shapes left out", () => {
+  const usageLimits = {
+    checkedAt: "2026-12-22T08:00:00.000Z",
+    credentialFingerprint: "fingerprint-one",
+    externalUsage: { label: "Elsewhere", url: "https://example.test/usage" },
+    resetCredits: { availableCount: 1, nextCreditId: "credit_1" },
+    unavailable: { message: "token sk-made-up", reason: "probeFailed" },
+    windows: [
+      {
+        id: "five_hour",
+        kind: "session",
+        label: "5 hours",
+        resetsAt: "2026-12-22T12:00:00.000Z",
+        usedPercent: 40,
+      },
+      { id: "new", kind: "hourly", label: "New kind", usedPercent: 1 },
+      { id: "odd", kind: "other", label: "a@example.test", usedPercent: 1 },
+    ],
+  };
+  const usages = planUsagesOf({
+    ...config,
+    providers: [
+      {
+        ...provider,
+        auth: { email: "one@example.test", status: "authenticated" },
+        displayName: "one@example.test",
+        usageLimits,
+      },
+      {
+        ...provider,
+        instanceId: "studio_two",
+        status: "warning",
+        usageLimits: { ...usageLimits, resetCredits: undefined, windows: [] },
+      },
+      {
+        ...provider,
+        auth: { status: "unauthenticated" },
+        instanceId: "signed_out",
+        usageLimits,
+      },
+      { ...provider, instanceId: "unread" },
+      { ...provider, instanceId: "odd", usageLimits: "a shape unknown" },
+    ],
+  });
+  expect(usages).toEqual([
+    {
+      checkedAt: "2026-12-22T08:00:00.000Z",
+      driver: "unfamiliar",
+      instanceId: "studio_one",
+      savedResets: { count: 1, nextCreditId: "credit_1" },
+      unavailable: "probeFailed",
+      windows: [
+        {
+          id: "five_hour",
+          kind: "session",
+          label: "5 hours",
+          resetsAt: "2026-12-22T12:00:00.000Z",
+          usedPercent: 40,
+        },
+      ],
+    },
+    {
+      checkedAt: "2026-12-22T08:00:00.000Z",
+      driver: "unfamiliar",
+      instanceId: "studio_two",
+      label: "Studio",
+      unavailable: "probeFailed",
+      windows: [],
+    },
+  ]);
+  expect(JSON.stringify(usages)).not.toMatch(/@|fingerprint|sk-|https:/);
 });

@@ -6,6 +6,7 @@
 // (the send's answer, reconcile) is job-results.ts's.
 
 import { clock } from "@life/server/src/core/clock";
+import { WAKE_TOLERANCE_MS } from "@life/server/src/core/quiet";
 import type { Db } from "@voice/db";
 import type {
   ParsedTranscript,
@@ -14,8 +15,6 @@ import type {
 import type { SQLiteUpdateSetSource } from "drizzle-orm/sqlite-core";
 
 import { cut } from "../cut/index";
-import type { MacSocket } from "../mac/index";
-import { macSocket } from "../mac/index";
 import { singleFlight } from "../shared/index";
 import type {
   AudioStore,
@@ -28,6 +27,7 @@ import {
   claimDueJobs,
   claimForSpeech,
   coversWake,
+  HEY_LIFE_LONGEST_LISTENING_MS,
   heldBack,
   inTransaction,
   logChange,
@@ -41,7 +41,12 @@ import {
   touchesQuiet,
   withdrawJob,
 } from "../store/index";
-import type { TranscriptionConfig } from "./config";
+import type { MaiUse, TranscriptionConfig } from "./config";
+import {
+  effectiveTranscriber,
+  maiDisallowed,
+  wakeClipDisallowed,
+} from "./config";
 import { hearRouted, WAKE_CLIP_TIMEOUT_MS } from "./hear-routed";
 import type { OnCompleted } from "./job-results";
 import {
@@ -57,31 +62,31 @@ import {
   retryMsOf,
   WAKE_RETRY_MS,
 } from "./job-sends";
-import { parseTranscript, submit } from "./mai";
+import { submit } from "./mai";
 import { priceAdmission } from "./mai-pricing";
 import type { Priority } from "./mai-slots";
 import { maiSlots } from "./mai-slots";
+import { parseTranscript } from "./provider-transcript";
 import type { Route } from "./route-turns";
 import { routeIn, transcriptOf } from "./route-turns";
-import type { MaiUse } from "./speech-service";
-import {
-  effectiveTranscriber,
-  maiDisallowed,
-  remoteDictationDisallowed,
-  speechServiceSet,
-  transcribeBlock,
-  wakeClipDisallowed,
-} from "./speech-service";
+import { isSpeechServiceTranscribing, transcribeBlock } from "./speech-service";
 import { wakeClipOf } from "./transcript";
 
 // A block heard at the speech service stops waiting for a MAI slot this long before its cut-off, so reconcile
 // never takes a live wait for a send cut off.
 const SLOT_WAIT_MARGIN_MS = 60 * 1000;
 
-// How far a speech end's wake `start` may sit from the held mark's: the phone posts the same instant, to the millisecond.
-const WAKE_MATCH_MS = 500;
-// The longest one ask listens past its wake's end (the phone's `HeyLifeState.longestListening`): no speech end after.
-const ASK_LISTENS_MS = 120_000;
+// The most wakes held at once, the newest kept: as many as the phone keeps asks (`HeyLifeAsks.kept`).
+const WAKES_KEPT = 8;
+
+// A wake the phone marked, held in memory until its ask listens no more and its job is done.
+interface HeldWake extends WakeMark {
+  // The phone's ask it opened or joined, and when that ask's first wake began: the ask listens from there.
+  ask?: string;
+  askStart: number;
+  // Its job, once completed. Kept for his speech going on after it: his continuation's block closes at his next speech end.
+  jobId?: string;
+}
 
 // Who transcribes the next blocks: MAI whole ONLY on explicit `mai` mode; otherwise the local
 // speech service (which never falls back to whole cloud when missing or failing).
@@ -114,23 +119,6 @@ const paidSendOf =
       post
     );
 
-const paidComposerSendOf =
-  (config: TranscriptionConfig, slots: Slots) =>
-  async <T>(
-    key: string,
-    until: {
-      signal?: AbortSignal;
-      waitMs: number;
-    },
-    post: () => Promise<T>
-  ): Promise<T | { unsent: string }> =>
-    await slots.send(
-      key,
-      { ...until, priority: "interactive" },
-      () => remoteDictationDisallowed(config),
-      post
-    );
-
 // What each step of the worker works with.
 interface Worker {
   audio: AudioStore;
@@ -139,17 +127,19 @@ interface Worker {
   // The block covering the wake heard locally, before its MAI send: the transcript its local words alone draw.
   wakeHeard: (job: Job, predicted: ParsedTranscript) => void;
   db: Db;
-  mark: () => WakeMark | undefined;
+  // The marked wakes whose job has not completed, oldest first.
+  marks: () => HeldWake[];
   // A job goes to transcription: when it holds the marked wake, the phone's ask moves on to transcribing.
   sending: (job: Job) => void;
-  paidComposerSend: ReturnType<typeof paidComposerSendOf>;
   paidSend: ReturnType<typeof paidSendOf>;
   // Runs the worker again in `ms`, for a requeue due before the next poke would come.
   pokeIn: (ms: number) => void;
   slots: Slots;
-  // Its vouched mark: the live socket's view first, else the stored row.
-  vouched: () => Date;
 }
+
+// The marked wake a job holds: the first, when he said it again in one request.
+const wakeOf = (w: Worker, job: Job) =>
+  w.marks().find((mark) => coversWake(job, mark));
 
 // How long a job may wait for its slot: a block heard at the speech service, what is left of its
 // time since its claim (reconcile never takes a live wait for a send cut off); a queued job picked
@@ -173,7 +163,7 @@ function dispatch(
   job: Job,
   set: SQLiteUpdateSetSource<typeof jobs>
 ) {
-  const held = heldBack(w.db, job, w.vouched);
+  const held = heldBack(w.db, job);
   if (held) {
     return held;
   }
@@ -196,7 +186,7 @@ function dispatch(
 // Queued jobs due to go, as many as there is room for, oldest first. The speech service takes one block at a time
 // and no MAI slot: it is claimed here, `requestSentAt` its claim, so a send cut off by a restart is known
 // (reconcile). One for whole MAI stays queued until its audio is read and it holds its slot (`toMai`). Each is still
-// queued, ends where the Mac vouches and has no quiet range touching it: the cutter checks the same before a job
+// queued and has no quiet range touching it: the cutter checks the same before a job
 // exists, on purpose: there a late range withdraws one fragment; here it withdraws the whole job, which a range
 // coming after its block closed (the phone's playback) still needs. `wakeOnly`: the wake's own slot takes nothing else.
 function claim(
@@ -211,20 +201,15 @@ function claim(
     return { picked: [], quiet: [], transcriber };
   }
   return inTransaction(w.db, (tx) => {
-    const due = claimDueJobs(
-      tx,
-      at,
-      w.vouched(),
-      room + inFlightIds.size,
-      w.mark()
-    )
+    const due = claimDueJobs(tx, at, room + inFlightIds.size, w.marks())
       .filter(
         (job) =>
-          !inFlightIds.has(job.id) && (!wakeOnly || coversWake(job, w.mark()))
+          !inFlightIds.has(job.id) &&
+          (!wakeOnly || wakeOf(w, job) !== undefined)
       )
       .slice(0, room);
     const quiet = due
-      .filter((job) => !!job.map && touchesQuiet(tx, job.map))
+      .filter((job) => !!job.map && touchesQuiet(tx, job.map, job.sourceId))
       .map((job) => job.id);
     const go = due.filter((j) => !quiet.includes(j.id));
     if (transcriber === "mai" || go.length === 0) {
@@ -263,7 +248,7 @@ async function send(
   // Checked again once read: a quiet range that came meanwhile keeps it from the speech service
   // too, and a switched transcriber sends it the new way (a queued job is left for the next claim).
   const why =
-    heldBack(w.db, job, w.vouched) ??
+    heldBack(w.db, job) ??
     (transcriberNow(w.config) === transcriber
       ? null
       : "the transcriber changed");
@@ -322,7 +307,7 @@ async function toMai(
 async function submitWhole(w: Worker, job: Job, bytes: Uint8Array) {
   const started = performance.now();
   const outcome = await submit(w.config, job, new Blob([bytes.slice()]), () =>
-    heldBack(w.db, job, w.vouched)
+    heldBack(w.db, job)
   );
   record(w.db, `mai.${outcome.kind}`, {
     job: job.id,
@@ -338,7 +323,7 @@ async function submitWhole(w: Worker, job: Job, bytes: Uint8Array) {
 const wakeRetryOf = (
   w: Worker,
   job: Job,
-  isWake = coversWake(job, w.mark())
+  isWake = wakeOf(w, job) !== undefined
 ) => {
   const retryMs = retryMsOf(job, isWake);
   if (retryMs === WAKE_RETRY_MS) {
@@ -389,11 +374,9 @@ async function hear(w: Worker, job: Job, bytes: Uint8Array, isWake: boolean) {
     );
   }
   // The marked job's wake clip goes with them only on his Hey Life choice `mai`, granted (`wakeClipDisallowed`).
-  const held = w.mark();
+  const held = wakeOf(w, job);
   const range =
-    held && coversWake(job, held) && wakeClipDisallowed(config) === null
-      ? wakeClipOf(job, held)
-      : null;
+    held && wakeClipDisallowed(config) === null ? wakeClipOf(job, held) : null;
   const clip = range
     ? { ...range, language: null, scores: null, speaker: "wake" }
     : undefined;
@@ -409,7 +392,7 @@ async function hear(w: Worker, job: Job, bytes: Uint8Array, isWake: boolean) {
     route.routed,
     {
       clip,
-      heldBack: () => heldBack(db, job, w.vouched),
+      heldBack: () => heldBack(db, job),
       keyterms: job.settings.keyterms,
       ref: { job: job.id },
       // A send that may be billed leaves, only while it is still this send: from here it is never
@@ -492,7 +475,8 @@ async function drainPool(
       if (speechInFlight === 0) {
         return { room: 1, wakeOnly: false };
       }
-      const wakeRoom = speechInFlight === 1 && !wakeInFlight && !!w.mark();
+      const wakeRoom =
+        speechInFlight === 1 && !wakeInFlight && w.marks().length > 0;
       return { room: wakeRoom ? 1 : 0, wakeOnly: true };
     }
     return {
@@ -513,7 +497,7 @@ async function drainPool(
   const launchJob = (job: Job, transcriber: "mai" | "speech") => {
     inFlightIds.add(job.id);
     w.sending(job);
-    const isWake = transcriber === "speech" && coversWake(job, w.mark());
+    const isWake = transcriber === "speech" && wakeOf(w, job) !== undefined;
     if (transcriber === "speech") {
       speechInFlight += 1;
       wakeInFlight ||= isWake;
@@ -572,7 +556,7 @@ async function drainPool(
 // attempt is due, oldest first, each read from the audio store: to MAI while it has a slot
 // (mai-slots.ts, shared with every other MAI send), or to the speech service one at a time (and the
 // block covering a greeting beside it, `drainPool`). A
-// stored fragment, the phone's timeline, a freed MAI slot, each state the Mac sends, the switch
+// stored fragment, the phone's timeline, a freed MAI slot, the switch
 // turned back on, the 5-minute tick and the time the next block may close start it (`poke`); a call
 // while it runs makes it go round once more. Nothing is sent while transcription is switched off.
 // ponytail: one in-process worker per db (a test stops the last, `stop`): a claim is one synchronous transaction.
@@ -580,8 +564,6 @@ export function jobWorker(
   db: Db,
   config: TranscriptionConfig,
   audio: AudioStore,
-  // Its vouched mark: the live socket's view first, else the stored row.
-  mac: Pick<MacSocket, "vouchedThrough"> = macSocket(db),
   now = () => clock().getTime()
 ) {
   const reconcileCursor: {
@@ -590,11 +572,8 @@ export function jobWorker(
   let wake: ReturnType<typeof setTimeout> | undefined;
   // A wake job's quick retries (`pokeIn`), cleared at `stop`.
   const retries = new Set<ReturnType<typeof setTimeout>>();
-  // One live Pendant. Losing this hint on restart or to a later wake leaves the normal transcript path.
-  let mark: WakeMark | undefined;
-  // The marked wake whose job completed, kept for his speech going on after it (`markSpeechEnd`): its continuation's
-  // block closes at his next speech end too. Replaced by the next wake's.
-  let heard: WakeMark | undefined;
+  // Oldest first. Losing these hints on restart leaves the normal transcript path.
+  let held: HeldWake[] = [];
   // Set once by services.ts, like `onCompleted`: the Hey Life Live Activity's transcribing push.
   let onWakeSending: (mark: WakeMark) => void = () => undefined;
   // Set once by services.ts: the wake job's local words, before MAI hears it (its voices start now).
@@ -612,31 +591,34 @@ export function jobWorker(
   const w: Worker = {
     audio,
     completed: (job) => {
-      const held = w.mark();
-      const isWake = coversWake(job, held);
-      if (held && isWake) {
-        mark = undefined;
-        heard = held;
-        recordJobWake(db, job.id, { end: held.end, start: held.start });
+      const wake = wakeOf(w, job);
+      if (wake) {
+        held = held.map((m) =>
+          coversWake(job, m) ? { ...m, jobId: job.id } : m
+        );
+        // One block may hold two wakes of his ask: a request closed after either is closed.
+        const { closed, speechEnd } =
+          held.find((m) => m.jobId === job.id && m.closed === true) ?? wake;
+        const { end, start } = wake;
+        recordJobWake(db, job.id, { closed, end, speechEnd, start });
         // A future MAI send of the wake clip routes exactly this range (route-turns.ts `maiRanges`),
         // nothing else of the block. `start` is also the block's seconds left out before the greeting.
-        const clip = wakeClipOf(job, held);
+        const clip = wakeClipOf(job, wake);
         if (clip) {
           record(db, "wake.clip", { job: job.id, ...clip });
         }
       }
-      return onCompleted(job, isWake);
+      return onCompleted(job, wake !== undefined);
     },
     config,
     db,
     wakeHeard: (job, predicted) => onWakeHeard(job, predicted),
-    mark: () => (switches().heyLife ? mark : undefined),
-    paidComposerSend: paidComposerSendOf(config, slots),
+    marks: () =>
+      switches().heyLife ? held.filter((m) => m.jobId === undefined) : [],
     paidSend: paidSendOf(config, slots),
     sending: (job) => {
-      const held = w.mark();
-      if (held && coversWake(job, held)) {
-        onWakeSending(held);
+      for (const mark of w.marks().filter((m) => coversWake(job, m))) {
+        onWakeSending(mark);
       }
     },
     pokeIn: (ms) => {
@@ -648,7 +630,6 @@ export function jobWorker(
       retries.add(at);
     },
     slots,
-    vouched: () => mac.vouchedThrough(),
   };
 
   let stopped = false;
@@ -658,7 +639,7 @@ export function jobWorker(
     }
     return transcriberNow(config) === "mai"
       ? maiDisallowed(config, "mai") === null
-      : speechServiceSet(config);
+      : isSpeechServiceTranscribing(config);
   };
 
   // Release legacy unsent credit-wait jobs only when cloud operation is explicitly authorized.
@@ -695,10 +676,9 @@ export function jobWorker(
         : await cut(
             db,
             audio,
-            w.vouched,
             now(),
             priceAdmission,
-            w.mark() ?? (switches().heyLife ? heard : undefined)
+            switches().heyLife ? held : []
           );
       clearTimeout(wake);
       if (at !== null) {
@@ -719,11 +699,11 @@ export function jobWorker(
       () => (needsCut ? closeDue() : undefined),
       cutRequested
     );
-    settlePendingPresses(db, w.vouched(), new Date(now()));
+    settlePendingPresses(db, new Date(now()));
   });
   // `work` for a caller that doesn't wait; a failure is logged.
   const poke = () => {
-    if (w.mark() ?? heard) {
+    if (held.length > 0) {
       needsCut = true;
       onCutRequest();
     }
@@ -731,31 +711,60 @@ export function jobWorker(
   };
 
   return {
-    markWake(next: WakeMark) {
+    // A wake of ask `ask` (the phone's, when it names one). Posted again, it replaces itself.
+    markWake({ ask, ...next }: WakeMark & { ask?: string }) {
       if (!switches().heyLife || stopped) {
         return false;
       }
-      mark = next;
-      heard = undefined;
+      const askStart =
+        held.find((m) => ask !== undefined && m.ask === ask)?.askStart ??
+        next.start;
+      held = [
+        ...held.filter(
+          (m) =>
+            !(
+              m.sourceId === next.sourceId &&
+              Math.abs(m.start - next.start) <= WAKE_TOLERANCE_MS
+            ) &&
+            !(
+              m.jobId !== undefined &&
+              now() - m.askStart > HEY_LIFE_LONGEST_LISTENING_MS
+            )
+        ),
+        { ...next, ask, askStart },
+      ].slice(-WAKES_KEPT);
       return true;
     },
-    // His speech after the wake held (`start`, within the wake's own tolerance), or after the one whose job completed
-    // (he spoke on: a continuation), ended at `at`, within the longest an ask listens: the cut closes there.
-    markSpeechEnd(sourceId: string, start: number, at: number) {
-      const isIt = (m: WakeMark | undefined): m is WakeMark =>
-        m?.sourceId === sourceId &&
-        Math.abs(m.start - start) <= WAKE_MATCH_MS &&
-        at >= m.start &&
-        at - m.end <= ASK_LISTENS_MS;
+    // His speech after a held wake (the nearest to `start`, within the wake's own tolerance), its job done or not (he
+    // spoke on: a continuation), ended at `at`, within the longest its ask listens: the cut closes there. `closed` ends
+    // his request for good: no later end reopens it. A done job's wake says so too, for the feed.
+    markSpeechEnd(
+      sourceId: string,
+      start: number,
+      at: number,
+      { closed = false }: { closed?: boolean } = {}
+    ) {
       if (!switches().heyLife || stopped) {
         return false;
       }
-      if (isIt(mark)) {
-        mark = { ...mark, speechEnd: at };
-      } else if (isIt(heard)) {
-        heard = { ...heard, speechEnd: at };
-      } else {
+      const [wake] = held
+        .filter(
+          (m) =>
+            m.sourceId === sourceId &&
+            Math.abs(m.start - start) <= WAKE_TOLERANCE_MS &&
+            at >= m.start &&
+            at - m.askStart <= HEY_LIFE_LONGEST_LISTENING_MS
+        )
+        .toSorted(
+          (a, b) => Math.abs(a.start - start) - Math.abs(b.start - start)
+        );
+      if (!wake || (wake.closed === true && !closed)) {
         return false;
+      }
+      const ended = { ...wake, closed, speechEnd: at };
+      held = held.map((m) => (m === wake ? ended : m));
+      if (wake.jobId !== undefined) {
+        recordJobWake(db, wake.jobId, { closed, speechEnd: at });
       }
       return true;
     },
@@ -772,7 +781,6 @@ export function jobWorker(
       onCompleted = then;
     },
     // A paid send outside the jobs (a chat voice note's, routes/voice-notes.ts; dictation's).
-    paidComposerSend: w.paidComposerSend,
     paidSend: w.paidSend,
     poke,
     stop() {

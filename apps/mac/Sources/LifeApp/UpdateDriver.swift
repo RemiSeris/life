@@ -9,6 +9,7 @@ extension MacUpdates: SPUUserDriver {
     func tick(checkRequested: (() -> Void)? = nil) {
         guard session.canPublish else { return }
         do { try Files.prepare(session.root) } catch { return }
+        session.clearParked()
         if let tx = Transaction.active, tx.rehearsed {
             if !tx.phase.terminal, let workers = supervisor?.updateWorkers {
                 let health = Health(
@@ -137,66 +138,27 @@ extension MacUpdates: SPUUserDriver {
         with item: SUAppcastItem, state: SPUUserUpdateState, reply: @escaping (SPUUserUpdateChoice) -> Void
     ) {
         let target = item.displayVersionString
-        let suppressed =
-            Transaction.active.map { prior in
-                prior.rehearsed && prior.target == target
-                    && [.rolledBack, .manual, .failed, .repairNeeded].contains(prior.phase)
-            } ?? false
+        let current = session.status.current
+        let prior = Transaction.active.flatMap { $0.rehearsed && $0.target == target ? $0.phase : nil }
+        let suppressed = Transaction.isSuppressed(
+            prior: prior, refused: RefusedRelease.target(for: current, root: session.root) == target,
+            userInitiated: state.userInitiated)
         if suppressed && !state.userInitiated {
             reply(.dismiss)
             return
         }
-        let installedShape = Files.shape(Files.app) ?? ""
-        let targetShape = (item.propertiesDictionary["sparkle:rollbackShape"] as? String) ?? installedShape
-        let rawProtocol = item.propertiesDictionary["sparkle:recoveryProtocol"] as? String
-        let recoveryProtocol = rawProtocol.flatMap(Int.init) ?? 2
-        let shape = installedShape.isEmpty ? targetShape : installedShape
         let tx = Transaction(
-            old: session.status.current, target: target, shape: shape,
-            targetShape: targetShape.isEmpty ? nil : targetShape,
-            recoveryProtocol: recoveryProtocol)
-        let verifiedTargetProto: String?
-        let verifiedPhoneProto: String?
-        let metadataOk: Bool
-        if let sig = item.propertiesDictionary["sparkle:releaseMetadataSignature"] as? String {
-            if let sha = item.propertiesDictionary["sparkle:sha256"] as? String,
-                let pubKey = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String
-            {
-                let targetProto = item.propertiesDictionary["sparkle:targetProtocolRange"] as? String
-                let phoneProto = item.propertiesDictionary["sparkle:targetPhoneProtocolRange"] as? String
-                let metadata = SignedReleaseMetadata(
-                    recoveryProtocol: recoveryProtocol,
-                    rollbackShape: targetShape,
-                    sha256: sha,
-                    size: item.contentLength,
-                    targetPhoneProtocolRange: phoneProto,
-                    targetProtocolRange: targetProto,
-                    version: target
-                )
-                metadataOk = metadata.verify(signatureBase64: sig, publicKeyBase64: pubKey)
-                verifiedTargetProto = metadataOk ? targetProto : nil
-                verifiedPhoneProto = metadataOk ? phoneProto : nil
-            } else {
-                metadataOk = false
-                verifiedTargetProto = nil
-                verifiedPhoneProto = nil
-            }
-        } else {
-            metadataOk = targetShape == shape
-            verifiedTargetProto = nil
-            verifiedPhoneProto = nil
-        }
+            old: current, target: target, shape: Files.shape(Files.app),
+            feedShape: item.propertiesDictionary["sparkle:rollbackShape"] as? String)
         let allowed =
             !suppressed && automatic && state.stage == .notDownloaded && !item.isInformationOnlyUpdate
             && item.installationType == "application" && item.versionString == target
-            && metadataOk && Bundle.main.bundleURL.path == Files.app.path && tx.eligible(size: item.contentLength)
+            && Bundle.main.bundleURL.path == Files.app.path && tx.eligible(size: item.contentLength)
         session.candidate = allowed ? tx : nil
         session.size = item.contentLength
         let id = session.offer(
             target: target, notes: item.itemDescriptionFormat == "plain-text" ? item.itemDescription : nil,
             eligible: allowed,
-            targetProtocolRange: verifiedTargetProto,
-            targetPhoneProtocolRange: verifiedPhoneProto,
             reply: reply)
         standard.showUpdateFound(with: item, state: state) { [weak self] choice in
             guard let self, let winner = self.session.take(id) else { return }
@@ -211,7 +173,10 @@ extension MacUpdates: SPUUserDriver {
         guard let tx = session.remote else {
             session.awaitRelaunch()
             standard.showReady { [weak self] choice in
-                if choice == .install { self?.session.beginLocalInstall() }
+                if choice == .install {
+                    self?.session.beginLocalInstall()
+                    LaunchOrigin.markUpdate()
+                }
                 reply(choice)
             }
             return
@@ -230,13 +195,26 @@ extension MacUpdates: SPUUserDriver {
                 await supervisor.drainForUpdate()
             else { session.fail(); reply(.skip); return }
             drained = true
-            guard automatic, session.remote?.id == tx.id, Transaction.active?.phase == .installing else {
+            guard await Self.clearLife(), automatic, session.remote?.id == tx.id, handOver(tx) else {
                 resumeWorkers(); session.fail(); reply(.skip); return
             }
             session.status.stage = nil
             session.status.phase = "installing"; session.publish()
+            LaunchOrigin.markUpdate()
             reply(.install)
         }
+    }
+
+    /// Tells the watcher the installer takes over now, so its ten minutes count from here.
+    private func handOver(_ tx: Transaction) -> Bool {
+        guard let active = Transaction.active, active.id == tx.id, active.canHandOver(now: Files.now) else {
+            return false
+        }
+        do { try Files.save(Files.now, tx.installFile) } catch {
+            HelperRead.log(error)
+            return false
+        }
+        return true
     }
 
     private func resumeWorkers() {
@@ -248,6 +226,8 @@ extension MacUpdates: SPUUserDriver {
     @concurrent nonisolated private static func arm(_ tx: Transaction, size: UInt64) async throws {
         try tx.arm(size: size, launch: Helper.launchRecoveryAgent)
     }
+
+    @concurrent nonisolated private static func clearLife() async -> Bool { LifeProcesses.clear() }
 
     @concurrent nonisolated private static func canRelaunch(_ tx: Transaction) async -> Bool {
         tx.canRelaunch()
@@ -272,6 +252,7 @@ extension MacUpdates: SPUUserDriver {
         standard.showUpdateNotFoundWithError(error, acknowledgement: acknowledgement)
     }
     func showUpdaterError(_ error: any Error, acknowledgement: @escaping () -> Void) {
+        LaunchOrigin.forgetUpdate()
         if session.remote != nil { session.fail(); resumeWorkers(); acknowledgement(); return }
         if session.status.target != nil { session.fail() }
         standard.showUpdaterError(error, acknowledgement: acknowledgement)

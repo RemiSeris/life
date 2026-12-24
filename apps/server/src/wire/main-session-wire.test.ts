@@ -295,6 +295,15 @@ test("a wake's start goes only with his words, as an instant, and speechStart go
   expect(
     MainSessionAsk.safeParse({ stop: true, wakeStart: at, wroteAt: at }).success
   ).toBe(true);
+  // His × on what he said after a send names where that starts.
+  expect(
+    MainSessionAsk.safeParse({
+      speechStart: at,
+      stop: true,
+      wakeStart: preRoll,
+      wroteAt: at,
+    }).success
+  ).toBe(true);
   expect(
     MainSessionAsk.safeParse({ wakeStart: "soon", words: "made-up ask" })
       .success
@@ -324,7 +333,7 @@ test("pre-prompt refusal wire encoding maps every reason to fixed copy, action, 
       action: "open_agents_settings",
       canContinue: false,
       reason: "account_mismatch",
-      text: "Ask Life is set to a different account than this session. Choose one in Settings › Agents.",
+      text: "Ask Life is set to a different account than this session. Choose one in Settings › AI usage.",
     },
     {
       action: "open_agents_settings",

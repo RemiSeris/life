@@ -277,7 +277,7 @@ const pageVersions = new Map([
   ["owner-request-rules", "owner-request-rules.v7"],
   ["owner-request-self-check", "owner-request-self-check.v2"],
   ["event-revision-asked", "event-revision-asked.v3"],
-  ["ask-pages", "ask-pages.v9"],
+  ["ask-pages", "ask-pages.v10"],
   ["ask-access-page", "ask-access-page.v3"],
 ]);
 
@@ -462,7 +462,7 @@ it("short and third-person inline instruction inputs are rejected without treati
   ).toBe(1);
   expect(
     proseIn(
-      'const prompt = "memory-episodes.v11"; const title = "A normal title";'
+      'const prompt = "memory-episodes.v12"; const title = "A normal title";'
     )
   ).toBe(0);
 });

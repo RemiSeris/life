@@ -4,6 +4,8 @@ import LifeUI
 import SwiftUI
 import UIKit
 
+/// His question heads its turn, in a trailing bubble in the threaded layout. `waiting` goes when he is back, `failed` is
+/// tapped to ask again; Life's mark sits on the bubble's top corner, as a message reaction does, and pops in.
 struct ThreadTurnQuestion: View {
     enum State { case sent, waiting, failed }
     let words: String
@@ -12,6 +14,8 @@ struct ThreadTurnQuestion: View {
     var isFromPendant = false
     /// The photos and files that went with his words, over them.
     var files: [ThreadFile] = []
+    /// Life's question these words answer, over the bubble when it stands further up.
+    var answers: String?
     var state = State.sent
     var reaction: Reaction?
     /// A "Hey Life" ask with no entry yet: where it is (listening, transcribing, or why it ended), inside his own
@@ -152,6 +156,11 @@ struct ThreadTurnQuestion: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: catalog.number("owner.statusGap")) {
+            if let answers {
+                Text(answers).font(.line).foregroundStyle(Palette.muted).accessibleLineLimit(2)
+                    .padding(.leading, Metrics.Spacing.m)
+                    .overlay(alignment: .leading) { Palette.line.frame(width: Metrics.Stroke.quoteBar) }
+            }
             asked
             if isSpokenSent {
                 HStack(spacing: Metrics.Spacing.xs) {

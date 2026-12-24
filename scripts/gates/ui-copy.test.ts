@@ -12,11 +12,11 @@ const listedTest = test.skipIf(!process.env.LIFE_LISTED);
 const system = "docs/design/system";
 const app = "apps/ios/Life";
 const lifeUi = "apps/ios/LifeUI";
-// Every phone target a person sees: the app, its card framework, the Watch, the widgets, the expanded notification.
+// Every phone target a person sees: the app, its card framework, the Watch, the widgets, the expanded notification, the share sheet.
 const phoneDirs = [
   app,
   lifeUi,
-  ...["Watch", "Widgets", "NotificationContent", "Shared"].map(
+  ...["Watch", "Widgets", "NotificationContent", "Share", "Shared"].map(
     (dir) => `apps/ios/${dir}`
   ),
 ];
@@ -36,7 +36,6 @@ test("static words and the chat’s named slot match on both platforms", () => {
     )
   ).toEqual(Object.fromEntries(shared));
   for (const [file, keys] of Object.entries({
-    "Blocks/TableBlock": ["total"],
     "DesignSystem/SentLine": [
       "keep",
       "unsendForEveryone",
@@ -45,7 +44,7 @@ test("static words and the chat’s named slot match on both platforms", () => {
     ],
     "Items/AnswerPills": ["later"],
     "Items/CardFullScreenView": ["queued"],
-    "Thread/StepsLine": ["thinking", "sending", "received", "queuedAsk"],
+    "DesignSystem/StepsLine": ["thinking", "sending", "received", "queuedAsk"],
   })) {
     const text = source(`${app}/${file}.swift`).replace(comments, "");
     for (const key of keys) {

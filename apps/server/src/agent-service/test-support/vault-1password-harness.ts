@@ -12,11 +12,11 @@ import { admittedPort } from "../../host/http/auth";
 import { signInRoutes } from "../../host/http/sign-in-routes";
 import { vaultConnectRoute } from "../../host/http/vault-connect-route";
 import { vaultRoutes } from "../../host/http/vault-routes";
-import { readOpenRequestForOwner } from "../../host/owner-requests/inbox";
+import { readOpenRequestForOwner } from "../../host/open-requests/open-requests";
 import type {
   OpExecResult,
   OpRunner,
-} from "../../host/owner-requests/one-password-op";
+} from "../../host/site-sign-in/one-password-op";
 import { readAll } from "../../memory/owner-requests/submitted-request-state";
 import { openAssignment, register } from "../assignments/assignment-writes";
 import { submitAgentRequest } from "../owner-requests/owner-request-asks";
@@ -59,7 +59,7 @@ export const setVaultEnterCodeHook = (
 void mock.module("../../memory/asks/sign-in-ready", () => ({
   canSignInNow: (): boolean => true,
 }));
-void mock.module("../../host/owner-requests/site-sign-in", () => ({
+void mock.module("../../host/site-sign-in/site-sign-in", () => ({
   signInOnSite: async ({
     account,
     password,
@@ -171,6 +171,7 @@ export const vaultAskedSignIn = async (
         { id: "skip", label: "Use receipt" },
       ],
       question: "Sign in to get the invoice?",
+      push: "none",
       recommended: "sign-in",
       subject: `obs_${kit}`,
       title: "November invoice",

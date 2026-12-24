@@ -12,6 +12,8 @@ public struct RequestCard<People: View, Link: View, Bank: View>: View {
     let people: People
     let link: (RequestForOwner.Need) -> Link
     let bankApp: (BankApp) -> Bank
+    /// Whether a call's button is drawn: the app dials, a notification's extension can't.
+    var canCall = true
 
     public init(
         requestForOwner: RequestForOwner, @ViewBuilder people: () -> People,
@@ -31,7 +33,6 @@ public struct RequestCard<People: View, Link: View, Bank: View>: View {
         people
         ForEach(Array(requestForOwner.cardWords.enumerated()), id: \.offset) { _, word in
             switch word {
-            case .goal(let goal): MarkdownView(text: goal, paragraph: .body15, tone: Palette.fg)
             case .sentence(let markdown): AskSentence(markdown: markdown)
             case .said(let said): SaidMessage(text: said.text, line: said.line().nilIfEmpty)
             }
@@ -49,6 +50,7 @@ public struct RequestCard<People: View, Link: View, Bank: View>: View {
                     FixCodeBox(text: text, label: label, canCopy: canCopy)
                 case .link(let need): link(need)
                 case .event(let rows): EventBox(rows: rows)
+                case .call(let call): CallBox(call: call, canCall: canCall)
                 case .amount(let row):
                     if case .copy(let figure, _)? = row.action {
                         AmountBox(text: row.text, copy: figure)
@@ -86,11 +88,12 @@ public struct RequestCard<People: View, Link: View, Bank: View>: View {
 }
 
 extension RequestCard where People == EmptyView, Link == NeedRows, Bank == EmptyView {
-    /// The notification's body: its links as rows, no people to pick, no bank app (an extension opens no app).
+    /// The notification's body: its links as rows, no people to pick, no bank app nor call button (an extension opens no app).
     public init(requestForOwner: RequestForOwner) {
         self.init(
             requestForOwner: requestForOwner, people: { EmptyView() }, link: { NeedRows(rows: $0.rows) },
             bankApp: { _ in EmptyView() })
+        canCall = false
     }
 }
 

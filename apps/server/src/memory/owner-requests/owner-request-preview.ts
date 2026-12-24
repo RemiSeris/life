@@ -1,10 +1,11 @@
 import type { z } from "zod";
 
 import { sliceWellFormedOf } from "../../core/clip-words";
+import { sizeWords } from "../../core/size-words";
 import { SourceName } from "../../core/source-name";
 import { optionRoleOf } from "../../wire/answer-icon";
 import type { StoredDraft } from "../asks/draft";
-import { bubblesOf, quotedWordsOf, sizeWords } from "../asks/draft";
+import { bubblesOf, quotedWordsOf } from "../asks/draft";
 import { needsShownOf } from "../asks/needs";
 import { sourceOf } from "../units/sources";
 import type { HisMail } from "./draft-ask";
@@ -100,7 +101,9 @@ const draftLinesOf = (d: StoredDraft) => [
       `  ${m.sender.name}, ${m.at.slice(0, 16)}: ${m.text ?? m.file?.name ?? ""}`
   ),
   ...(d.quoted
-    ? [`  replying to ${d.quoted.sender}: ${quotedWordsOf(d.quoted)}`]
+    ? [
+        `  ${d.replacesMessage !== undefined ? "editing original by" : "replying to"} ${d.quoted.sender}: ${quotedWordsOf(d.quoted)}`,
+      ]
     : []),
   ...(d.from ? [`  From: ${d.from}`] : []),
   ...(d.cc ? [`  Cc: ${d.cc}`] : []),
@@ -181,6 +184,9 @@ const clippedOf = (text: string, max: number) => {
 const pushBodyOf = (ask: z.infer<typeof Ask>, d: StoredDraft | undefined) =>
   d
     ? [
+        ...(d.replacesMessage !== undefined
+          ? [`Edit of "${d.quoted?.text}"`]
+          : []),
         `To ${d.to}${d.channel ? ` on ${channelNameOf(d.channel)}` : ""}${bubblesOf(d)[0] ? `: "${bubblesOf(d)[0]}"` : ""}`,
         ...(d.files ?? []).map((f) => `File ${f.name} (${sizeWords(f.size)})`),
         ...(d.reaction ? [`Reaction ${d.reaction}`] : []),
@@ -198,8 +204,8 @@ const planSentenceOf = (plan: NonNullable<z.infer<typeof Ask>["plan"]>) =>
 
 /**
  * The needs in the order the card draws them (`needParts`): the drawn QR (the first with its text) with what it asks and,
- * when that is another amount, what its invoice says, then the needs it doesn't show; else links and events,
- * then amounts, then the rest.
+ * when that is another amount, what its invoice says, then the needs it doesn't show; else links, events and
+ * calls (each with its role and where its number was found), then amounts, then the rest.
  */
 function needLinesOf(ask: z.infer<typeof Ask>) {
   const needs = needsShownOf(ask.needs);
@@ -219,12 +225,16 @@ function needLinesOf(ask: z.infer<typeof Ask>) {
     ];
   }
   const isSpecial = (n: (typeof needs)[number]) =>
-    n.kind === "link" || n.kind === "event";
+    n.kind === "link" || n.kind === "event" || n.kind === "call";
   return [
     ...needs.filter(isSpecial),
     ...needs.filter((n) => n.kind === "amount"),
     ...needs.filter((n) => !isSpecial(n) && n.kind !== "amount"),
-  ].map((n) => n.line);
+  ].map((n) =>
+    n.kind === "call"
+      ? `${[n.line, n.role, n.source].filter(Boolean).join(" · ")} (one button calls it)`
+      : n.line
+  );
 }
 
 /** `context`'s paragraphs beyond what the card already says (`RequestForOwner.contextBeyond`). */

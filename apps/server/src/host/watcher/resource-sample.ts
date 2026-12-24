@@ -1,22 +1,30 @@
+import { SECOND } from "../../core/clock";
+import { lifeProcessNamed } from "../../core/life-processes";
 import { log } from "../../core/log";
 import { TEST } from "../../core/paths";
 import { exec } from "../../core/proc";
+import type { Network } from "../../sources/shared/networks";
 import { NETWORKS } from "../../sources/shared/networks";
 import { hostPlatform } from "../platform/host-platform";
+import { readProcessFootprint } from "../platform/process-footprint";
 
 // What loads the Mac, once a minute: one `resource.sample` line (the watcher's minute, his own Life only). Per group
-// of Life's processes, CPU % and RSS; the system's load, memory, swap, disk, battery and heat. Metadata only.
+// of Life's processes, CPU %, RSS and physical footprint; the system's load, memory, swap, disk, battery and heat. Metadata only.
 
 interface Proc {
   cmd: string;
+  /** Processor seconds since it started; after `cpuSince`, % of one core. */
   cpu: number;
   pid: number;
   ppid: number;
   rssKb: number;
 }
 
-const PS_LINE = /^\s*(\d+)\s+(\d+)\s+([\d.]+)\s+(\d+)\s+(.*)$/;
-/** `ps -axww -o pid=,ppid=,pcpu=,rss=,command=`'s lines: each process's command line. */
+const PS_LINE = /^\s*(\d+)\s+(\d+)\s+([\d.:]+)\s+(\d+)\s+(.*)$/;
+/** `ps`'s processor time (`461:36.80`, `7:41:36`) in seconds. */
+const cpuSecondsOf = (time: string) =>
+  time.split(":").reduce((sum, part) => sum * 60 + Number(part), 0);
+/** `ps -axww -o pid=,ppid=,time=,rss=,command=`'s lines: each process's command line. */
 export const parsePs = (out: string): Proc[] =>
   out.split("\n").flatMap((line) => {
     const m = PS_LINE.exec(line);
@@ -24,7 +32,7 @@ export const parsePs = (out: string): Proc[] =>
       ? [
           {
             cmd: m[5] ?? "",
-            cpu: Number(m[3]),
+            cpu: cpuSecondsOf(m[3] ?? ""),
             pid: Number(m[1]),
             ppid: Number(m[2]),
             rssKb: Number(m[4]),
@@ -33,21 +41,27 @@ export const parsePs = (out: string): Proc[] =>
       : [];
   });
 
+/**
+ * Each process's CPU as % of one core over the `seconds` since `before`. `ps`'s own `pcpu` weighs the last moments most,
+ * and this runs beside the watcher's other minute jobs, so it showed their burst as the whole minute's. A process not
+ * there before (or whose pid is another's now) used all its time since.
+ */
+export const cpuSince = (procs: Proc[], before: Proc[], seconds: number) => {
+  const was = new Map(before.map((p) => [p.pid, p]));
+  return procs.map((p) => {
+    const old = was.get(p.pid);
+    const spent = old && old.cpu <= p.cpu ? p.cpu - old.cpu : p.cpu;
+    return { ...p, cpu: (spent / seconds) * 100 };
+  });
+};
+
 // A process is known by the program it runs, at the start of its command line: an absolute path of whole folders,
 // where only the folders Life's programs live in hold a space ("Application Support"), so a program that only names
 // one of Life's in its arguments (`grep build/Life.app/…`) is never taken for it.
 const AT = "^(?:/(?:Application Support|[^/ ]+))*";
 /** The helper commands Life.app keeps running (`Supervisor.swift`), and the CLI's from a checkout; any other is `life.other`. */
-const COMMANDS = new Set([
-  "agent-service",
-  "archive",
-  "chat-sync",
-  "gateway",
-  "memory",
-  "watch",
-]);
 const commandOf = (m: RegExpMatchArray) =>
-  `life.${COMMANDS.has(m[1] ?? "") ? m[1] : "other"}`;
+  lifeProcessNamed(m[1])?.resourceGroup ?? "life.other";
 /** Which of Life's groups a process is, first rule first; each names a fixed group. */
 const RULES: [RegExp, (m: RegExpMatchArray) => string | undefined][] = [
   [new RegExp(`${AT}/llama-server .*--embedding`), () => "embedder"],
@@ -60,11 +74,6 @@ const RULES: [RegExp, (m: RegExpMatchArray) => string | undefined][] = [
     () => "voice.server",
   ],
   [new RegExp(`${AT}/Life\\.app/Contents/Helpers/life (\\S+)`), commandOf],
-  // Voice's launchd jobs, each its child once `life voice run` replaced itself (`host/processes/voice.ts`).
-  [
-    new RegExp(`${AT}/Life\\.app/Contents/Helpers/voice-(server|quiet)\\b`),
-    (m) => `voice.${m[1]}`,
-  ],
   [new RegExp(`${AT}/Life\\.app/Contents/`), () => "life.app"],
   [/^\S*bun \S*\/life-entry\.ts (\S+)/u, commandOf],
   [new RegExp(`${AT}/identity/venv/bin/python3? `), () => "voice.identity"],
@@ -73,19 +82,7 @@ const RULES: [RegExp, (m: RegExpMatchArray) => string | undefined][] = [
 /** A bridge, run as `./bridge` in its folder, named at launch in its environment (`LIFE_BRIDGE`, `RUN_BRIDGES`). */
 const BRIDGE_COMMAND = "./bridge -c config.yaml";
 const BRIDGE = /\bLIFE_BRIDGE=([a-z]+)\b/;
-const BRIDGES = new Set<string>(
-  NETWORKS.map(
-    (
-      n
-    ):
-      | "whatsapp"
-      | "telegram"
-      | "line"
-      | "instagram"
-      | "messenger"
-      | "linkedin" => n.name
-  )
-);
+const BRIDGES = new Set<string>(NETWORKS.map((n): Network["name"] => n.name));
 /**
  * The embedded T3 server (`runtimes/t3/t3-server.ts`: its bundled `bin/node`, the agent service's child), so every
  * registered agent's runtime and every tool it runs, all on that one server: taken only under the agent service.
@@ -171,6 +168,29 @@ export function resourceGroupsOf(procs: Proc[], envs: Envs = new Map()) {
   );
 }
 
+/**
+ * Physical footprint (MB) summed per group (`groupsOf`), compressed and swapped pages included, which RSS leaves out. A
+ * process `footprintOf` can't read (it exited since) adds nothing; a group with none read is absent.
+ */
+export function footprintGroupsOf(
+  procs: Proc[],
+  envs: Envs = new Map(),
+  footprintOf = readProcessFootprint
+) {
+  const groups = groupsOf(procs, envs);
+  const sums: Record<string, number> = {};
+  for (const { pid } of procs) {
+    const g = groups.get(pid);
+    const bytes = g === undefined ? undefined : footprintOf(pid);
+    if (g !== undefined && bytes !== undefined) {
+      sums[g] = (sums[g] ?? 0) + bytes;
+    }
+  }
+  return Object.fromEntries(
+    Object.entries(sums).map(([g, bytes]) => [g, Math.round(bytes / 2 ** 20)])
+  );
+}
+
 const LOAD = /([\d.]+)\s+([\d.]+)\s+([\d.]+)/;
 const FREE = /free percentage:\s*(\d+)%/;
 const SWAP_USED = /used = ([\d.]+)M/;
@@ -242,15 +262,20 @@ const read = (cmd: string[]) =>
   exec(cmd, { timeout: 20_000 }).then((r) => (r.code === 0 ? r.stdout : null));
 
 let isSampling = false;
-/** One `resource.sample` line (a Mac's tools); a sample still running skips this one. A test run reads none. */
+let last: { at: number; procs: Proc[] } | undefined;
+/**
+ * One `resource.sample` line (a Mac's tools); a sample still running skips this one. The first after a start only reads
+ * the processes, for the next to measure from. A test run reads none.
+ */
 export async function sampleResources() {
   if (TEST || !hostPlatform.sampleResources || isSampling) {
     return;
   }
   isSampling = true;
+  const at = performance.now();
   try {
     const [ps, load, pressure, swap, df, batt, therm] = await Promise.all([
-      read(["ps", "-axww", "-o", "pid=,ppid=,pcpu=,rss=,command="]),
+      read(["ps", "-axww", "-o", "pid=,ppid=,time=,rss=,command="]),
       read(["sysctl", "-n", "vm.loadavg"]),
       read(["memory_pressure", "-Q"]),
       read(["sysctl", "-n", "vm.swapusage"]),
@@ -258,10 +283,20 @@ export async function sampleResources() {
       read(["pmset", "-g", "batt"]),
       read(["pmset", "-g", "therm"]),
     ]);
-    const procs = ps === null ? null : parsePs(ps);
+    const now = ps === null ? undefined : { at, procs: parsePs(ps) };
+    const before = last;
+    last = now ?? last;
+    if (now && !before) {
+      return;
+    }
+    const procs =
+      now && before
+        ? cpuSince(now.procs, before.procs, (now.at - before.at) / SECOND)
+        : null;
+    const envs = procs ? await readEnvs(envTargetsOf(procs)) : undefined;
     log("resource.sample", {
-      procs:
-        procs && resourceGroupsOf(procs, await readEnvs(envTargetsOf(procs))),
+      footprintMb: procs && footprintGroupsOf(procs, envs),
+      procs: procs && resourceGroupsOf(procs, envs),
       ...systemOf({ batt, df, load, pressure, swap, therm }),
     });
   } finally {

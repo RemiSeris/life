@@ -31,9 +31,9 @@ import {
   openRouterRouteFor,
   openrouter,
 } from "./providers/api-engines";
-import { MAX_TOKENS } from "./providers/api-routes";
+import { MAX_TOKENS, readRouterKey } from "./providers/api-routes";
 import { claude, readClaudeLoginDir } from "./providers/claude";
-import { codex, CODEX_HOME } from "./providers/codex";
+import { codex, CODEX_HOME } from "./providers/codex/codex";
 import type { LocalPhotoCall } from "./providers/local-photo";
 import { askLocalPhoto } from "./providers/local-photo";
 /**
@@ -81,16 +81,29 @@ const EFFORTS = new Set([
   "max",
 ]);
 
-/** Read once at the start of a run, so the engine cannot change halfway through it. */
-export function llmFor(tier: Tier, engine = readEngine()): Llm {
+/** The engine a person's portrait is drawn on (`portraitEngine`), else his main one. Only Claude draws (`host/matters/person-portrait-inputs.ts`). */
+export const readPortraitEngine = (from = settings()): Engine =>
+  from.portraitEngine ?? readEngine(from);
+
+/**
+ * Read once at the start of a run, so the engine cannot change halfway through it. `isTierPinned`: a step that is worth
+ * nothing below its tier keeps it, whatever `memoryTier` says of the others.
+ */
+export function llmFor(
+  tier: Tier,
+  engine = readEngine(),
+  { isTierPinned = false }: { isTierPinned?: boolean } = {}
+): Llm {
   const p = PROVIDERS[engine];
   let resolvedTier = tier;
   if (
+    !isTierPinned &&
     (engine === "claude" || engine === "codex") &&
     tier !== "judge" &&
     tier !== "instant"
   ) {
-    resolvedTier = settings().memoryTier ?? tier;
+    // The cheapest by default (the owner, 21 Dec 2026); a dearer level is the user's own pick.
+    resolvedTier = settings().memoryTier ?? "fast";
   }
   const model =
     engine === "openrouter"
@@ -103,6 +116,29 @@ export function llmFor(tier: Tier, engine = readEngine()): Llm {
       model,
     }
   );
+}
+
+/** The T3 instances whose provider Life can also call by itself, and the engine that does. */
+const ENGINE_OF_INSTANCE = new Map<string, Engine>([
+  ["claudeAgent", "claude"],
+  ["codex", "codex"],
+]);
+
+/**
+ * The main session's own model for a single call outside it, so what he reads at once (a chat's translation) is as good as
+ * Ask Life without being a turn of it (his ask of 23 Dec 2026). A main session on a provider Life can't call by itself
+ * leaves his engine's judge, its strongest one.
+ */
+export function mainSessionLlm(service = settings().agentService): Llm {
+  const picked = service?.roleSelections?.main ?? service?.defaultSelection;
+  const engine = ENGINE_OF_INSTANCE.get(picked?.instanceId ?? "");
+  const model =
+    picked?.model ??
+    service?.instanceDefaults?.[picked?.instanceId ?? ""]?.model;
+  const judge = llmFor("judge", engine);
+  return engine && model !== undefined && !llmOverride()
+    ? { ...judge, model }
+    : judge;
 }
 
 /** Recorded on everything a model made; the engine stays out of the cache key, so switching engines re-runs nothing. */
@@ -266,10 +302,12 @@ export async function readEngineCheck(engine = readEngine()) {
     credits: met?.credits ?? null,
     host,
     installed: met?.installed ?? true,
+    ...(met?.isKeyRefused === true && { isKeyRefused: true as const }),
+    ...(met?.isUnread === true && { isUnread: true as const }),
     // Each key it takes, the page where it is made, and whether it is set.
     keys: PROVIDERS[engine].keys.map((k) => ({
       ...k,
-      set: Boolean(process.env[k.name]),
+      set: readRouterKey(k.name) !== undefined,
     })),
     online: await isModelProviderReachable(engine),
     signedIn: met?.signedIn ?? true,
@@ -295,7 +333,7 @@ export const hasQuota = (engine?: Engine) =>
  * `input` (as JSON) the whole user message. Code assembles everything the model sees, so the call stays small.
  * `context` (as JSON) is appended to the system prompt: the same for every call of a run, so it is cached.
  * The input and the reply are kept in `dir`, so anything made from a call can be checked against exactly what the
- * model read. `images` (JPEG or PNG paths) follow the input, in order. Returns the reply's JSON; every call, failed or
+ * model read (an `ephemeral` call keeps neither, whoever answers it). `images` (JPEG or PNG paths) follow the input, in order. Returns the reply's JSON; every call, failed or
  * not, is one `model.run` line, with what it read (`reads`, by source: a call that names none is refused before it is
  * made) and, through a router, what each router it tried took (`spentByRouter`: dollars, tokens, whether every try was priced).
  */
@@ -311,7 +349,8 @@ export async function askOnce(
   if ("kind" in opts) {
     return await timedLocalModel("describer", 1, () => askLocalPhoto(opts));
   }
-  const { dir, llm, reads } = opts;
+  const { llm, reads } = opts;
+  const dir = opts.ephemeral === true ? undefined : opts.dir;
   if (!Object.values(reads).some((n) => (n ?? 0) > 0)) {
     throw new Error(
       `a model call names what it reads: ${opts.prompt} named nothing`
@@ -332,19 +371,25 @@ export async function askOnce(
     effort: llm.effort,
     reads,
   };
-  await mkdir(dir, { recursive: true });
-  await Bun.write(join(dir, "input.json"), JSON.stringify(opts.input, null, 1));
+  if (dir !== undefined) {
+    await mkdir(dir, { recursive: true });
+    await Bun.write(
+      join(dir, "input.json"),
+      JSON.stringify(opts.input, null, 1)
+    );
+  }
   const started = performance.now();
   const ms = () => Math.round(performance.now() - started);
   let fields: Answer["fields"];
   try {
     const answer = await PROVIDERS[llm.engine].ask({
+      deadline:
+        opts.timeoutMs === undefined ? undefined : started + opts.timeoutMs,
       dir,
       images: opts.images ?? [],
       input: opts.input,
       llm,
       system,
-      timeoutMs: opts.timeoutMs,
     });
     ({ fields } = answer);
     if (answer.refusal) {
@@ -365,6 +410,7 @@ export async function askOnce(
     // Marked, so every catch above logs it by its type too (a thrown string becomes such an error).
     if (
       opts.timeoutMs &&
+      opts.ephemeral !== true &&
       e instanceof Error &&
       e.name === "timed_out" &&
       !retried

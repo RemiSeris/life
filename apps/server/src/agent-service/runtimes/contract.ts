@@ -85,6 +85,8 @@ export interface PlanStep {
 /** What a run's model says and does as it goes (`Runtime.talk`): a chunk of its words, that it thinks, a tool call and its state. */
 export type Update =
   | { kind: "thinking" }
+  /** The runtime compacted the conversation, or tried to: the model may no longer hold what it was told before. */
+  | { kind: "compacted" }
   /** The run's task list as its agent last wrote it (T3's `todo_list`: Claude's TodoWrite or task tools, Codex's plan). */
   | { kind: "plan"; steps: PlanStep[] }
   | { kind: "words"; text: string }
@@ -120,9 +122,9 @@ export interface Agent {
    */
   inForce?: string;
   /**
-   * The main session's (role `main`): kept quick, for his phone. It reads Life through its two tool servers on the T3
-   * tool bridge (the agent tool server and the connector's reads) and runs on T3's own instance, on its native home:
-   * his instruction files, skills and MCP servers, as his own sessions see them, never his own hooks or plugins.
+   * The main session's (role `main`): kept quick, for his phone. It reads Life through its two tool servers on T3's
+   * MCP gateway (the agent tool server and the connector's reads) and runs on T3's own instance, fresh: only what
+   * Life gives it, none of his own setup (`personalConfig`, `t3-settings.ts`).
    */
   isMainSession?: boolean;
   /** What this turn may do (`AgentPower`): `reads` runs with its tool servers alone, whatever the Life. */

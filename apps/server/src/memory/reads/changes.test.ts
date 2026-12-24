@@ -12,8 +12,6 @@ import { InferredPerson } from "../../records/inferred-person";
 import { isListed, LedgerEntry } from "../../records/ledger-entry";
 import { Observation } from "../../records/observation";
 import { Supersession } from "../../records/supersession";
-import { apply } from "../../sources/voice-server/voice-server-feed";
-import * as voiceStores from "../../sources/voice-server/voice-store";
 import { action, unit } from "../../test-data/record-fixtures";
 import {
   conversation,
@@ -21,6 +19,8 @@ import {
   turnFixture,
   voiceStore,
 } from "../../test-data/store-fixtures";
+import { apply } from "../../voice-server/voice-server-feed";
+import * as voiceStores from "../../voice-server/voice-store";
 import {
   CORRECTIONS,
   EXTRACTED,
@@ -156,6 +156,33 @@ test("changes about task:<id> is one task's history: its ask, updates and replie
       "ledger.update",
       "ledger.reply",
     ]);
+  } finally {
+    rmSync(LEDGER, { force: true });
+  }
+});
+
+// Regression case: handed-context-outlives-a-deletion, in the feed: the note may restate what he deleted.
+test("Life's note for a worker is never fed, on a forward or a start; the rest of the line is", async () => {
+  const context = "The made-up secret beacon";
+  const line = (id: string, after: object) =>
+    action({
+      after: { agent: "agent_service", ...after },
+      id,
+      kind: "ask",
+      target: AGENT_WORD,
+    });
+  try {
+    appendJsonl(LEDGER, LedgerEntry, [
+      line("entry_00000000000d", { context, to: "asg_1" }),
+      line("entry_00000000000e", {
+        agentChange: { action: "start", context, name: "Pages" },
+      }),
+    ]);
+    const { items } = await changeFeed({ types: ["ledger"] });
+    expect(items).toHaveLength(2);
+    expect(JSON.stringify(items)).not.toContain("beacon");
+    expect(JSON.stringify(items)).toContain("asg_1");
+    expect(JSON.stringify(items)).toContain("Pages");
   } finally {
     rmSync(LEDGER, { force: true });
   }
@@ -570,7 +597,7 @@ test("a turn deleted inside a voice chapter (never read again) takes the quotes 
     expect(JSON.stringify(items)).not.toContain("lantern");
   } finally {
     read.mockRestore();
-    s.db.close();
+    s.close();
     for (const f of [month, day, SUPERSESSIONS, INFERRED, CORRECTIONS]) {
       rmSync(f, { force: true });
     }

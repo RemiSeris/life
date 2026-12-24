@@ -5,10 +5,10 @@
     import SwiftUI
 
     /// Synthetic screenshot poses for owner-voice teaching (`-ownerVoiceDemo <state>`):
-    /// `thin`, `clip`, `end`, `endLearning`, `unavailable`. Uses made-up clips and a quiet local tone only.
+    /// `thin`, `thinNoRecording`, `thinNoClips`, `clip`, `end`, `endLearning`, `unavailable`. Uses made-up clips and a quiet local tone only.
     struct OwnerVoiceDemo: View {
         enum State: String {
-            case thin, clip, end, endLearning, unavailable
+            case thin, thinNoRecording, thinNoClips, clip, end, endLearning, unavailable
         }
 
         let state: State
@@ -84,24 +84,18 @@
         var body: some View {
             Group {
                 switch state {
-                case .thin:
-                    OwnerVoicePage(
-                        demoFixture: .init(
-                            status: OwnerVoiceStatus(state: .ready, exemplars: 1),
-                            candidates: Self.clips,
-                            hasPendant: true,
-                            feedbackEnabled: true
-                        )
+                case .thin, .thinNoRecording, .thinNoClips:
+                    HeyLifePage(
+                        pose: HeyLifePose(
+                            setup: .preview(verified: 1, refused: 4),
+                            voice: OwnerVoiceStatus(
+                                state: .ready, exemplars: 1, takesRecordings: state == .thinNoRecording ? false : nil),
+                            clips: state == .thinNoClips ? [] : Self.clips)
                     )
                     .sheetStack()
                 case .unavailable:
-                    OwnerVoicePage(
-                        demoFixture: .init(
-                            status: OwnerVoiceStatus(state: .unavailable, exemplars: 0),
-                            candidates: [],
-                            hasPendant: false,
-                            feedbackEnabled: false
-                        )
+                    HeyLifePage(
+                        pose: HeyLifePose(stage: .refused(OwnerVoiceStatus(state: .unavailable).unavailableLine))
                     )
                     .sheetStack()
                 case .clip:

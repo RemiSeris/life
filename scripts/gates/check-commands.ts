@@ -16,8 +16,8 @@ const cacheFlags = cacheArgs
 const TEST_WORKERS = { landing: 8, push: 6, static: 4 };
 const VOICE_WORKERS = { landing: 6, push: 3 };
 const ios = "apps/ios";
-const mac = "apps/voice-quiet";
 const lifeMac = "apps/mac";
+const lifeMacBuild = `--jobs 4 --package-path ${lifeMac} --scratch-path .build/life-mac --cache-path '${spmCache}' ${cacheFlags}`;
 const TEST_ROOTS = [
   "./apps/server/src/",
   "./scripts/",
@@ -76,8 +76,8 @@ const sharedSteps: Record<string, string[]> = {
 };
 
 const xcodebuild = phoneBuildCommand();
-// The phone, the Mac helper and Life.app build on a Mac only, and only when a branch touches them or what they
-// read; otherwise the gate says it skipped them. The Android app is parked: its own gradle build, outside the gate.
+// The phone and Life.app build on a Mac only, and only when a branch touches them or what they
+// read; otherwise the gate says it skipped them. Android has its own run: `.github/workflows/android.yml`.
 const macSteps: Record<
   (typeof SWIFT_SERIAL)[number] | "swift format",
   string[]
@@ -90,7 +90,6 @@ const macSteps: Record<
     "--recursive",
     "--parallel",
     ios,
-    mac,
     lifeMac,
   ],
   "swift test": [
@@ -100,24 +99,11 @@ const macSteps: Record<
   ],
   // Every test target of Life.app: what it decodes (`LifeAppWire`, against the fixtures the server's tests write) and its
   // rules (`LifeAppCore`); after the build, so Sparkle is there.
+  // A quiet build that fails says only "Build failed": it runs once more aloud, for the compiler's errors.
   "swift test life": [
     "sh",
     "-c",
-    `bun scripts/packaging/app.ts --sparkle && swift build --target LifeEventKit --jobs 4 --package-path ${lifeMac} --scratch-path .build/life-mac --cache-path '${spmCache}' ${cacheFlags} --quiet && swift test --jobs 4 --package-path ${lifeMac} --scratch-path .build/life-mac --cache-path '${spmCache}' ${cacheFlags} --quiet`,
-  ],
-  "swift test mac": [
-    "swift",
-    "test",
-    "--jobs",
-    "4",
-    ...cacheArgs,
-    "--package-path",
-    mac,
-    "--scratch-path",
-    ".build/voice-quiet",
-    "--cache-path",
-    spmCache,
-    "--quiet",
+    `bun scripts/packaging/app.ts --sparkle && { { swift build --target LifeEventKit ${lifeMacBuild} --quiet && swift build --build-tests ${lifeMacBuild} --quiet; } || { swift build --build-tests ${lifeMacBuild}; false; }; } && swift test ${lifeMacBuild} --quiet`,
   ],
   xcodebuild,
 };

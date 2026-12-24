@@ -1,11 +1,14 @@
 import { Command } from "commander";
 
 import { readThreadVisualFromStore } from "../../agent-service-reads/thread-reads";
-import { isMeasuredCopy } from "../../core/clock";
-import { OwnerInstruction } from "../../memory/ledger/instructions";
-import { applyRuleToOpenMatters } from "../../memory/ledger/rule-matches";
+import { clock, isMeasuredCopy } from "../../core/clock";
+import { readsOnce } from "../../memory/lookups/find-refs";
+import { readChatsPage } from "../../memory/lookups/words";
+import { OwnerInstruction } from "../../memory/matters/instructions";
 import { matterOpsOf } from "../../memory/matters/matter-controls";
-import { answerRequestForOwner } from "../../memory/owner-requests/answer-owner-request";
+import { applyRuleToOpenMatters } from "../../memory/matters/rule-matches";
+import { answerRequestForOwner } from "../../memory/needs-owner/answer-owner-request";
+import { lookAtOwnerSteps } from "../../memory/observer/owner-step-look";
 import { ownerRequestsText } from "../../memory/owner-requests/owner-request-text";
 import { OwnerAnswerInput } from "../../memory/owner-requests/owner-request-version";
 import { TYPED_ANSWER_REFUSAL } from "../../memory/owner-requests/request-submission";
@@ -13,17 +16,18 @@ import { isOwnerComposedMessage } from "../../memory/owner-requests/submitted-re
 import { readAll } from "../../memory/owner-requests/submitted-request-state";
 import { readPlacesVisited } from "../../memory/people/places";
 import { changeFeed, readObservation } from "../../memory/reads/changes";
-import { readsOnce } from "../../memory/reads/find-refs";
 import { openById } from "../../memory/reads/open-by-id";
 import { area, topicsOf } from "../../memory/reads/read-area-page";
 import { day } from "../../memory/reads/read-day";
 import { readSourceUse, sourceUseText } from "../../memory/reads/source-use";
-import { readChatsPage } from "../../memory/reads/words";
 import { runs } from "../../memory/runs/run-log";
-import { locked } from "../../memory/store/memory-lock";
+import { nightLocked } from "../../memory/store/memory-lock";
 import { isDay } from "../../memory/time/zone-time";
 import { DAYS } from "../../memory/units/gather";
 import { deleteFromMemoryAndTodoItems } from "../acts/deletion-door";
+import { spendGuard } from "../health/spending";
+import { prepareFirstMessage } from "../life-thread/first-message";
+import { deletionThreadReads } from "../life-thread/life-thread";
 import { recordHisCorrection } from "../matters/correct-matter";
 import { readPeopleAndOrganizations } from "../matters/matter-rows";
 import { hostObserverReaders } from "../matters/observer-readers";
@@ -33,17 +37,16 @@ import type {
   ProcessingStepOptions,
 } from "../night/processing-steps";
 import { PROCESSING_STEPS, stepContext } from "../night/processing-steps";
-import { readPublishedMeeting } from "../outputs/appointments-calendar";
 import {
   readOpenRequestForOwner,
   readOpenRequests,
-} from "../owner-requests/inbox";
+} from "../open-requests/open-requests";
+import { readPublishedMeeting } from "../outputs/appointments-calendar";
 import { searchFor } from "../search/search-worker";
 import { changeSetting } from "../settings/settings-gate";
-import { spendGuard } from "../status/spending";
 import type { ExitSlot } from "./cli-output";
 import { addSub } from "./cli-output";
-import { lookAt, writeWaitChecks } from "./matter-look-commands";
+import { asked, lookAt, writeWaitChecks } from "./matter-look-commands";
 import { runNightlyCommand } from "./nightly-command";
 import { rebuildDerived } from "./rebuild-derived";
 
@@ -54,7 +57,7 @@ import { rebuildDerived } from "./rebuild-derived";
 async function runLockedStep(
   run: () => Promise<{ failed: number }>
 ): Promise<0 | 1> {
-  const summary = await locked(run);
+  const summary = await nightLocked(run);
   if (!summary) {
     return 1;
   }
@@ -202,6 +205,11 @@ function buildMemoryCommand(slot: ExitSlot): Command {
     }
   }
 
+  // What Life would say first now: a dry run, so nothing is kept for his next opening and no lock is taken.
+  addSub(m, "first-message", slot, async () => {
+    await spendGuard();
+    return await json(prepareFirstMessage(clock(), true));
+  });
   addSub(
     m,
     "answer-request-for-owner <ref> <option> [note...]",
@@ -317,7 +325,8 @@ function buildMemoryCommand(slot: ExitSlot): Command {
         console.log(
           JSON.stringify(
             await deleteFromMemoryAndTodoItems(
-              opts.dry ? { ...said, confirm: undefined } : said
+              opts.dry ? { ...said, confirm: undefined } : said,
+              deletionThreadReads
             ),
             undefined,
             1
@@ -365,9 +374,35 @@ function buildMemoryCommand(slot: ExitSlot): Command {
     slot,
     (
       rest: string[],
-      v: { limit?: string; moves?: boolean; parallel?: string },
+      v: {
+        dry?: boolean;
+        limit?: string;
+        moves?: boolean;
+        ownerSteps?: boolean;
+        parallel?: string;
+      },
       cmd: Command
     ) => {
+      if (v.dry === true && v.ownerSteps !== true) {
+        cmd.outputHelp({ error: true });
+        return 2;
+      }
+      if (v.ownerSteps === true) {
+        return json(
+          lookAtOwnerSteps({
+            dry: v.dry,
+            limit: count(v.limit),
+            mayStart: asked,
+            // A long dry run cut short still leaves what it found. His words: never outside a dry run.
+            ...(v.dry === true && {
+              onGroup: (group) => {
+                process.stderr.write(`${JSON.stringify(group)}\n`);
+              },
+            }),
+            readers: hostObserverReaders(),
+          })
+        );
+      }
       if (rest.length === 0 && !v.moves) {
         cmd.outputHelp({ error: true });
         return 2;
@@ -384,7 +419,15 @@ function buildMemoryCommand(slot: ExitSlot): Command {
         )
       );
     },
-    { options: ["--moves", "--limit <n>", "--parallel <n>"] }
+    {
+      options: [
+        "--moves",
+        "--owner-steps",
+        "--dry",
+        "--limit <n>",
+        "--parallel <n>",
+      ],
+    }
   );
 
   addSub(m, "mentions", slot, async () => {
@@ -540,4 +583,4 @@ function buildMemoryCommand(slot: ExitSlot): Command {
   return m;
 }
 
-export { buildMemoryCommand, PROCESSING_COMMANDS, runLockedStep };
+export { buildMemoryCommand, PROCESSING_COMMANDS };

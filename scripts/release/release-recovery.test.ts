@@ -67,6 +67,15 @@ describe("release-recovery", () => {
     expect(result.read("relay.released")).not.toBe(result.head);
     expect(result.read("release.log")).toContain("restored and verified");
   });
+
+  // Regression case: release-relay-probe-waits-for-wake (23 Dec 2026): the push relay's machine was asleep and leased by
+  // the deploy, so one probe failed and a good image was rolled back before it ever started.
+  it.concurrent("release-relay-probe-waits-for-wake: a relay still asleep after its deploy is probed again, not rolled back", async () => {
+    const result = await release({ diverged: false, probesAsleep: 3 });
+    expect(result.read("relay.released")).toBe(result.head);
+    expect(result.read("relay.failed")).toBe("");
+    expect(result.calls).not.toContain("--rollback");
+  });
 });
 
 describe("release-blocked", () => {
@@ -105,7 +114,7 @@ describe("release-blocked", () => {
     expect(later.calls).toContain("repair-agent Unblock the push relay");
   });
 
-  it.concurrent("release-recovery-failed-holds: a failed recovery holds every release until resume", async () => {
+  it.concurrent("release-recovery-failed-holds: a failed recovery holds every release of its lane until resume", async () => {
     // regression case: release-recovery-failed-holds
     const result = await release({
       diverged: false,
@@ -114,7 +123,7 @@ describe("release-blocked", () => {
       hasWebToo: true,
     });
     expect(result.read("release.log")).toContain("web and after wait");
-    expect(result.read("hold")).toContain("push relay: restoring");
+    expect(result.read("relay.recovery")).toContain("push relay: restoring");
     expect(result.calls).not.toContain("fly deploy apps/web-relay");
   });
 

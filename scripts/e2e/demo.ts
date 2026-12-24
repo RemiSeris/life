@@ -8,7 +8,7 @@ import { pathInside } from "@life/server/src/core/path-inside";
 import { LIFE_STATE_DIR, OWNER_DATA_DIR } from "@life/server/src/core/paths";
 import { execOk } from "@life/server/src/core/proc";
 import { EPISODES_PROMPT } from "@life/server/src/memory/episodes/episodes";
-import { policyHashOf } from "@life/server/src/memory/ledger/instructions";
+import { policyHashOf } from "@life/server/src/memory/matters/instructions";
 import type { PageLine } from "@life/server/src/memory/pages/page-format";
 import {
   layoutOf,
@@ -154,7 +154,7 @@ interface Demo {
   source: "git" | "mail" | "voice" | "whatsapp";
   title: string;
 }
-/** The new matter's day: two days before the demo is made, so it is offered for five more. */
+/** The new matter's day: two days before the demo is made. */
 const tapDay = daysBefore(clock().toISOString().slice(0, 10), 2);
 const TAP: Demo = {
   at: `${tapDay} 09:30`,

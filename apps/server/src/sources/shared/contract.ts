@@ -1,44 +1,14 @@
-import type { FilePart } from "../../core/chat-file-token";
-import { within } from "../../core/lists";
 import type { ShapeReport } from "../../core/shape-report";
 import type { SourceName } from "../../core/source-name";
-import type { Photo, SourceEvent, SourceFile } from "../../records/source";
-import type {
-  ChangeCursor,
-  ChatCursor,
-  ChatFile,
-  ChatMessage,
-  ChatSummary,
-  ReadThrough,
-} from "../../wire/chat-message";
+import type { SourceEvent, SourceFile } from "../../records/source";
 import type { IntegrationTerms } from "../../wire/integration";
-import type { ChatOpenFacts, Network, ReachHandles } from "./networks";
-import { normalizedRecipientsOf } from "./normalize";
-
-/** How a Screen Time website stint is named: `web: <domain>`, beside app bundle ids. */
-export const WEB = "web: ";
-
-/** The words found in photos, as shown, in characters at most. */
-const OCR_MAX = 300;
-
-/** The words found in photos as shown: the first that fit `OCR_MAX` characters. */
-export const ocrText = (words: string[]) =>
-  within(words, OCR_MAX, (w) => w.length + 1).join(" ");
-
-const PHOTO_ADDRESS_WORDS = /[\s,]+/;
-
-/** The address of a photo when it says more than its place: not when the place holds it, or all its words. */
-export function addressBeyond({
-  address,
-  place,
-}: Pick<Photo, "address" | "place">) {
-  const known = place?.toLowerCase() ?? "";
-  return address
-    ?.split(PHOTO_ADDRESS_WORDS)
-    .some((w) => w && !known.includes(w.toLowerCase()))
-    ? address
-    : undefined;
-}
+import type { MessagingReads, SendPath } from "./chat-contract";
+import type {
+  ChatOpenFacts,
+  MapEntry,
+  Network,
+  ReachHandles,
+} from "./networks";
 
 // The source contract: what Life knows about each source, in one descriptor. Each reader exports its descriptor; the
 // registry (`memory/units/sources.ts`) lists them in cut order. Code asks a source's kind or what it can do, never its name.
@@ -92,105 +62,20 @@ export interface Copied {
 export interface AppStore {
   /** The app that writes it, kept open; none for a bridge (the bridges' one job keeps it running). */
   app?: string;
-  /** Single implementer (WhatsApp): current capture-blocking issue on the bridge archive, if any (`host/messaging/bridge-check.ts`). */
+  /** Single implementer (WhatsApp): current capture-blocking issue on the bridge archive, if any (`host/bridges/bridge-check.ts`). */
   captureIssue?: () => string | undefined;
   copies: string;
   /** Copies what is new into the archive (a chat's `messages` mark `MESSAGES_ARRIVED`, its `chatRows` `CHATS_CHANGED`), none for a store Life no longer copies. A copy over the network is async: the archive never waits on it to copy the other stores. */
   copy?: () => Copied | Promise<Copied>;
   deleted?: { media?: string };
+  /** Whether the first copy of all it holds is done, or there is nothing to copy; none: once its archive is there. */
+  hasFirstCopy?: () => boolean;
   /** Single implementer (WhatsApp): reads status or queues an explicit older-store history import (`host/commands/archive-command.ts`). */
   historyImport?: (action: "start" | "status") => {
     added: number;
     phase: string;
   };
 }
-/**
- * A card's draft as a send path takes it: `text`, `files` (in order, each its bytes, checked against the digest the card showed),
- * `onMessage` (a message's id as `read` gives it: replied to, or with `reaction` reacted to), `mentions` (senders as
- * `read` gives them, each an `@name` of `text`).
- */
-export interface Outgoing {
-  cc?: string;
-  /** A mail's `to` is its addresses, and its `chat`. */
-  chat: string;
-  files?: { bytes: Uint8Array; mime: string; name: string }[];
-  from?: string;
-  mentions?: { name: string; sender: string }[];
-  onMessage?: string;
-  reaction?: string;
-  subject?: string;
-  text?: string;
-  to?: string;
-}
-
-/**
- * What a chat takes besides text (`chat-takes.ts`): `reaction` true, or only these emoji; `edit` of his own message and
- * `unsend` of it for everyone, each within its window (seconds since it was sent; none: any age) and edits up to
- * `maxCount`; `typing` and `readReceipts`, whether his typing and his read receipts can reach it now.
- */
-export interface ChatTakes {
-  edit: false | { maxAgeS?: number; maxCount?: number };
-  file: boolean;
-  mentions: boolean;
-  reaction: boolean | string[];
-  readReceipts: boolean;
-  reply: boolean;
-  typing: boolean;
-  unsend: false | { maxAgeS?: number };
-}
-
-/** How one source sends a card's draft (.claude/rules/acts-and-sends.md, "Life sends only…"): asked when the card is, run on his answer. */
-export interface SendPath {
-  /** Why it can't send now (a bridge not added, not linked, not answering); none when it can. */
-  block: () => Promise<string | undefined>;
-  /**
-   * Replaces the text of his own message `id` with `text`: words leave, so only a card's send calls it
-   * (`draft-send-parts.ts`, for a draft with `replacesMessage`), within `takes(chat).edit`, checked again here. Throws
-   * `not sent: …` (nothing changed: refused, too old, no room) or `may have gone: …` (handed over, unconfirmed), like `send`.
-   */
-  edit?: (chat: string, id: string, text: string) => Promise<void>;
-  /** Whether every chat shares the same current capabilities, read afresh independently of chat changes. */
-  hasChatIndependentTakes?: boolean;
-  /** Of these chats, the ones it can send into today. */
-  holds: (chats: string[]) => string[];
-  /** Every key the archive may read one chat under (a 1:1 chat opened by its phone is read under the `@lid` the network then gives it), the chat's own first; none when a chat has one key. */
-  keysOf?: (chat: string) => string[];
-  /** How long a send of this draft may take, at most (its own waits added up): the app draws it. */
-  limitMs: (draft: Outgoing) => number;
-  /** Sends his read receipt up to message `id` (a chat act, `host/messaging/chat-acts.ts`). Throws `not done: …` or `may have happened: …`. */
-  markRead?: (chat: string, id: string) => Promise<void>;
-  /** The id `read` gives a message it sent into `chat`, from the id `send` returned (Matrix: a bare `$event` once the homeserver holds it); none where they are the same. */
-  messageIdOf?: (chat: string, id: string) => string;
-  /** For a chat it can open (a new 1:1 chat, a new issue): its name there, none when it has no such chat. */
-  opens?: (chat: string) => Promise<string | undefined>;
-  /** How `to` names a chat it can open, for the agent asking (with `opens`). */
-  opensHint?: string;
-  /** How many people a chat holds, him included, as its network keeps them (a draft's "N people"); none when it can't say. */
-  people?: (chat: string) => number | undefined;
-  /** What of this draft its chat can't take (what `takes` says no to, by `takesProblemOf`, then its own limits: a file of this kind or size…), asked again just before the send; none when it takes all. */
-  refusal: (draft: Outgoing) => Promise<string | undefined>;
-  /** Sends once per `txn`; the sent messages' ids once confirmed, in order, at least one (Life's own event ids where it knows them; a draft whose files go as several messages has one each). `onHanded` is called as the network or the app takes each message, before the wait to see it, with that message's id (Life's own, as the send returns them) where the path knows it already, so a chat page names it with its card the moment it can land. Throws `not sent: …` (nothing went) or `may have gone: …`. */
-  send: (
-    draft: Outgoing,
-    txn: string,
-    onHanded?: (ids?: readonly string[]) => void
-  ) => Promise<string[]>;
-  /** What a chat takes besides text: the one source of `refusal`'s reply, reaction, mention and file rules, and what `read_chat_history` tells an agent. Synchronous: one local read, never a network call. */
-  takes: (chat: string) => ChatTakes;
-  /** Shows (`on`, lapsing after 15 s unless renewed) or clears his typing in `chat` (a chat act). Throws `not done: …`; never confirmed. */
-  typing?: (chat: string, on: boolean) => Promise<void>;
-  /** Removes his own chat reaction `key` from message `id` (a chat act). Throws `not done: …` or `may have happened: …`. */
-  unreact?: (chat: string, id: string, key: string) => Promise<void>;
-  /**
-   * Deletes his own message `id` for everyone, resolving once its network confirms: his Undo (`unsendDraft`) or his
-   * unsend (a chat act), each only once `unsendLine` says it may now. Throws `not deleted: …` or `may not be deleted: …`. None where nothing can be
-   * unsent (mail; iMessage only through iMessage automation).
-   */
-  unsend?: (chat: string, id: string) => Promise<void>;
-  /** What the other side will see once `unsend` deletes a message sent at `sentAt`; none when the chat allows no delete now (too old, or never). */
-  unsendLine?: (chat: string, sentAt: string, now: Date) => string | undefined;
-}
-
 /** A message as its store first wrote it (`incoming`): its row there, its id as `read` gives it and its time. */
 export interface NewRow {
   at: string;
@@ -203,95 +88,6 @@ export interface Picture {
   bytes: Uint8Array;
   chat?: string;
   handles: string[];
-}
-
-/**
- * A chat source's reads for Messaging (glossary "messaging reads"): its chats and their pages, read live or from the
- * archive. Every read bounds `at` or reads through a `(chat, …)` index (`scripts/gates/source-query-plans.test.ts`). Ids are the ids
- * `read` gives; chats are canonical keys (`readChatKeyOf`).
- */
-export interface MessagingReads {
-  /**
-   * Rows past `from` in every table a chat page reads (messages, reactions, stickers, details, edit versions): the chats
-   * they moved and the messages, each by its read id and chat. Not `incoming`, which gives only a message's first row and
-   * feeds agents.
-   */
-  changed: (from: ChangeCursor) => {
-    chats: string[];
-    messages: { chat: string; id: string }[];
-    to: ChangeCursor;
-  };
-  /**
-   * The SQLite stores `changed` reads: while none moved (`readStoreStamp`), `changed` past where it last ended finds
-   * nothing, so a reader may skip it. None: `changed` is always asked.
-   */
-  changeStores?: string[];
-  /**
-   * Each chat's newest message, name, group flag and members, newest first: chats whose newest message is at or after
-   * `since` and before `before`, plus every chat in `chats` whatever its age.
-   */
-  chatList: (
-    since: Date,
-    before?: Date,
-    options?: { chats?: string[]; only?: true }
-  ) => ChatSummary[];
-  /**
-   * The chat a message belongs to, by its read id: for a source whose read id carries no chat key (iMessage's
-   * `imessage:<guid>`). None when the source's ids carry their chat (`idPartsOf`) or the message is not there.
-   */
-  chatOfMessage?: (id: string) => string | undefined;
-  /**
-   * The chat a homeserver room is (`/sync`): a bridged source answers for its portal rooms, WhatsApp for its bridge's.
-   * None for a room it doesn't own.
-   */
-  chatOfRoom?: (room: string) => string | undefined;
-  /** Where `changed` would end now, read at once (no row read): a first pass starts from here, history being no news. */
-  end: () => ChangeCursor;
-  /** The file a chat file token names, read now; none when the message or that part is gone. */
-  fileOf: (chat: string, id: string, part: FilePart) => ChatFile | undefined;
-  /** True when historical `read()` rows carry the chat's live current title instead of a per-message archived title (e.g. iMessage `chat.display_name`). */
-  hasLiveOnlyChatName?: boolean;
-  /**
-   * For a store that changes rows in place (iMessage, native WhatsApp): one fingerprint per chat with messages in the
-   * last 7 days, read live, over receipts, unread counts, edits and unsends. None where every change is a new row.
-   */
-  inPlace?: () => Map<string, string>;
-  /** The store files whose change means `inPlace` may have moved, read by stat (the apps hold them open). */
-  inPlaceFiles?: string[];
-  /** Exact messages read together for search's source re-check, under their canonical chat keys. */
-  messagesById?: (messages: { chat: string; id: string }[]) => ChatMessage[];
-  /**
-   * One chat's messages newest first: strictly before or after an `(at, id)` cursor, the newest without one, or centred
-   * on the message `around` (a read id).
-   */
-  page: (
-    chat: string,
-    at: { after?: ChatCursor; around?: string; before?: ChatCursor },
-    limit: number
-  ) => ChatMessage[];
-  /**
-   * The chat key rule read once: the canonical key of any key a chat is stored or drafted under (WhatsApp folds a `@lid`
-   * to its phone JID; else itself). Read it once per call and apply it to every key.
-   */
-  readChatKeyOf: () => (key: string) => string;
-  /** One chat's source events in `[since, before)`, oldest first, read chat-scoped without materializing other chats. */
-  readEvents?: (chat: string, since: Date, before?: Date) => SourceEvent[];
-  /** Read through, live from the network's own store, of each chat given (canonical keys). */
-  readThrough: (chats: string[]) => Map<string, ReadThrough>;
-  /** Single implementer (iMessage): reads Messages.app typing indicator for open watch leases (`host/messaging/chat-sync.ts`). */
-  readTyping?: (chat: string) => Promise<boolean | undefined>;
-  /**
-   * The chat's newest title proven to exist before `before` (from archived rows with both `at < before` and
-   * `seenAt < before`, excluding rows where `isHiddenId(readId)` is true). None when the source cannot prove
-   * historical titles or no qualifying row exists.
-   */
-  titleBefore?: (
-    chat: string,
-    before: Date,
-    isHiddenId: (id: string) => boolean
-  ) => string | undefined;
-  /** Every text version of one message, oldest first, each with its edit's instant; empty when it was never edited. */
-  versions: (chat: string, id: string) => { at: string; text: string }[];
 }
 
 /** When a message was written, by its id: its versions' first and last instants, which its source's `read` then reads. */
@@ -333,6 +129,8 @@ export interface ExportConversation {
 export interface JudgedImportPlan {
   after: Map<string, { first: ExportConversation; latest: ExportConversation }>;
   changed: { before?: ExportConversation; now: ExportConversation }[];
+  /** These very bytes are kept already: `changed` is planned again as a crash may have left it, and nothing is new. */
+  isHeld: boolean;
   keep: () => void;
   merged: ExportConversation[];
   source: SourceName;
@@ -347,7 +145,7 @@ export interface ExportDoor {
   drainPending?: (ctx: {
     atWallOf: (copiedAt: string) => (day: string, hm: string) => string;
     ownerNames: string[];
-  }) => { added: number; failed: ShapeReport[] };
+  }) => { added: number; failed: ShapeReport[]; left: number };
   /** What importing it would bring, counted, nothing kept; `isUnreadable` when Life can't read its shape. None for an imported source: memory counts what its judging would read (`dryRun`). */
   dry?: (
     path: string,
@@ -365,8 +163,12 @@ export interface ExportDoor {
     isKeptText: (text: string) => boolean;
     plan: (folder: string) => JudgedImportPlan;
   };
-  /** Keeps it in his data, never replacing an earlier one. */
-  keep: (path: string, ctx: ExportContext) => KeptExport;
+  /** Keeps it in his data, never replacing an earlier one. `requireMessages`: refuses one Life reads no message in. */
+  keep: (
+    path: string,
+    ctx: ExportContext,
+    options?: { requireMessages?: boolean }
+  ) => KeptExport;
   /** The kept copies Life cannot read now, each with its shape report and when it was copied: reported as paused (`offerPausedImportReports`). `dirs` names other places than his data's own (a test). */
   paused?: (dirs: { archive?: string; data?: string }) => {
     at: string;
@@ -408,7 +210,7 @@ export interface FileBytesReader {
   read: (file: SourceFile) => Buffer | undefined | Promise<Buffer | undefined>;
 }
 
-/** Single implementer (iMessage): runs the live Messages.app automation self-test (`host/setup/mac-access.ts`). */
+/** Single implementer (iMessage): runs the live Messages.app automation self-test (`host/platform/mac-access.ts`). */
 export type AutomationProver = (ownHandles: readonly string[]) => Promise<
   {
     act: "edit" | "reaction" | "read" | "reply" | "typing" | "unsend";
@@ -451,10 +253,12 @@ export type Descriptor = {
     idOfMessage: (message: string) => string | undefined;
     readSkipped: (ids: readonly string[]) => ReadonlySet<string>;
   };
-  /** Single implementer (WhatsApp): linked-device archive appender and text-upload import door (`host/windows/whatsapp-live.ts`, `host/windows/whatsapp-import.ts`, `host/setup/connect-whatsapp.ts`). */
+  /** Single implementer (WhatsApp on Windows): the old text-only link until the bridge replaces it (`append`, `isReplaced`), and the account it asks about (`askedLogin`, `adopt`: his Yes) (`host/platform/whatsapp-live.ts`, `host/windows/whatsapp-move.ts`). */
   linked?: {
+    adopt: (login: string) => boolean;
     append: (value: unknown, archive?: string) => boolean;
-    keepExport: (path: string, ctx: ExportContext) => KeptExport;
+    askedLogin: () => string | undefined;
+    isReplaced: () => boolean;
   };
   /** Mail accounts owned by this source (`mail`, `gmail`), composed by `memory/units/sources.ts` for event filters and the send guard. */
   ownAccounts?: () => {
@@ -479,9 +283,9 @@ export type Descriptor = {
     ) => WaitingPhoto[];
     writeDescriptions: (rows: PhotoDescriptionRow[], path?: string) => void;
   };
-  /** Single implementer (iMessage): runs the live Messages.app automation self-test (`host/setup/mac-access.ts`). */
+  /** Single implementer (iMessage): runs the live Messages.app automation self-test (`host/platform/mac-access.ts`). */
   proveAutomation?: AutomationProver;
-  /** Full imported conversation by id (`claude`, `chatgpt`), for `memory/reads/find-refs.ts` and `memory/reads/words.ts`. */
+  /** Full imported conversation by id (`claude`, `chatgpt`), for `memory/lookups/find-refs.ts` and `memory/lookups/words.ts`. */
   readConversation?: (id: string) => ExportConversation | undefined;
   /** On-demand bytes of a source-managed file (`mail` .emlx parts, `gmail` raw attachments), for `memory/units/message-files.ts`. */
   readFileBytes?: FileBytesReader;
@@ -495,12 +299,18 @@ export type Descriptor = {
   group?: (chat: string) => boolean;
   /** The handle a 1:1 chat's key holds (who wrote a fact that predates `speakerFrom`). */
   handleOf?: (key: string) => string | undefined;
-  /** The network's own link that opens a 1:1 chat with a handle (WhatsApp's `wa.me`, Messages' `sms:`, Telegram's `t.me`, Mail's `mailto:`); none for a handle it can't open, or a network without one. */
+  /** Whether a bridge's own record names a room a group (its portal has no one other person): then never 1:1, however few are left in it. */
+  isPortalGroup?: (key: string) => boolean;
+  /** The one other person's id in a bridged 1:1 room, from its bridge's portal; none for a group, or a room the bridge doesn't have. */
+  portalHandleOf?: (key: string) => string | undefined;
+  /** The network's own link that opens a 1:1 chat with a handle (WhatsApp's `wa.me`, Messages' `sms:`, Telegram's `t.me`, Mail's `mailto:`); none for a handle it can't open, or a network without one (reach then opens the chat in Life's own Messaging). */
   chatLinkOf?: (handle: string) => string | undefined;
   /** The exact thread in the app on his phone (glossary "chat open link"); none when no link opens it, so `appOpenUrl` does. Not `chatLinkOf`. */
   chatOpenOf?: (c: ChatOpenFacts) => string | undefined;
   /** The name the network itself shows for a sender who is in no one's contacts (WhatsApp's push name); none when it shows none. Read from the network's own store, never stored. */
   shownNameOf?: (handle: string) => string | undefined;
+  /** Single implementer (WhatsApp): a message's words as its chat page shows them, without the line its bridge writes over a forward. */
+  shownTextOf?: (text: string) => string;
   /**
    * For a chat or mail source with an ordered store: the messages its store first wrote from row `from` on (none
    * without one), oldest row first, and one past its last row (`events.ts`). An edit, a delete or a second copy of a message is not a new
@@ -533,6 +343,15 @@ export type Descriptor = {
   macOnly?: true;
   /** What he calls it. */
   label: string;
+  /** Its place on the computer overview's map, or false: decided for each source, so none is left off by mistake. */
+  onMap: MapEntry | false;
+  /** What Settings calls it in the lists of sources, where that is not its `label`. */
+  settingsLabel?: string;
+  /**
+   * What Activity calls it after "Read" or "Saved" (`host/status/activity-words.ts`), where that is not its name on the
+   * map; `saved`: what one saved unit of it is, for "Saved 2 notes".
+   */
+  activity?: { name?: string; saved?: string };
   /**
    * Its senders are phones or emails however written, a bare number too (Messages, the Phone app; Photos' pictured
    * people, a Contacts field or a name): read through their contact key (`writtenContactKeyOf`). Without it a bare
@@ -599,12 +418,3 @@ export interface SentMail {
   id: string;
   subject: string;
 }
-
-/** Whether `recipients` (one address a line, as Mail and the Gmail archive keep them) holds any of `addresses`, case aside. */
-export const isSentToAny = (
-  recipients: string | null,
-  addresses: readonly string[]
-) => {
-  const to = new Set(normalizedRecipientsOf(recipients));
-  return addresses.some((a) => to.has(a.toLowerCase()));
-};

@@ -18,9 +18,9 @@ struct SettingStepper: View {
                 step(-step, mark: .minus, label: PhoneCopy.less)
                 step(step, mark: .plus, label: PhoneCopy.more)
             }
-            .pillFill(Palette.wash)
+            .glassEffect(.control.interactive(), in: .capsule)
         }
-        .sensoryFeedback(.selection, trigger: value)
+        .haptic(.selection, trigger: value)
     }
 
     private func step(_ by: Int, mark: Glyph.Mark, label: String) -> some View {

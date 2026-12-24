@@ -15,7 +15,7 @@ import { recentEvents } from "../../core/log";
 import * as platform from "../../core/platform";
 import { setSettings } from "../../core/settings";
 import { ASK_TOLD } from "../../events/events";
-import { ask as recordAsk } from "../../host/owner-requests/asks";
+import { ask as recordAsk } from "../../host/acts/asks";
 import { agentQuestionsNow } from "../../memory/owner-requests/submitted-requests";
 import { readAgentTurnContext } from "../assignments/agent-packet";
 import { register } from "../assignments/assignment-writes";
@@ -138,6 +138,7 @@ const ask = (question: string) => ({
     { id: "no", label: "No" },
   ],
   question,
+  push: "none",
   recommended: "yes",
   title: "a test",
 });
@@ -451,9 +452,9 @@ test("the spending stop inside a turn: under it nothing; at it the line, the tur
 
 test("a matter's cap is its latest budget: at it the line offers one more step from what was spent; his answer gives it (spending-step-spent-before-start); a budget recorded after a stop is its own number", async () => {
   const { appendOwnerInstruction } =
-    await import("../../memory/ledger/apply-instruction");
+    await import("../../memory/matters/apply-instruction");
   const { answerSubmittedRequest } =
-    await import("../../memory/owner-requests/answer-submitted-request");
+    await import("../../memory/needs-owner/answer-submitted-request");
   const { recordDelivered } =
     await import("../../memory/owner-requests/owner-request-delivery");
   const { submitAgentRequest } =
@@ -524,6 +525,7 @@ test("a matter's cap is its latest budget: at it the line offers one more step f
             context: "Spent 6.00 of 5.00; next stop 11.00.",
             deadline: new Date(Date.now() + 86_400_000).toISOString(),
             options,
+            push: "now",
             question: "Continuer le site de la boulangerie ?",
             recommended,
             title: "Bakery site spending stop",

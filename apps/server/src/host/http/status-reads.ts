@@ -4,26 +4,43 @@ import { z } from "zod";
 import { isAbortError } from "../../core/proc";
 import { notDone, Refused } from "../../core/refused";
 import { same } from "../../core/secret";
+import { readOwnerSituationNow } from "../../memory/pages/situation-reads";
+import { isoDate } from "../../records/fields";
 import {
   readVoiceSecrets,
   secretOf,
-} from "../../sources/voice-server/voice-server-call";
+} from "../../voice-server/voice-server-call";
+import { NetworkSignIn, signInToNetwork } from "../bridges/network-sign-in";
 import { HEADERS, LOCAL_PORT, text } from "../connector/connector-http";
 import { localAdmission } from "../connector/local-key";
 import { isPairedPhoneClient } from "../connector/oauth-store";
+import { HALF_STARTED, hasGatewayStartFailed } from "../health/gateway-start";
+import type { Integration } from "../integrations/integrations";
 import { integrationsNow } from "../integrations/integrations";
-import { NetworkSignIn, signInToNetwork } from "../messaging/network-sign-in";
-import { readSignedInSite } from "../owner-requests/sign-in-by-his-word";
-import { SiteUse } from "../owner-requests/signed-in-site-call";
-import { readEmbedderModelStatus } from "../processes/embedder-model";
-import { changeSetting } from "../settings/settings-gate";
 import {
   acknowledgeComputerHandoffs,
   clearComputerHandoff,
   readComputerHandoffsReply,
-} from "../setup/computer-handoffs";
+} from "../platform/computer-handoffs";
+import { readEmbedderModelStatus } from "../processes/embedder-model";
+import { runningMattersInWorker } from "../search/search-in-worker";
+import { changeSetting } from "../settings/settings-gate";
 import { openComputerHandoffAction } from "../setup/open-computer-handoff";
-import { readMigrationProgress } from "../status/recovery-handshake";
+import { readSignedInSite } from "../site-sign-in/sign-in-by-his-word";
+import { SiteUse } from "../site-sign-in/signed-in-site-call";
+import { ActivityWordsQuery, readActivityWords } from "../status/activity-page";
+import {
+  ActivityQuery,
+  readActivityContent,
+  readActivityEvents,
+  readActivitySummary,
+} from "../status/host-activity";
+import { createOverview } from "../status/read-overview";
+import { readActivityText } from "../status/saved-conversation-text";
+import {
+  isBeforeWriteBoundary,
+  readMigrationProgress,
+} from "../updates/recovery-handshake";
 import { answerSetupAsk, SetupAsk, webAddressStatus } from "./web-address";
 
 const HandoffAckBody = z
@@ -34,15 +51,43 @@ const EmbedderToggleBody = z.object({ enabled: z.boolean() }).strict();
 
 // The Mac app's local port (`LOCAL_PORT`, loopback only, never exposed to any tunnel or MacLink):
 // - `GET /status/integrations`: the integrations (`host/integrations/integrations.ts`), as JSON for Life.app's setup window and menu.
+// - `GET /status/activity` (one day by the hour), `/status/activity/events` (every line), `/status/activity/content` (the
+//   words behind one): everything this host does (`host/status/host-activity.ts`), for the app on this computer alone.
+// - `GET /status/overview` (Life's window: every node with its words, state and button), `/status/overview/activity` (the
+//   log in plain words), `/status/overview/words` (one saved conversation, for reading): `wire/overview.ts`, same readers.
 // - `GET /status/embedder`, `POST /status/embedder`: disk-derived on-demand semantic search model download status and tap-initiated Pause/Resume via `settings-gate.ts`.
-// - `POST /network/sign-in`: one local bridge sign-in step (`host/messaging/network-sign-in.ts`), never on `/mcp`.
+// - `POST /network/sign-in`: one local bridge sign-in step (`host/bridges/network-sign-in.ts`), never on `/mcp`.
 // - `GET /web-address`, `POST /web-address`: the web address's status and setup's asks (`web-address.ts`): only the
 //   gateway holds the Mac link the relay is asked through.
 // - `POST /sign-in/use`: the agent tool server's use of a card's signed-in browser (`readSignedInSite`), which lives here;
 //   the card is checked again before each use.
+// - `GET /running-matters`: the agent service's read of the running matters (`callRunningMatters`), in a worker
+//   (`runningMattersInWorker`): read cold on this thread they freeze every request of his phone for seconds.
+// - `GET /owner-situation`: its read of his situation (`callOwnerSituation`), as his own page shows it now.
 // Every route is admitted by `localAdmission` first: the loopback `Host`, no browser `Origin`, and the local key. Sign-in answers are never echoed in errors or logged.
 
+const ActivityContentQuery = z
+  .object({
+    from: z.coerce.number().int().min(0).optional(),
+    id: z.string().min(1).max(200),
+  })
+  .strict();
+
 const BEARER = /^Bearer /;
+
+/** Life's own row in the menu while it is half started. */
+const HALF_STARTED_ROW: Integration = {
+  group: "ai",
+  icon: "life",
+  id: "life-start",
+  isHiddenInSetup: true,
+  name: "Life",
+  privacy: "Life keeps trying on its own.",
+  requirements: [],
+  state: "broken",
+  value: { answer: "", ask: "" },
+  why: HALF_STARTED,
+};
 
 /** Constant-time bearer check against voice's dedicated `pairedPhoneCheckToken` (never `localKey`). */
 function defaultPairedPhoneCheckRefusal(
@@ -82,7 +127,8 @@ export function createStatusReads(
   pairedPhoneCheck: {
     isPaired?: (clientId: string) => boolean;
     refusal?: (req: Request) => Promise<Response | null>;
-  } = {}
+  } = {},
+  isBeforeBoundary = () => isBeforeWriteBoundary()
 ) {
   const admit = localAdmission(port, refusal);
   const pairedAdmit = localAdmission(
@@ -94,6 +140,7 @@ export function createStatusReads(
   const ackHandoffs = handoffOps.ack ?? acknowledgeComputerHandoffs;
   const openHandoff = handoffOps.open ?? openComputerHandoffAction;
   const clearHandoff = handoffOps.clear ?? clearComputerHandoff;
+  const readOverview = createOverview(webAddressStatus);
   const pairedPhones = new Hono()
     .use(
       "*",
@@ -107,12 +154,69 @@ export function createStatusReads(
     );
   const localRoutes = new Hono()
     .use("*", async (c, next) => (await admit(c.req.raw)) ?? (await next()))
-    .get("/status/integrations", async () =>
-      Response.json(await readIntegrations(), { headers: HEADERS })
+    // Until an update that stores data differently may write, nothing here may convert or write first.
+    .use("*", async (c, next) =>
+      c.req.path !== "/status/migration" && isBeforeBoundary()
+        ? text("an update is starting, try again in a minute", 503)
+        : await next()
     )
+    .get("/status/integrations", async () => {
+      const rows = await readIntegrations();
+      return Response.json(
+        hasGatewayStartFailed() ? [HALF_STARTED_ROW, ...rows] : rows,
+        { headers: HEADERS }
+      );
+    })
     .get("/status/migration", () =>
       Response.json(readMigrationProgress(), { headers: HEADERS })
     )
+    .get("/status/activity", async (c) => {
+      const day = isoDate.optional().safeParse(c.req.query("day"));
+      return day.success
+        ? Response.json(await readActivitySummary(day.data), {
+            headers: HEADERS,
+          })
+        : text("not a day", 400);
+    })
+    .get("/status/activity/events", async (c) => {
+      const q = ActivityQuery.safeParse(c.req.query());
+      return q.success
+        ? Response.json(await readActivityEvents(q.data), { headers: HEADERS })
+        : text("not an activity query", 400);
+    })
+    .get("/status/activity/content", async (c) => {
+      const q = ActivityContentQuery.safeParse(c.req.query());
+      if (!q.success) {
+        return text("not a content query", 400);
+      }
+      const found = await readActivityContent(q.data.id, q.data.from);
+      return found
+        ? Response.json(found, { headers: HEADERS })
+        : text("nothing to open by this id", 404);
+    })
+    .get("/status/overview", async () => {
+      const overview = await readOverview();
+      // Its windows ask again, on their starting page or on what they show.
+      return overview === null
+        ? text("still reading", 503)
+        : Response.json(overview, { headers: HEADERS });
+    })
+    .get("/status/overview/activity", async (c) => {
+      const q = ActivityWordsQuery.safeParse(c.req.query());
+      return q.success
+        ? Response.json(await readActivityWords(q.data), { headers: HEADERS })
+        : text("not an activity query", 400);
+    })
+    .get("/status/overview/words", async (c) => {
+      const q = ActivityContentQuery.safeParse(c.req.query());
+      if (!q.success) {
+        return text("not a content query", 400);
+      }
+      const found = await readActivityText(q.data.id, q.data.from);
+      return found
+        ? Response.json(found, { headers: HEADERS })
+        : text("nothing to open by this id", 404);
+    })
     .get("/status/embedder", () =>
       Response.json(readEmbedder(), { headers: HEADERS })
     )
@@ -207,6 +311,16 @@ export function createStatusReads(
         { headers: HEADERS }
       );
     })
+    .get(
+      "/running-matters",
+      async () =>
+        new Response(await runningMattersInWorker(), {
+          headers: { ...HEADERS, "content-type": "application/json" },
+        })
+    )
+    .get("/owner-situation", () =>
+      Response.json(readOwnerSituationNow(), { headers: HEADERS })
+    )
     .get("/web-address", () =>
       Response.json(webAddressStatus(), { headers: HEADERS })
     )

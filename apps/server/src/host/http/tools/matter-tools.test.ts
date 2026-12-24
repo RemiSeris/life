@@ -1,25 +1,28 @@
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
 
+import { z } from "zod";
+
 import { DAY } from "../../../core/clock";
 import { appendJsonl } from "../../../core/jsonl";
+import { setSettings } from "../../../core/settings";
 import { recordCorrection } from "../../../memory/corrections/record-corrections";
-import { oneMatter } from "../../../memory/matters/matter-list";
+import * as rule from "../../../memory/lookups/draft-shown";
 import * as matters from "../../../memory/matters/matters";
+import { oneMatter } from "../../../memory/needs-owner/matter-list";
+import { submitOwnerRequest } from "../../../memory/needs-owner/submit-owner-request";
 import { recordDelivered } from "../../../memory/owner-requests/owner-request-delivery";
-import { submitOwnerRequest } from "../../../memory/owner-requests/submit-owner-request";
 import { OWNER_REQUESTS } from "../../../memory/owner-requests/submitted-request-events";
-import * as rule from "../../../memory/reads/draft-shown";
 import {
   CORRECTIONS,
   LEDGER,
   MATTER_LOG,
 } from "../../../memory/store/memory-paths";
 import { LedgerEntry } from "../../../records/ledger-entry";
-import * as speakers from "../../../sources/voice-server/voice-server-speakers";
 import { rpc, token } from "../../../test-data/connector/mcp-test-harness";
 import { action } from "../../../test-data/record-fixtures";
 import { seedMatterEvents } from "../../../test-data/test-matters";
+import * as speakers from "../../../voice-server/voice-server-speakers";
 import { readAgentsOnMatter } from "../../agents/registered-agents";
 import { matterRowsNowOf } from "../../matters/matter-rows";
 import { readMatterTalk } from "../../matters/matter-talk-read";
@@ -27,11 +30,11 @@ import {
   matterRequestsForOwnerOf,
   readOpenRequests,
   readPendingOwnerRequests,
-} from "../../owner-requests/inbox";
+} from "../../open-requests/open-requests";
 import { readMatterSpending } from "../../status/spending-read";
 
 // `read_matter` reads one matter's own lines and the requests without the voice server (2026-12-17, Ask Life read
-// latency): what it answers is what the whole book and the whole inbox give. Made-up matters throughout.
+// latency): what it answers is what the whole book and every open request give. Made-up matters throughout.
 
 const DRAFTED = "matter_0000000000d1";
 const CLOSING = "matter_0000000000d2";
@@ -129,8 +132,36 @@ afterAll(() => {
   }
 });
 
-/** `read_matter` as it read before: the matter from the whole book, its requests from the whole inbox. */
-const wholeReadOf = async (id: string, isHis: boolean): Promise<unknown> => {
+const Party = z.object({ name: z.string(), ref: z.string() });
+const WholeRead = z.looseObject({
+  history: z.array(
+    z.looseObject({ kind: z.string(), ref: z.string().optional() })
+  ),
+  people: z.record(z.string(), z.array(z.looseObject(Party.shape))).optional(),
+  steps: z.array(z.looseObject({ ref: z.string() })),
+});
+type WholeRead = z.infer<typeof WholeRead>;
+
+/** What an agent is spared: a step told in `steps` and the body told in `document` come once, people by name. */
+const asAgentReads = (whole: WholeRead) => {
+  const {
+    body: _body,
+    icon: _icon,
+    newestOpenStep: _newest,
+    situation: _situation,
+    ...rest
+  } = whole;
+  return {
+    ...rest,
+    history: whole.history.filter((h) => h.kind !== "step"),
+    ...(whole.people && {
+      people: z.record(z.string(), z.array(Party)).parse(whole.people),
+    }),
+  };
+};
+
+/** `read_matter` as it read before: the matter from the whole book, its requests from every open request. */
+const wholeReadOf = async (id: string, isHis: boolean): Promise<WholeRead> => {
   const matter = await oneMatter([id], {
     agentsOf: readAgentsOnMatter,
     spendingOf: readMatterSpending,
@@ -139,13 +170,15 @@ const wholeReadOf = async (id: string, isHis: boolean): Promise<unknown> => {
     throw new Error(`No matter ${id} in the whole book`);
   }
   const open = await readOpenRequests();
-  return JSON.parse(
-    JSON.stringify({
-      ...matterRowsNowOf([matter], open)[0],
-      ...readMatterTalk(matter.id),
-      requestsForOwner: matterRequestsForOwnerOf(open, matter.id, isHis),
-      spending: matter.spending,
-    })
+  return WholeRead.parse(
+    JSON.parse(
+      JSON.stringify({
+        ...matterRowsNowOf([matter], open)[0],
+        ...readMatterTalk(matter.id),
+        requestsForOwner: matterRequestsForOwnerOf(open, matter.id, isHis),
+        spending: matter.spending,
+      })
+    )
   );
 };
 
@@ -165,7 +198,7 @@ const read = async (
 };
 
 describe("read_matter", () => {
-  it("read-matter-scoped-parity: answers what the whole book and inbox give, to him and to an agent, by a matter's id or a step's", async () => {
+  it("read-matter-scoped-parity: answers what the whole book and open requests give, to him and to an agent, by a matter's id or a step's", async () => {
     // What the matter view leaves out, so the comparison below can tell: the draft's chat as its network shows it.
     expect(await wholeReadOf(DRAFTED, true)).toMatchObject({
       requestsForOwner: expect.arrayContaining([
@@ -180,10 +213,29 @@ describe("read_matter", () => {
       for (const isHis of [true, false]) {
         const answer = await read(id, isHis);
         expect(answer.isError, answer.text).toBe(false);
+        const whole = await wholeReadOf(id, isHis);
         expect(JSON.parse(answer.text), `${id} his:${isHis}`).toEqual(
-          await wholeReadOf(id, isHis)
+          isHis ? whole : asAgentReads(whole)
         );
       }
+    }
+  });
+
+  it("read-matter-hidden-step: a step from a source he hid is in neither its steps nor its history, for him or an agent", async () => {
+    setSettings({ memory: { hiddenSources: ["whatsapp"] } });
+    try {
+      for (const isHis of [true, false]) {
+        const shown = WholeRead.parse(
+          JSON.parse((await read(LONG, isHis)).text)
+        );
+        const { history, steps } = shown;
+        expect(JSON.stringify({ history, steps })).not.toContain(
+          "List the flat"
+        );
+        expect(steps.map((s) => s.ref)).toContain(SHARED);
+      }
+    } finally {
+      setSettings({ memory: null });
     }
   });
 
@@ -221,7 +273,7 @@ describe("read_matter", () => {
     );
   });
 
-  it("read-matter-on-the-rule: read_matter and read_pending_owner_requests show a card only as the one rule says (`readMatter`, `inbox`)", async () => {
+  it("read-matter-on-the-rule: read_matter and read_pending_owner_requests show a card only as the one rule says (`readMatter`, `openRequests`)", async () => {
     const ref =
       (await readOpenRequests()).find(
         (c) => c.group === "agent question" && c.matter?.id === DRAFTED
@@ -242,7 +294,7 @@ describe("read_matter", () => {
     expect(await pendingRefs()).toContain(ref);
     // The rule hides it from one reader at a time: each read follows its own.
     const real = rule.readDraftShown;
-    const hiding = (hidden: "inbox" | "readMatter") =>
+    const hiding = (hidden: "openRequests" | "readMatter") =>
       spyOn(rule, "readDraftShown").mockImplementation((reader, now) => {
         const isShown = real(reader, now);
         return (d) => reader !== hidden && isShown(d);
@@ -254,11 +306,11 @@ describe("read_matter", () => {
     } finally {
       matterHides.mockRestore();
     }
-    const inboxHides = hiding("inbox");
+    const openRequestsHide = hiding("openRequests");
     try {
       expect(await pendingRefs()).not.toContain(ref);
     } finally {
-      inboxHides.mockRestore();
+      openRequestsHide.mockRestore();
     }
   });
 });

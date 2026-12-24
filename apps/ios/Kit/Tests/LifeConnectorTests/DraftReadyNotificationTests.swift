@@ -13,6 +13,15 @@ import Testing
     #expect(!DraftReadyNotification.body(bubbles).contains("+2"))
 }
 
+@Test internal func aTitleSaysWhoItsDraftIsFor() {
+    for name in ["Mai", "Mai Tran", "The band is ready", "Draft for Mai"] {
+        #expect(DraftReadyNotification.name(inTitle: DraftReadyNotification.title(to: name)) == name)
+    }
+    for other in ["", "Reply to Mai", "Draft for  is ready".replacing("  ", with: " "), "Draft for Mai is ready soon"] {
+        #expect(DraftReadyNotification.name(inTitle: other) == nil)
+    }
+}
+
 @Test internal func itKeepsOnlyTheDigest() throws {
     let card: DraftReadyNotification.Kept = .init(
         digest: DraftReadyNotification.digest(of: ["Hi Mai"]), isSendable: true)
@@ -46,7 +55,7 @@ import Testing
         extra: #","draft":{"to":"Mai","channel":"whatsapp","bubbles":["On my way","Ten minutes"]},"#
             + #""networkIdentity":{"network":"WhatsApp","handle":"+66000000000"}"#)
     let note: OwnerRequestNotification = try #require(
-        OwnerRequestNotification.of(pushId: "0123456789abcdef", inbox: inbox([card])))
+        OwnerRequestNotification.of(pushId: "0123456789abcdef", in: pendingRequests([card])))
     #expect(note.title == DraftReadyNotification.title(to: "Mai"))
     let suite: String = "draft-wording-\(UUID())"
     let defaults: UserDefaults = try #require(UserDefaults(suiteName: suite))

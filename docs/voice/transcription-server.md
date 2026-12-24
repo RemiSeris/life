@@ -51,6 +51,8 @@ runs.
 The worker reads queued jobs oldest first and checks the transcription switch and quiet ranges again at dispatch.
 The local speech service supplies turns, language labels and words. See [Who transcribes](processing.md#who-transcribes)
 for the boundary between local and paid work. Interactive dictation has priority over waiting requests.
+While nothing listens for the speech service (down, restarting or still installing), a job stays queued and no attempt is
+counted. A service that answers with an error or too late gets three tries, then the job fails.
 
 On Windows and Macs without local speech support, an existing voice archive keeps the server available
 for transcripts, audio and spending even without cloud permission. Without an authorized provider or
@@ -77,13 +79,10 @@ authorization, with the usual preflight checks. No previous recording is reproce
   cutover left without pages is never bought again (`sources.handed_over_at`); the source's own jobs since its handover
   are judged by pages alone. Audio that starts before the Mac's first quiet range (`QUIET_RANGES_FROM`,
   2026-10-10 07:14 UTC) is covered too: no range hides the dictation it may hold.
-- Dictation never reaches MAI, checked twice on purpose. The cutter reads no fragment of a block that ends past
-  where the Mac vouches (`vouchedThrough` in `mac-socket.ts`), and withdraws a fragment a stored quiet range touches
-  (the Mac's dictation, the phone's playback): its row and audio go, and the feed lists it as a removed job with its
-  first page, so the phone sends those pages again without the range. The worker's `claim`, the one way to
-  MAI, checks the same again: a job past the Mac's mark waits queued, and a queued job a range touches (one
-  that came after its block closed) is withdrawn with its fragments. The first check costs one fragment, the second
-  the whole job. Every state the Mac sends starts the worker.
+- A quiet range never reaches MAI, checked twice on purpose. The cutter withdraws a fragment one touches: its row and
+  audio go, and the feed lists it as a removed job with its first page, so the phone sends those pages again without the
+  range. The worker's `claim`, the one way to MAI, checks again: a queued job a range touches (one that came after its
+  block closed) is withdrawn with its fragments. The first check costs one fragment, the second the whole job.
 
 ## Vocabulary and pricing
 
@@ -99,7 +98,7 @@ its words (`completed_at`). Beside it, the seconds from a chapter's end to its f
 ## The pipeline
 
 `GET /status/live` is the cheap part, for polling every 30 s (readers included): `pipeline`,
-`backup`, `mac`, `pendant`, `phoneHeartbeat`, `phones` (each iPhone's newest build), `switches`, a few small queries. `GET /status`
+`backup`, `mac`, `pendant`, `phoneHeartbeats` (each phone's newest), `phones` (each phone's build), `switches`, a few small queries. `GET /status`
 is the same, on demand, plus the scans of the last day (the archive's invariants, latency, chain steps, problems).
 `pipeline` holds:
 
@@ -126,7 +125,7 @@ The server runs on the owner's Mac, inside Life.app (`apps/server/src/host/proce
 binary, the SQLite file and the audio folder under `~/Library/Application Support/Life/voice`, listening on 127.0.0.1
 only. Phones
 reach it through Life's origin over the Mac link (iroh, by the Mac's key in the pairing link), or wherever Life's
-connector is served (`bun life connect` puts it on the owner's tailnet, `--public` too for ChatGPT and Claude.ai).
+connector is served (its web address, for ChatGPT and Claude.ai).
 
 - `bun run --cwd apps/voice-server build:server [out]` writes `voice-server`, one file with its migrations inside; it needs
   no Bun or checkout, and migrates its file at boot. `bun scripts/packaging/app.ts` puts it in the app.
@@ -141,6 +140,8 @@ connector is served (`bun life connect` puts it on the owner's tailnet, `--publi
 
 On a capable Mac, Life runs `apps/voice-identity` on loopback and supplies `IDENTITY_URL` and `IDENTITY_SECRET`.
 Local and hybrid transcription need this service even when speaker recognition is off.
+On Windows and smaller Macs with cloud transcription, it only recognizes voices, and the server also gets
+`IDENTITY_TRANSCRIPTION=off`: a local transcription job then stays queued, with no attempt spent.
 Turning off recognition sets `IDENTITY_RECOGNITION=off` and stops the server from collecting speaker samples.
 `GET /status/live` reports the sampler's configuration and last response under `identity`.
 See `docs/voice/providers.md` for standalone setup.
@@ -177,8 +178,7 @@ See `docs/voice/providers.md` for standalone setup.
   saved without some file (exit 3) is incomplete, stays retryable and never triggers retention. `GET /status` `backup.restic` gives
   the last snapshot and the last error; never the repository or the password (readers see `/status`).
 - To restore: `restic restore latest --host voice --tag daily,voice,complete --target <dir>`, then
-  `voice-server import <dir>/…/restic-staging` into an empty install (`apps/voice-quiet/README.md`, "Restoring a
-  backup"). To recover locally pruned cold raw packs, restore their `backup_files.cold_snapshot_id` snapshot
+  `voice-server import <dir>/…/restic-staging` into an empty install. To recover locally pruned cold raw packs, restore their `backup_files.cold_snapshot_id` snapshot
   (`restic restore <cold_snapshot_id> --target <dir>`, or `--host voice --tag cold-packs,voice,complete`).
 - Once a night after 04:00 in the owner's time zone (`tiering.ts`), the server tiers older audio locally:
   - 0–30 days (tier 0): raw packs and 24 kbps speech blocks stay untouched.

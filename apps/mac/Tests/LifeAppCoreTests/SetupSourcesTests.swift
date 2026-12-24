@@ -61,22 +61,29 @@ import Testing
         #expect(setup.step == .messaging && r.ran.isEmpty && setup.ticked.isEmpty)
     }
 
-    @Test("A Google return focuses setup, unticks on failure to avoid loops, and retries cleanly when re-ticked")
+    @Test("A refused Google stays ticked with its address, holds back no other source, and retries or is skipped")
     func googleReturn() async throws {
         let r = try Replay()
-        r.integrations = [try fixtureIntegration("source:notes", ["id": "google"])]
+        r.integrations = [
+            try fixtureIntegration("source:notes", ["id": "google"]),
+            try fixtureIntegration("source:notes", ["id": "source:mail"]),
+        ]
+        r.replies["settings"] = (0, #"{"sources":[]}"#, "")
         let setup = r.setup(step: .sources)
         defer { r.supervisor.stop(); setup.pause() }
         await setup.refresh()
-        setup.toggle(r.integrations[0])
+        for row in setup.sourceIntegrations { setup.toggle(row) }
         setup.googleEmail = "a@example.test"
         r.replies["connect-google a@example.test"] = (1, "", "Could not check Google permissions. private detail")
         await setup.connectOrAdvance()
-        #expect(setup.sourceFeedback?.contains("verify Google") == true && r.activations == 1)
-        #expect(!setup.ticked.contains("google") && setup.googleEmail == "a@example.test")
+        #expect(setup.rowWhy["google"]?.contains("verify Google") == true && r.activations == 1)
+        // Its row says why, so the foot doesn't say it again.
+        #expect(setup.sourceFeedback == nil)
+        #expect(setup.ticked == ["google"] && setup.googleEmail == "a@example.test")
+        #expect(r.ran.filter { $0.starts(with: ["settings", "set"]) }.count == 1)
+        #expect(setup.sourcesAnswer == "Connect Google" && setup.hasFreshTickedSources)
 
         // Exact server SIGN_IN_NOT_FINISHED string stays soft ("may have blocked"), never hard "admin blocked Life".
-        setup.toggle(r.integrations[0])
         r.replies["connect-google a@example.test"] = (
             1, "",
             "Sign-in wasn't finished. If you use Google Workspace, your admin may have blocked Life. Try again or skip for now."
@@ -84,22 +91,33 @@ import Testing
         await setup.connectOrAdvance()
         #expect(setup.rowWhy["google"]?.contains("may have blocked") == true)
         #expect(setup.rowWhy["google"]?.contains("admin blocked Life") == false)
-        #expect(!setup.ticked.contains("google"))
 
-        // Explicit Workspace admin block produces the hard actionable copy without trapping Connect.
-        setup.toggle(r.integrations[0])
+        // An explicit Workspace admin block says so, and Skip still leaves the step without asking Google again.
         r.replies["connect-google a@example.test"] = (1, "", "oauth error: admin_policy_enforced")
         await setup.connectOrAdvance()
         #expect(setup.rowWhy["google"]?.contains("Google Workspace admin blocked Life") == true)
-        #expect(!setup.ticked.contains("google"))
+        #expect(setup.step == .sources)
+        setup.skipSources()
+        #expect(setup.step == .messaging && setup.ticked.isEmpty)
+        #expect(r.ran.filter { $0.first == "connect-google" }.count == 3)
+    }
 
-        // Re-ticking retries cleanly and advances on success without reopening a stale prompt.
+    @Test("A second try at Google after a refusal succeeds and the step continues")
+    func googleRetry() async throws {
+        let r = try Replay()
+        r.integrations = [try fixtureIntegration("source:notes", ["id": "google"])]
+        let setup = r.setup(step: .sources)
+        defer { r.supervisor.stop(); setup.pause() }
+        await setup.refresh()
         setup.toggle(r.integrations[0])
+        setup.googleEmail = "a@example.test"
+        r.replies["connect-google a@example.test"] = (1, "", "")
+        await setup.connectOrAdvance()
         r.replies["connect-google a@example.test"] = (0, "", "")
         await setup.connectOrAdvance()
-        #expect(r.activations == 4 && !setup.hasFreshTickedSources && !setup.isGoogleConnected)
+        #expect(setup.rowWhy.isEmpty && !setup.hasFreshTickedSources && !setup.isGoogleConnected)
         await setup.connectOrAdvance()
-        #expect(r.ran.filter { $0.first == "connect-google" }.count == 4 && setup.step == .messaging)
+        #expect(r.ran.filter { $0.first == "connect-google" }.count == 2 && setup.step == .messaging)
     }
 
     @Test("Unsaved ticked sources survive Quit & Reopen after opening Full Disk Access")
@@ -185,7 +203,15 @@ import Testing
         #expect(setup.backupWhy == nil && setup.folders.isEmpty)
         r.replies["backup folders"] = (0, #"[{"name":"iCloud Drive","path":"/fake/drive"}]"#, "")
         await setup.discoverFolders()
-        #expect(setup.folder?.name == "iCloud Drive" && setup.backupAnswer == "Back up here")
+        // Found, never picked for him: nothing starts until he picks it.
+        #expect(setup.folders.first?.name == "iCloud Drive" && setup.folder == nil && !setup.canStartBackup)
+        await setup.startBackup()
+        #expect(!r.ran.contains { $0.starts(with: ["backup", "start"]) })
+        setup.select(folder: try #require(setup.folders.first))
+        #expect(setup.canStartBackup)
+        r.replies["backup start /fake/drive"] = (0, "MADE-UP-KEY", "")
+        await setup.startBackup()
+        #expect(setup.backupKey == "MADE-UP-KEY")
     }
 
     @Test("Check again confirms pairing with the Mac, hides the QR and finishes setup without issuing a second code")
@@ -203,8 +229,6 @@ import Testing
         await setup.checkPhone()
         #expect(setup.paired && setup.closingState == .connected && setup.qr == nil && setup.pairingCode.isEmpty)
         #expect(r.closed == 0)
-        setup.finish()
-        #expect(r.closed == 1)
         #expect(r.ran.filter { $0.first == "pair" }.count == 1)
     }
 
@@ -254,8 +278,8 @@ import Testing
         #expect(supervisor.integrations.first?.state == .working)
     }
 
-    @Test("D5: pre-pair setup does not couple to web-address reads; post-pair closing state refreshes address quietly")
-    func prePairDecoupledFromAddressReadsAndClosingRefreshesQuietly() async throws {
+    @Test("D5: setup does not couple to web-address reads, before or after pairing")
+    func pairingDoesNotReadTheAddress() async throws {
         let r = try Replay(started: false, paired: false)
         let reads = OSAllocatedUnfairLock(initialState: 0)
         let isReachable = OSAllocatedUnfairLock(initialState: true)
@@ -274,12 +298,12 @@ import Testing
         #expect(reads.withLock { $0 } == 0)
         #expect(!setup.live.contains(.address))
 
-        // Confirming pairing enters `.connected` immediately and reads address quietly in background.
+        // Confirming pairing ends setup at once.
         setup.enterPair()
         r.info = try answer(started: true, paired: true, wanted: [])
         await setup.refresh()
         #expect(setup.closingState == .connected)
-        #expect(reads.withLock { $0 } >= 1)
+        #expect(reads.withLock { $0 } == 0)
 
         // Settings-only AddressStep remains explicitly openable and reads on demand.
         setup.jump(to: .address)
@@ -288,18 +312,12 @@ import Testing
         #expect(setup.address.shown == "k3f9q2m7xa")
     }
 
-    @Test("Post-setup voice ChatGPT sign-in and agent OAuth return focus to Life")
+    @Test("Post-setup agent OAuth returns focus to Life")
     func postSetupOAuthActivatesLife() async throws {
         let r = try Replay(started: true, paired: true)
-        r.replies["sign-in codex scope"] = (0, #"{"scope":"separate"}"#, "")
         let setup = r.setup(step: .agents)
         defer { r.supervisor.stop(); setup.pause() }
         await setup.refresh()
-        setup.ai = .codexCLI
-        setup.flows["ai"] = Flow(lines: [])
-        await setup.signInForVoice()
-        #expect(r.activations == 1)
-
         // Agent account completing sign-in in poll also activates Life.
         let pendingRow =
             #"[{"instanceId":"claude","label":"Claude","enabled":true,"ready":false,"signedIn":false,"canAddAccount":false,"canInstall":false,"canRemove":false,"canSignIn":true,"canSignOut":false,"canUpdate":false}]"#
@@ -310,10 +328,10 @@ import Testing
         #expect(setup.agentSignIn?.instanceId == "claude")
         r.replies["agent-service providers"] = (0, pendingRow, "")
         await setup.readAgents(isPoll: true)
-        #expect(r.activations == 1)
+        #expect(r.activations == 0)
         r.replies["agent-service providers"] = (0, signedRow, "")
         await setup.readAgents(isPoll: true)
-        #expect(setup.agentSignIn == nil && r.activations == 2)
+        #expect(setup.agentSignIn == nil && r.activations == 1)
     }
 
     @Test("A delayed browser link from a previous sign-in cannot take over a new attempt")
@@ -372,15 +390,16 @@ import Testing
         let reopened = r.setup()
         defer { reopened.pause() }
         await reopened.refresh()
-        #expect(reopened.step == .you)
+        #expect(reopened.step == .computerScreen)
         #expect(reopened.fullDiskAccess)
         #expect(reopened.fullDiskAccessWhy == nil)
-        #expect(r.defaults.string(forKey: Setup.keptStep) == "you")
+        #expect(r.defaults.string(forKey: Setup.keptStep) == "computer_screen")
         #expect(!r.defaults.bool(forKey: Setup.returningFromSettings))
-        #expect(r.ran.isEmpty)
+        // The next page only looks at what macOS allows: nothing is asked or set up.
+        #expect(r.ran.allSatisfy { $0 == ["computer-screen", "status"] })
     }
 
-    @Test("Pre-existing Full Disk Access skips Step 2 directly to You, while an unavailable probe stays blocked")
+    @Test("Pre-existing Full Disk Access skips Step 2, while an unavailable probe stays blocked")
     func preExistingAndUnavailableFullDiskAccess() async throws {
         let r = try Replay(started: false, paired: false)
         r.info = try answer(started: false, paired: false, wanted: [], fullDiskAccess: true)
@@ -388,7 +407,7 @@ import Testing
         defer { r.supervisor.stop(); granted.pause() }
         await granted.refresh()
         granted.begin()
-        #expect(granted.step == .you)
+        #expect(granted.step == .computerScreen)
 
         let r2 = try Replay(started: false, paired: false)
         r2.info = try answer(started: false, paired: false, wanted: [], fullDiskAccess: nil)
@@ -454,7 +473,7 @@ func menuIntegrationStatus() throws {
         [
             "state": "waiting_on_user", "id": "network:whatsapp", "needsSignIn": true,
             "requirements": [["kind": "sign_in", "with": "network", "done": false]],
-            "why": "On your phone, open Life → Settings → Messaging.",
+            "why": "On your phone, open Life → Settings → Phone → More → Messaging networks.",
         ])
     #expect(!waSignedOut.menuOpensDiskAccess)
     #expect(waSignedOut.menuShowsSignIn)

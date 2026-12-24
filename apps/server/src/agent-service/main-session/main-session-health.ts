@@ -6,11 +6,11 @@ import { WINDOWS } from "../../core/platform";
 import { settings } from "../../core/settings";
 import type { Settings } from "../../core/settings";
 import { readNetworkReachIssues } from "../../host/messaging/chat-changes";
-import { readHostUpdateStatus } from "../../host/status/host-update-status";
 import {
   readLinkFailure,
   WHATSAPP_LINK_HEALTH,
-} from "../../host/status/whatsapp-link-health";
+} from "../../host/platform/whatsapp-link-health";
+import { readHostUpdateStatus } from "../../host/updates/host-update-status";
 import { appHere, enabledSources } from "../../memory/units/sources";
 import { signedOutProvidersAt } from "../runtimes/t3/t3-catalog";
 
@@ -65,17 +65,25 @@ export function refreshMainSessionHealth(
   }
   try {
     const enabled = enabledSources(undefined, config.sources);
+    let old: Reach[] = [];
     if (windowsLink !== null) {
-      const source = enabled.find((s) => s.linked)?.name;
+      const source = enabled.find((s) => s.bridge?.hasOwnArchive)?.name;
       const failure = source && readLinkFailure(windowsLink);
-      messaging =
-        source && failure ? [{ source, ...failure, reads: null }] : [];
-      return;
+      if (source && failure) {
+        old = [{ source, ...failure, reads: null }];
+      }
     }
     const sources = enabled
       .filter((s) => s.messaging !== undefined && appHere(s))
       .map((s) => s.name);
-    messaging = readNetworkReachIssues(sources, path);
+    // The old link's failure stands for its network: that one's bridge isn't reading yet.
+    messaging = [
+      ...old,
+      ...readNetworkReachIssues(
+        sources.filter((name) => !old.some((o) => o.source === name)),
+        path
+      ),
+    ];
   } catch {
     messaging = [];
   }

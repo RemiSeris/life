@@ -17,7 +17,11 @@ four tools are annotated read-only.
 
 ## status
 
-Is Life working, how fresh is its memory, what runs next. Four clocks, kept apart:
+Is Life working, how fresh is its memory, what runs next. The tool answers only what needs a look (`full: true` for
+the whole, which `bun life status` and the snapshot always read): `jobs` is `needLook` (those running, stuck or
+failing, their records whole), the names of those `off` and `unknown` (no record, never healthy; a source's own jobs
+count only when this install keeps the source) and a count of `ok` (the last run succeeded). `full` adds each job's
+earlier failures and every step. A run omits its `children` (`read_processing_runs` lists every step). Four clocks, kept apart:
 
 | Field | Clock | From |
 |---|---|---|
@@ -26,19 +30,19 @@ Is Life working, how fresh is its memory, what runs next. Four clocks, kept apar
 | `capture.lastTriage` | the last run that judged units (the episodes step since 18 Oct, its counts per source under `sources`; the key keeps its name) | derived/log |
 | `extraction` | nightly | derived/log, `memory.extract` |
 | `consolidation` | pages: nightly (or a hand run) | derived/log, `memory.pages` |
-| `capture.phone` | the phone's newest heartbeat, as the voice server holds it | voice server `/status/live` |
+| `capture.phones` | each phone's newest heartbeat, as the voice server holds it | voice server `/status/live` |
 | `indexBuiltAt` | last written: by the watcher on any voice server change (its units' rows) or newer input (the whole index), and by each processing run: **not new memory** | index file time |
 
 - `watcher.state`: `ok` (a good poll in the last 15 min), `not-polling`, `off` (no voice source), or `unknown` (no
   health file).
 - `extraction`, `consolidation`, `nightly` each give `latest`, `lastOk`, `lastFailed` (whole run records, see
   `read_processing_runs`) within the last `lookbackDays` (7) of logs; null means none recorded in that time, not success.
-- `capture.phone`: `observedAt` (when the phone reported), `backlog.pages` (Pendant pages the phone still holds) and
+- `capture.phones`, newest first, each phone heard from in the last day (none: the last one there is): `model`, `observedAt` (when it reported), `backlog.pages` (Pendant pages the phone still holds) and
   `uploads`, why speech may be late, as the phone counted it: `unsentSeconds` (kept speech the server doesn't have),
   `failing` and `lastErrorStatus` (the server's HTTP status; absent when the phone itself failed), `heardThrough` against
   `storedThrough` (how far analysis reaches in the audio stored on the phone), `failedJobs` (analysis given up until the
   app's next launch) and `heavyWorkAllowed` (false while Low Power Mode or heat holds analysis and uploads). Passed on
-  as data, judged by the reader. Null before any heartbeat; `{error}` when the voice server can't be read or isn't set up.
+  as data, judged by the reader. Empty before any heartbeat; `{error}` when the voice server can't be read or isn't set up.
 - `processing`: `running` while a run holds the lock (`since`, the `processingRun` and the step in progress as `processingStep`), else
   `idle`.
 - `nightly.state`: the guard's record (`date` in the Mac's current zone, `status`, `attempts` of `maxAttempts`, `okAt`).
@@ -46,7 +50,7 @@ Is Life working, how fresh is its memory, what runs next. Four clocks, kept apar
   between the two if the Mac is awake and the lock is free; `why` says "retry 2 of 3 after a failure", "3 failures
   today: no more tries until tomorrow" or "today's night succeeded". Not a countdown.
 - `backup`: the backup record, or null. `okAt` is snapshot success; only `verifiedAt` and `verifiedSnapshot` prove verification. `verifyError` retains a failed check. A newer unverified snapshot never replaces the verified timestamp.
-- `jobs`: one latest record per named background operation: cadence (`every`), status timeout (`timeout`), `pid`, pending `startedAt`, independent `lastOkAt`/`lastFailedAt`/`lastError`, and consecutive failures. Read-time `state` is `off`, `running`, `stuck`, `failed` or `ok`; no record means unknown, never success. Detailed diagnostics stay on the developer read; status cards show plain approved words.
+- `jobs` (the whole answer): one latest record per named background operation: cadence (`every`), status timeout (`timeout`), `pid`, pending `startedAt`, independent `lastOkAt`/`lastFailedAt`/`lastError`, and consecutive failures. Read-time `state` is `off`, `running`, `stuck`, `failed` or `ok`; no record means unknown, never success. Detailed diagnostics stay on the developer read; status cards show plain approved words.
 - `timeZone`: the Mac's, read at each call (`systemZone`), shared by the job dates and the nightly forecast.
 
 ## runs
@@ -102,6 +106,14 @@ No model call, no telemetry, nothing leaves the computer; IDs, counts and times 
   authoritative speaker data shows one unidentified turn overlapping `wakeStart`, never the whole recording;
   deduplicated by wake start and turn; continuations and superseded ends dropped).
 
+
+## Where a Hey Life request ends
+
+`read_hey_life_request_end`, his phone's Life app only (an agent's, another app's and the main session's are refused):
+`lines`, the live words since the wake (1 to 200 lines, none blank, 6,000 characters in all), to `{last}`, the number of
+the last line still said to Life, or null for no answer. One call on the `instant` tier, at most 3 seconds, never asked
+again, nothing kept (`readHeyLifeRequestEnd`, `host/status/hey-life-request-end.ts`; `SECURITY.md`, "What leaves the Mac").
+
 ## resource samples
 
 `read_system_resource_samples`, his token only (an agent's is refused; the tokenless server has none): what loads his Mac,
@@ -111,7 +123,8 @@ is the watcher's `resource.sample` line (`sampleResources`, `host/watcher/resour
 | Field | What |
 |---|---|
 | `time` | when it was taken (UTC) |
-| `procs` | per group of Life's processes, `[cpu %, rss MB]`: `life.<command>`, `voice.<helper>`, `embedder`, `describer`, `foundation`, `homeserver`, `bridge.<network>`, `agents` (the agent service's embedded T3 server, by its bundled `bin/node`: every registered agent's runtime and every tool it runs, all agents together). A process is known by the program at the start of its command line (a bridge by `LIFE_BRIDGE`, set at launch), never by words in its arguments, and counts under its nearest named ancestor; anything else is left out. The environment is read only for the bridges (a second, targeted `ps -E`) |
+| `procs` | per group of Life's processes, `[cpu %, rss MB]`, the CPU % of one core over the time since the sample before (none is taken in a start's first minute; before 24 Dec 2026 it was `ps`'s momentary figure, too high for `life.watch`): `life.<command>`, `voice.<helper>`, `embedder`, `describer`, `foundation`, `homeserver`, `bridge.<network>`, `agents` (the agent service's embedded T3 server, by its bundled `bin/node`: every registered agent's runtime and every tool it runs, all agents together). A process is known by the program at the start of its command line (a bridge by `LIFE_BRIDGE`, set at launch), never by words in its arguments, and counts under its nearest named ancestor; anything else is left out. The environment is read only for the bridges (a second, targeted `ps -E`) |
+| `footprintMb` | the same groups' physical footprint in MB (`proc_pid_rusage`): what each really costs, compressed and swapped pages included, which RSS leaves out. Absent on older samples; a group none of whose processes could be read is left out. macOS only, like the sample itself: Windows takes none |
 | `load` | 1, 5 and 15 minute load |
 | `memFree`, `swapMb`, `diskFreeGb` | free memory (%), swap used, free disk |
 | `battery`, `power` | battery %, `ac` or `battery` |
@@ -131,7 +144,10 @@ models at $0) and `estimatedListPriceCost` (his Claude and Codex plans' tokens a
 `{amount, currency: "USD", basis}`. `today` and `month` are metered; `days` each day held (the current month: the 1st to
 today, read live until the night rolls a day up into `LIFE_STATE_DIR/spending/<day>.json`; a past month: its day files
 only); `byProvider` (`meteredUsageCost` or `estimatedListPriceCost`, `tokens`, `hasCompleteCostData`: false when one of its spends came without its
-amount, what was reported still counting); `byKind` (`night`, `daytime`, `agents` (their models), `web_search` (their searches, its own row), `voice`; the agents in `tokens` and `estimatedListPriceCost`, the rest `meteredUsageCost`); `topMatters`, at most 5 by tokens, with `tokens` and `estimatedListPriceCost` (a turn's matter is its assignment's). Reads at
+amount, what was reported still counting); `byKind` (`night`, `daytime`, `agents` (their models), `web_search` (their searches, its own row), `voice`; the agents in `tokens` and `estimatedListPriceCost`, the rest `meteredUsageCost`); `topMatters`, at most 5 by tokens, with `tokens` and `estimatedListPriceCost` (a turn's matter is its assignment's);
+`openRouter` when anything of his runs on it: `creditLeft` (only with OpenRouter as his engine: the check `read_integrations`
+makes), `memoryAndVoice` (metered, with `monthEnd` after four closed days: their pace, from the month's first day with any, carried to its end) and `agents`
+(at list price: the embedded T3 reports no charge, so it is never added to metered dollars). Reads at
 most one month: its day files, live days and the agent service's turns ended in it (`turn_by_ended`). `read_registered_agents`
 gives each agent its current session's `spending` (`since`, `tokens`, `estimatedListPriceCost`, `provider`), `read_matter` its
 agents' turns' (`tokens`, `estimatedListPriceCost`).
@@ -151,7 +167,7 @@ store for a poll: no people, matter book or spending.
 `read_integrations`, his token only (an agent's is refused; the tokenless server has none), and `/status/integrations`
 on the local port: what he can turn on and where each stands, for setup and onboarding (`integrationsNow`,
 `host/integrations/integrations.ts`). One row each for the AI, voice, the pendant, every source on this system and every messaging
-network: its `requirements` in the order he meets them, each with `done` read now, and its `state` (`off`,
+network: its `requirements` in the order he meets them, each with `done` read now (his credits' `isUnread` when the balance couldn't be read), and its `state` (`off`,
 `waiting_on_user`, `connecting`, `working`, `broken`) with `why` in plain words, both `integrationHealthOf`'s, the same
 judgement the menu bar's dots show. A source also carries `holds` (what it holds, one line: "48,000
 messages since 2014") and `backfill` (the year it reads and its hours left, or "Import paused: ..."); the AI carries
@@ -251,9 +267,9 @@ Life.app's menu bar and setup window (`apps/mac/Sources/LifeApp/`), native Swift
 (`/status/integrations`), read and toggle on-demand semantic search model download progress (`GET /status/embedder`,
 `POST /status/embedder` through `settings-gate.ts` with `by: "tap"`, status derived purely from disk state in
 `host/processes/embedder-model.ts`), watch and acknowledge computer handoffs (`/status/handoffs`,
-`POST /status/handoffs/ack`, `POST /status/handoffs/open`, `POST /status/handoffs/dismiss`), run local messaging bridge sign-ins
+`POST /status/handoffs/ack`, `POST /status/handoffs/open`, `POST /status/handoffs/dismiss`), read the [host activity](#host-activity), run local messaging bridge sign-ins
 (`POST /network/sign-in` on `LOCAL_PORT`, gated by loopback `Host`, no `Origin`, and `local.key`), and act through the
-helper's commands (`init`, `ai`, `settings set`, `backup start`, `pair`, `voice key`, `connect-google`).
+helper's commands (`init`, `ai`, `settings set`, `backup start`, `pair`, `connect-google`).
 
 - **Code.** `apps/server/src/host/status/snapshot.ts` reads each part that can break (sources, capture, truth, outputs, the
   agent service) into cards (`snapshot`, what the nightly reads for its alerts); a source's card is its descriptor's (`SOURCES`:
@@ -268,10 +284,40 @@ helper's commands (`init`, `ai`, `settings set`, `backup start`, `pair`, `voice 
 - **The menu.** Each enabled integration has a dot and a status line, with problems first. Click the row for help or, when
   the permission check fails, to open Full Disk Access. Sign-in remains a separate button. A failed refresh hides stale rows.
   A missing Photos library has its own explanation. While WhatsApp awaits its first local copy, the menu and snapshot
-  show it waiting unless a permission, archive incident or bridge failure needs attention. Life’s L flags broken integrations. A Voice submenu (export and import recordings), Set up Life…, Pair an app… (the pairing QR
-  and the pairing code for any app), Quit Life.
-- **Setup.** Opens while Life is not started or no phone is paired; each step is skipped when its answer is known
+  show it waiting unless a permission, archive incident or bridge failure needs attention. Life’s L flags broken integrations. Open Life, a Voice submenu (export recordings), Set up Life…, Pair an app… (the pairing QR
+  and the pairing code for any app), Teach Life your voice… (once Life is set up), Quit Life.
+- **Setup.** Opens when a person opens Life while it is not started, before setup's last page was reached, or while a backup key waits to be saved; each step is skipped when its answer is known
   (`docs/design/2026-11-28-onboarding/`). The owner picks or keeps the web address before pairing the phone
   (`backup -> address -> pair`, shared with Windows), then scans the pairing QR to finish setup; when reopened after
   pairing, the web address step's Done closes the window.
 - **Look.** Life's brand (`docs/brand.md`, DM Sans bundled from `assets/fonts`), dark only.
+
+# Host activity
+
+Everything this host takes in, works out and does, at three levels (`host/status/host-activity.ts`). Nothing is stored for it: it is read from the log, the sources and the action log. Only the app on this computer reads it (`LOCAL_PORT`, loopback `Host`, no `Origin`, `local.key`): no agent, paired app or phone.
+
+| Route | Answers |
+|---|---|
+| `GET /status/activity?day=2026-12-22` | One local day (today by default) by hour, layer (`capture`, `memory`, `agents`, `host`) and source: `items` that came in, `units` of memory written, log `lines` and `failures`. `unreadable` names the sources that could not be read, so a missing count is never a quiet day. |
+| `GET /status/activity/events?cursor=&limit=&layer=&source=&id=` | Every log line, newest first, whole under `line`, with what Life did on his word between them (`kind: "act"`). `id` keeps the lines that name a unit, matter or run. A page may be short or empty: read on until `cursor` is null. No words of a message or an act; a failed line has its error as the log keeps it, which can name an account or a path. |
+| `GET /status/activity/content?id=&from=` | The words behind a unit id a line names (as `fetch` reads it, a page at a time from `from`) or an act's event id. |
+
+- Items are counted by their own date with his deletions applied and hidden sources left out. An edit, a regrouped conversation or old mail fetched today is not new today, and an imported export is its import's run, not its messages' old dates.
+- A source that fails is in `unreadable`, never logged by this read: a refresh would fill the log it shows.
+- A line about deleted or hidden words stays, since it holds none of them. Its words do not open.
+
+# Life's window
+
+What Life's own window shows, on a Mac and on Windows (`wire/overview.ts`, `host/status/read-overview.ts`; the plan is `plan/2026-12-22-computer-overview.md`). The host decides every word, state and button, the apps only draw. Same admission as host activity, and nothing is stored.
+
+| Route | Answers |
+|---|---|
+| `GET /status/overview` | `Overview`: the headline and every node, each with its words, health, facts and one button. 503 while what is connected is still being read, 15 s at most: ask again. |
+| `GET /status/overview/activity?layer=&cursor=` | `ActivityPage`: the log in plain words, newest first. Upkeep is left out, and the same thing again is one line with `times`. `layer` is one of the four, or `full`: every line. Read on while `cursor` is set, even when a page is short. |
+| `GET /status/overview/words?id=&from=` | `ActivityText`: one saved conversation for reading, names in place of ids. `more` is where to read on `from`. |
+
+- Each fact has its own read, kept a few seconds to minutes and bounded in time (`fact-within.ts`). One that fails or hangs is "Unknown" or left out, and never an answer of 0 or "stopped".
+- Every `LogKind` has words or is marked `NOT_SHOWN` in `activity-words.ts`: a new one does not compile until someone decided.
+- A task, a question or a person is named as it may be shown now, through the readers that leave out what he deleted and hid. `words` and `detail` never hold an address, a number, a path, an id or an error's own words; `raw` is the log's line as written.
+- On Windows, the window is a page and can't call this port (no `Origin` passes): the setup server passes `/status/overview`, `/status/overview/activity` and `/status/overview/words` on to it, and nothing else (`host/windows/overview/overview-page.ts`).
+- On Windows a messaging network shows as on a Mac, by its bridge; WhatsApp by its old linked device while that still reads (linked, stopped answering or signed out, `readWhatsappLink`).

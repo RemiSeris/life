@@ -1,17 +1,20 @@
 import { afterEach, describe, expect, test as it, spyOn } from "bun:test";
 import { rmSync } from "node:fs";
 
+import { z } from "zod";
+
 import {
   deletionsNow,
   readCorrections,
 } from "../../../memory/corrections/corrections";
 import { isGone } from "../../../memory/corrections/deletions";
-import { applyInstruction } from "../../../memory/ledger/apply-instruction";
+import { applyInstruction } from "../../../memory/matters/apply-instruction";
 import {
   INSTRUCTIONS,
   instructionsNow,
+  readInstructions,
   standingInstructionsFor,
-} from "../../../memory/ledger/instructions";
+} from "../../../memory/matters/instructions";
 import { matterOpsOf } from "../../../memory/matters/matter-controls";
 import { readUnmergedMatters } from "../../../memory/matters/matter-index-reads";
 import { CORRECTIONS, MATTER_LOG } from "../../../memory/store/memory-paths";
@@ -30,6 +33,12 @@ afterEach(() => {
   rmSync(INSTRUCTIONS, { force: true });
   rmSync(CORRECTIONS, { force: true });
   rmSync(MATTER_LOG, { force: true });
+});
+
+const Line = z.object({ id: z.string() }).loose();
+const Added = z.object({ line: Line });
+const Grouped = z.object({
+  groups: z.array(z.object({ lines: z.array(Line) })),
 });
 
 /** An open matter of `title`, as the observer would write it. */
@@ -128,6 +137,88 @@ const writePreference: (
   }
   return JSON.parse(reply.text).line.id;
 };
+
+it("what Life understood is kept while its words stand, dropped when they change, and read back", async () => {
+  const understood = "Quiet from goblin until castle.";
+  const text = "When I say goblin, no notifications until I say castle";
+  const understoodNow = (of: string) =>
+    instructionsNow().find((i) => i.id === of)?.understood;
+  const id = await writePreference(text, { understood });
+  expect(JSON.stringify(await read())).toContain(understood);
+  const same = await writePreference(text, { replaces: id });
+  expect(understoodNow(same)).toBe(understood);
+  const other = await writePreference("When I say goblin, only the wedding", {
+    replaces: same,
+  });
+  expect(instructionsNow().map((i) => i.id)).toContain(other);
+  expect(understoodNow(other)).toBeUndefined();
+});
+
+it("what Life understood goes when only the expiry or the control changes, and stays when the line just ends", async () => {
+  const text = "Keep quiet";
+  const held = {
+    effect: "quiet",
+    scope: "all",
+    understood: "Quiet until Friday.",
+    until: "2099-12-04T22:00:00Z",
+  };
+  const save = (extra: object) =>
+    writePreference(text, { ...held, understood: undefined, ...extra });
+  const understoodOf = (id: string) =>
+    readInstructions().find((i) => i.id === id)?.understood;
+  const first = await writePreference(text, held);
+  // The same instant spelled another way is no change.
+  const same = await save({
+    replaces: first,
+    until: "2099-12-04T22:00:00.000Z",
+  });
+  expect(understoodOf(same)).toBe(held.understood);
+  const ended = await save({ replaces: same, until: "now" });
+  expect(understoodOf(ended)).toBe(held.understood);
+  for (const change of [
+    { until: "2099-12-11T22:00:00Z" },
+    { until: "never" },
+    { effect: "interrupt" },
+  ]) {
+    const id = await writePreference(text, held);
+    expect(
+      understoodOf(await save({ replaces: id, ...change }))
+    ).toBeUndefined();
+  }
+  const id = await writePreference(text, held);
+  const again = await save({
+    replaces: id,
+    understood: "Quiet for a week more.",
+    until: "2099-12-11T22:00:00Z",
+  });
+  expect(understoodOf(again)).toBe("Quiet for a week more.");
+});
+
+it("what Life understood comes back with a line he ended and restores, unless it told of an expiry that is gone", async () => {
+  const restoredOf = async (until?: string) => {
+    const line = { effect: "quiet", scope: "all" };
+    const text = "Keep quiet";
+    const id = await writePreference(text, {
+      ...line,
+      understood: "Quiet while it stands.",
+      ...(until !== undefined && { until }),
+    });
+    const ended = await writePreference(text, {
+      ...line,
+      replaces: id,
+      until: "now",
+    });
+    const back = await writePreference(text, {
+      ...line,
+      replaces: ended,
+      restore: ended,
+      until: "never",
+    });
+    return readInstructions().find((i) => i.id === back)?.understood;
+  };
+  expect(await restoredOf()).toBe("Quiet while it stands.");
+  expect(await restoredOf("2099-12-04T22:00:00Z")).toBeUndefined();
+});
 
 it("the read lists his default on Everything; a pick replaces the line, the default's ends it with no model asked", async () => {
   interface Row {
@@ -262,6 +353,22 @@ it("a later narrower line overrides a broader one for its scope, and History kee
     { name: "Test Ana", scope: "person:test-ana" },
   ]);
   await cli("end", direct.json.line.id, "--said", "Stop that");
+  // A rule added on her page, his words alone, reads by her name there and nowhere by her id.
+  const words = await cli(
+    "add",
+    "--scope",
+    "person:test-ana",
+    "--text",
+    "Write in French",
+    "--said",
+    "Write in French"
+  );
+  const { id: wordsId } = Added.parse(words.json).line;
+  const named = Grouped.parse(await read())
+    .groups.flatMap((g) => g.lines)
+    .find((l) => l.id === wordsId);
+  expect(named).toMatchObject({ name: "Test Ana", scope: "person:test-ana" });
+  await cli("end", wordsId, "--said", "Stop that");
   // The verb comes first, where the agent service's refusal and the send guard read it: flags before it write nothing.
   expect(
     (await cli("--said", "x", "--scope", "all", "--text", "x", "add")).code

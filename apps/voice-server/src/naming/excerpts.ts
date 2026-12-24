@@ -15,7 +15,6 @@ import { clock } from "@life/server/src/core/clock";
 import type { Db } from "@voice/db";
 import type { JobMap, ParsedTranscript } from "@voice/db/schema";
 
-import { macSocket } from "../mac/index";
 import { captureRange, startsOf } from "../shared/index";
 import { RECOGNITION, recognize, sampleRange } from "../speakers/index";
 import type { AudioStore } from "../store/index";
@@ -171,13 +170,14 @@ export const mayHear = (
   job: {
     map: Parameters<typeof touchesQuiet>[1] | null;
     objectKey: string | null;
+    sourceId: string | null;
   }
 ) =>
   job.objectKey !== null &&
   job.objectKey !== "" &&
   isBlockKey(job.objectKey) &&
   job.map !== null &&
-  !touchesQuiet(db, job.map);
+  !touchesQuiet(db, job.map, job.sourceId);
 
 // The job whose audio the speech service may hear (`mayHear`). "never" for any other (an old job's, or one
 // with dictation or playback in it); null when there is nothing to cut (no audio, or cut already).
@@ -202,8 +202,6 @@ export function excerptSampler(
   db: Db,
   config: IdentityConfig,
   audio: AudioStore,
-  // What the Mac vouches for: nothing past it is heard.
-  vouched: () => Date = () => macSocket(db).vouchedThrough(),
   options: ExcerptSamplerOptions = {}
 ) {
   let draining = false;
@@ -386,13 +384,13 @@ export function excerptSampler(
       record(db, "excerpts.skipped", { job: jobId, reason: "no_audio" });
       return done(jobId);
     }
-    // Read again before each call to the speech service: a range that came, or the watermark that moved, since.
+    // Read again before each call to the speech service: a range that came since.
     return await embedAndKeep(
       jobId,
       conversationId,
       wanted,
       ogg,
-      () => heldBack(db, cuttable, vouched) !== null,
+      () => heldBack(db, cuttable) !== null,
       priority
     );
   }
@@ -436,7 +434,7 @@ export function excerptSampler(
       config,
       ogg,
       ranges,
-      () => heldBack(db, cuttable, vouched) !== null,
+      () => heldBack(db, cuttable) !== null,
       "interactive"
     );
     return result && "embeddings" in result

@@ -7,8 +7,10 @@
       "rg",
       "-n",
       "function .*[Ss]ettled|function .*StateOf|\\.state ===",
-      "apps/server/src/memory/decisions",
+      "apps/server/src/memory/owner-requests",
+      "apps/server/src/memory/needs-owner",
       "apps/server/src/host/messaging",
+      "apps/server/src/host/bridges",
       "--glob",
       "!*.test.ts"
     ]
@@ -21,7 +23,10 @@
       "rg",
       "-n",
       "export async function |observationsNow|episodesNow|readRequestsForOwner",
+      "apps/server/src/memory/asks/what-waits.ts",
       "apps/server/src/memory/reads",
+      "apps/server/src/memory/lookups",
+      "apps/server/src/memory/needs-owner",
       "--glob",
       "!*.test.ts"
     ]
@@ -34,7 +39,8 @@
       "rg",
       "-n",
       "invalidate|rebuild|refresh",
-      "apps/server/src/memory/decisions",
+      "apps/server/src/memory/owner-requests",
+      "apps/server/src/memory/needs-owner",
       "--glob",
       "!*.test.ts"
     ]
@@ -47,7 +53,8 @@
       "rg",
       "-n",
       "export (async )?function .*[Aa]nswer|stale|version|LATER",
-      "apps/server/src/memory/decisions",
+      "apps/server/src/memory/owner-requests",
+      "apps/server/src/memory/needs-owner",
       "--glob",
       "!*.test.ts"
     ]
@@ -63,7 +70,8 @@
       "ts",
       "-p",
       "export async function $F($$$P) { $$$B }",
-      "apps/server/src/memory/decisions"
+      "apps/server/src/memory/owner-requests",
+      "apps/server/src/memory/needs-owner"
     ]
   },
   {
@@ -77,7 +85,8 @@
       "ts",
       "-p",
       "export async function $F($$$P) { $$$B }",
-      "apps/server/src/memory/decisions"
+      "apps/server/src/memory/owner-requests",
+      "apps/server/src/memory/needs-owner"
     ]
   },
   {
@@ -89,7 +98,8 @@
       "-n",
       "-i",
       "no longer offered|installed builds|parse-only|retired|legacy",
-      "apps/server/src/memory/decisions",
+      "apps/server/src/memory/owner-requests",
+      "apps/server/src/memory/needs-owner",
       "--glob",
       "!*.test.ts"
     ]
@@ -103,7 +113,8 @@
       "-n",
       "-i",
       "no longer offered|installed builds|accepted writer|retired",
-      "apps/server/src/memory/decisions",
+      "apps/server/src/memory/owner-requests",
+      "apps/server/src/memory/needs-owner",
       "--glob",
       "!*.test.ts"
     ]
@@ -157,6 +168,7 @@
       "-n",
       "export (interface|type|function) ",
       "apps/server/src/host/windows",
+      "apps/server/src/host/platform",
       "apps/server/src/host/processes",
       "--glob",
       "!*.test.ts"
@@ -339,6 +351,8 @@
       "apps/server/src/core/lock.ts",
       "apps/server/src/host/processes",
       "apps/server/src/host/watcher",
+      "apps/server/src/host/health",
+      "apps/server/src/host/platform",
       "apps/server/src/host/windows"
     ]
   },
@@ -465,7 +479,10 @@
       "-n",
       "export (async )?function read|limit|cursor",
       "apps/server/src/sources/shared/contract.ts",
-      "apps/server/src/sources/"
+      "apps/server/src/sources/shared/chat-contract.ts",
+      "apps/server/src/sources/",
+      "apps/server/src/voice-server/",
+      "apps/server/src/phone-push/"
     ]
   },
   {
@@ -476,7 +493,8 @@
       "rg",
       "-n",
       "\\?:",
-      "apps/server/src/sources/shared/contract.ts"
+      "apps/server/src/sources/shared/contract.ts",
+      "apps/server/src/sources/shared/chat-contract.ts"
     ]
   },
   {
@@ -490,33 +508,20 @@
       "swift",
       "-p",
       "catch { $$$B }",
-      "apps/mac",
-      "apps/voice-quiet"
+      "apps/mac"
     ]
   },
   {
     "id": 37,
     "criterion": "mac.native.failure-visible",
     "clause": "tested",
-    "command": [
-      "rg",
-      "-n",
-      "@Test|func test",
-      "apps/mac/Tests",
-      "apps/voice-quiet/Tests"
-    ]
+    "command": ["rg", "-n", "@Test|func test", "apps/mac/Tests"]
   },
   {
     "id": 38,
     "criterion": "mac.native.supervision",
     "clause": "tested",
-    "command": [
-      "rg",
-      "-n",
-      "crash|sleep|update|rollback",
-      "apps/mac/Tests",
-      "apps/voice-quiet/Tests"
-    ]
+    "command": ["rg", "-n", "crash|sleep|update|rollback", "apps/mac/Tests"]
   },
   {
     "id": 39,
@@ -697,6 +702,8 @@
       "-n",
       "VALID\\.revised|VALID\\.watch|buildMutateDrafts",
       "apps/server/src/memory/matters",
+      "apps/server/src/memory/observer",
+      "apps/server/src/memory/needs-owner",
       "--glob",
       "!*.test.ts"
     ]
@@ -710,6 +717,8 @@
       "-n",
       "matterSubjectOf|attention|direct",
       "apps/server/src/memory/matters",
+      "apps/server/src/memory/observer",
+      "apps/server/src/memory/needs-owner",
       "--glob",
       "!*.test.ts"
     ]

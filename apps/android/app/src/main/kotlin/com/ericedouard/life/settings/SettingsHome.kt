@@ -1,0 +1,117 @@
+package com.ericedouard.life.settings
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+
+/** Something he connects to Life (`read_integrations`), as far as Settings reads it. */
+@Serializable data class Integration(
+    val id: String, val name: String, val group: String, val needsSignIn: Boolean? = null,
+    val canReconnectFromPhone: Boolean? = null, val state: State = State.Unknown,
+    /** The source it reads, by Life's name for it; null for the AI and payments. */
+    val source: String? = null,
+    /** What Life has of it, how far its history is, and why it stopped, each in Life's words. */
+    val holds: String? = null, val backfill: String? = null, val why: String? = null,
+    /** What setting a messaging network up asks next; null for anything else, and for one his computer can't offer. */
+    val setup: Setup? = null,
+    val requirements: List<Requirement> = emptyList(),
+    /** Whether a messaging app was ever linked. */
+    val bridgeLinked: Boolean? = null, val isHiddenInSetup: Boolean? = null,
+) {
+    @Serializable enum class State {
+        @SerialName("off") Off,
+        @SerialName("waiting_on_user") WaitingOnUser,
+        @SerialName("connecting") Connecting,
+        @SerialName("working") Working,
+        @SerialName("broken") Broken,
+        @SerialName("unknown") Unknown,
+    }
+
+    @Serializable enum class Setup {
+        @SerialName("connected") Connected,
+        /** Started at his computer, never signed in. */
+        @SerialName("finish") Finish,
+        /** Its own keys are missing, which only the computer takes. */
+        @SerialName("needs_keys") NeedsKeys,
+        /** He turned it off. */
+        @SerialName("off") Off,
+        /** Never touched. */
+        @SerialName("offered") Offered,
+        @SerialName("sign_in_again") SignInAgain,
+        @SerialName("unknown") Unknown,
+    }
+
+    /** Something it needs to run; `isUnread`: Life couldn't tell, so `done` proves nothing. */
+    @Serializable data class Requirement(
+        val kind: String? = null, val check: String? = null, val done: Boolean? = null, val with: String? = null, val isUnread: Boolean? = null,
+    )
+
+    val isOff: Boolean get() = setup == Setup.Off
+    val isNotSetUp: Boolean get() = setup == Setup.Finish || setup == Setup.NeedsKeys || setup == Setup.Offered
+    /** It was signed in and is no longer. */
+    val hasStopped: Boolean get() = needsSignIn == true && !isOff && !isNotSetUp
+    val needsFullDiskAccess: Boolean get() = requirements.any { it.kind == "permission" && it.check == "full_disk_access" && it.done == false }
+    /** The messaging network it is; null for anything else. */
+    val network: String? get() = id.removePrefix("network:").takeIf { it != id }
+
+    fun isMissing(kind: String, with: String? = null) = requirements.any { it.kind == kind && it.done == false && (with == null || it.with == with) }
+
+    /** It can't run, for a reason Life has read. */
+    val isKnownStopped: Boolean
+        get() {
+            val unmet = requirements.filter { it.done == false }
+            return (state == State.Broken || state == State.WaitingOnUser) && (unmet.isEmpty() || unmet.any { it.isUnread != true })
+        }
+}
+
+/** The home's line under an area: how it is set now, as far as Life's settings say (`shown` is a row's value). The pendant's
+ * and the computer's own state are the home's to add. */
+fun SettingsView.homeLine(area: SettingsArea, shown: (Setting) -> JsonElement?): String? {
+    fun now(key: String): String? = setting(key)?.let { it.now(shown(it)) }
+    fun held(key: String): JsonElement? = setting(key)?.let { setting -> shown(setting)?.takeIf(setting::isKnown) }
+    return when (area) {
+        SettingsArea.Pendant, SettingsArea.Computer -> null
+        SettingsArea.Phone -> listOfNotNull(
+            now(PhoneSettings.APPEARANCE)?.let { "$it appearance" }, held("phone.haptics")?.let { if (it.isOn) "haptics on" else "haptics off" },
+        ).joinToString(", ").replaceFirstChar(Char::uppercase).ifEmpty { null }
+        SettingsArea.Interruptions -> now(SettingsMap.INTERRUPTION_LEVEL)
+        SettingsArea.Automation -> automation?.title
+        SettingsArea.Privacy -> held("sources")?.items?.size?.let { if (it == 1) "Life reads 1 source" else "Life reads $it sources" }
+        SettingsArea.AiUsage -> listOfNotNull(
+            now(SettingsMap.MEMORY_AI),
+            held(SettingsMap.SPENDING_LIMIT)?.let { if (it.amount == null) "no spending limit" else "${now(SettingsMap.SPENDING_LIMIT)} a month at most" },
+        ).joinToString(", ").replaceFirstChar(Char::uppercase).ifEmpty { null }
+    }
+}
+
+/** A row's line for a setting, or for several read as one: what is set of them, never each with its name. Each comes with
+ * what its row shows (`SettingsModel.shown`). Null when it isn't known. */
+fun lineOf(settings: Map<Setting, JsonElement?>): String? {
+    settings.entries.singleOrNull()?.let { (setting, shown) -> if (setting.key !in SettingsMap.pendantAlerts) return setting.now(shown) }
+    if (settings.keys.map { it.key } == SettingsMap.speakerNames) return speakerNames(settings)
+    val known = settings.mapNotNull { (setting, shown) -> shown?.takeIf(setting::isKnown)?.let { setting to it } }
+    if (settings.keys.any { it.key in SettingsMap.pendantAlerts }) {
+        if (known.size < settings.size) return null
+        val names = listOf("low battery", "full storage", "upload")
+        return known.filter { (_, shown) -> (shown.amount ?: 0.0) > 0 }
+            .joinToString(", ") { (setting) -> names[SettingsMap.pendantAlerts.indexOf(setting.key)] }
+            .replaceFirstChar(Char::uppercase).ifEmpty { "Off" }
+    }
+    if (known.isEmpty()) return null
+    return known.filter { (_, shown) -> shown != JsonNull && shown != JsonPrimitive(false) }
+        .mapNotNull { (setting, shown) -> if (setting.control.kind == SettingControl.Kind.Switch) setting.label else setting.now(shown) }
+        .filter { it != Setting.NOT_SET }.joinToString(", ").ifEmpty { Setting.NOT_SET }
+}
+
+/** The usual sets by name; another mix says so. */
+private fun speakerNames(settings: Map<Setting, JsonElement?>): String? {
+    if (settings.any { (setting, shown) -> shown == null || !setting.isKnown(shown) }) return null
+    return when (settings.values.map { it!!.isOn }) {
+        listOf(false, false, false) -> "Off"
+        listOf(true, false, false) -> "People you named"
+        listOf(true, true, true) -> "Also suggestions"
+        else -> "Custom"
+    }
+}

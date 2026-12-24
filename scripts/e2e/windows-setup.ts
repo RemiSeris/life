@@ -2,6 +2,7 @@ import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { clock } from "@life/server/src/core/clock";
+import { setupPageUrlOf } from "@life/server/src/host/platform/children";
 import type { Browser, Page, Response } from "playwright-core";
 import { chromium } from "playwright-core";
 import { z } from "zod";
@@ -13,7 +14,7 @@ import { pairPhone, proveCode, readGateway } from "./pair-fixture";
 // Windows setup's page, driven in Chromium on a disposable Windows runner with synthetic data: the 5-step first-run
 // flow (Welcome -> You -> AI -> Pair -> You're connected / Almost ready) plus deferred progressive steps opened from
 // the closing screen's chips (under "More settings" when not featured): Sources -> inline How far back,
-// Voice & languages, Backup, Web address.
+// Voice & languages, Backup, Web address, then Teach Life your voice.
 // Each step is screenshotted at 1280×800 and 2560×1440 once it settles, fails on layout/opacity/clipping defects, and
 // emits structured onboarding timing metrics. Usage: `bun scripts/e2e/windows-setup.ts <setup.url> <screenshots dir>`
 // (the installed supervisor writes `setup.url`). With `--pair` the pairing step pairs a loopback phone
@@ -85,7 +86,8 @@ const layoutProblemsOf = (page: Page): Promise<string[]> =>
     for (const el of shown) {
       const style = getComputedStyle(el);
       const box = el.getBoundingClientRect();
-      if (Number(style.opacity) === 0) {
+      // The scene of "Let your computer reach you" loops: its parts come and go on purpose.
+      if (Number(style.opacity) === 0 && !el.closest(".reach")) {
         problems.push(`stuck at opacity 0: ${nameOf(el)}`);
       }
       if (box.left < -1 || box.right > width + 1) {
@@ -155,6 +157,13 @@ const answer = async (page: Page, label: RegExp | string): Promise<void> => {
   const go = page.locator("#go", { hasText: label });
   await go.waitFor({ state: "visible", timeout: STEP_MS });
   await go.click();
+};
+
+/** Messaging comes after Sources: no network is connected here, so its own answer moves on. */
+const passMessaging = async (page: Page): Promise<void> => {
+  await heading(page, "Any messaging apps?");
+  await settle(page, "6-messaging");
+  await answer(page, /^(?:Continue|Skip for now)$/u);
 };
 
 /** A line that runs long shows it runs: a spinner and a clock that counts. A line that failed at once ran no long
@@ -437,6 +446,12 @@ try {
   await answer(tab, "Start");
   metrics.userInterventions += 1;
 
+  // 1b. Let your computer reach you: left off, so nothing of this runner's screen or microphone is asked for.
+  await heading(tab, "Let your computer reach you");
+  await settle(tab, "1-computer-screen");
+  await tab.locator("#skip:enabled").click({ timeout: STEP_MS });
+  metrics.userInterventions += 1;
+
   // 2. You (name + optional email behind disclosure + disclosed default-ON always-on switch)
   await heading(tab, "Is this you?");
   await tab.fill("#name", "Avery Sample");
@@ -513,16 +528,28 @@ try {
   await settle(tab, "5-done");
 
   // 6. Deferred progressive setup: open each optional flow from the closing screen (or its "More settings" drawer).
-  // 6a. Sources (Google no-client state + planted Gmail source -> wait for poll -> inline How far back).
+  // 6a. Sources (Google refused: this build has no client + planted Gmail source -> wait for poll -> inline How far back).
   await openClosingStep(tab, '[data-open-step="sources"]');
   await heading(tab, "What should Life read?");
   await settle(tab, "6-sources");
-  await tab.click('[data-src="google"]');
-  await answer(tab, "Connect Google");
-  await tab
-    .locator(".irow .why", { hasText: "no Google client" })
-    .waitFor({ state: "visible", timeout: STEP_MS });
-  await settle(tab, "6-sources-google");
+  // A published build carries Life's real Google client: a click there would start a real sign-in.
+  if ((Bun.env.RELEASE ?? "") === "") {
+    await tab.click('[data-src="google"]');
+    await answer(tab, "Connect Google");
+    await tab
+      .locator(".irow .why", { hasText: "Sign-in wasn’t finished" })
+      .waitFor({ state: "visible", timeout: STEP_MS });
+    await settle(tab, "6-sources-google");
+    // Refused, Google stays ticked and asked for: Skip is what leaves, back to the closing screen.
+    await tab
+      .locator("#go:enabled", { hasText: "Connect Google" })
+      .waitFor({ timeout: STEP_MS });
+    await tab.click("[data-skip-sources]");
+    await passMessaging(tab);
+    await heading(tab, closingHeading);
+    await openClosingStep(tab, '[data-open-step="sources"]');
+    await heading(tab, "What should Life read?");
+  }
   const planted = await tab.evaluate(async (): Promise<string> => {
     const reply = await fetch("/run", {
       body: JSON.stringify({
@@ -540,12 +567,13 @@ try {
     throw new Error(`planting the Gmail source failed: ${planted}`);
   }
   // Wait for the page's 3 s poll to observe the planted Gmail source (footer flips from Skip/Connect to Continue
-  // or "Continue, fix 1 later") so `nextStep()` transitions into inline `How far back` instead of closing early.
-  const continueSources = /^Continue(?:, fix \d+ later)?$/u;
+  // or "Continue, finish 1 later") so `nextStep()` transitions into inline `How far back` instead of closing early.
+  const continueSources = /^Continue(?:, finish \d+ later)?$/u;
   await tab
     .locator("#go", { hasText: continueSources })
     .waitFor({ state: "visible", timeout: STEP_MS });
   await answer(tab, continueSources);
+  await passMessaging(tab);
 
   await heading(tab, "How far back should Life read?");
   await tab.waitForFunction(
@@ -574,23 +602,31 @@ try {
   await tab.locator("[data-skip]").first().click();
   await heading(tab, closingHeading);
 
-  // 6c. Encrypted backup (handles both no-folders `#go` Skip and discovered-folders `[data-skip]` chip).
+  // 6c. Encrypted backup: no folder is picked for him, so the answer stays off and Skip in the foot leaves.
   await openClosingStep(tab, '[data-open-step="backup"]');
   await heading(tab, "Where should Life keep a copy?");
   await settle(tab, "9-backup");
-  const skipBackup = tab
-    .locator("[data-skip], #go")
-    .filter({ hasText: "Skip for now" })
-    .first();
-  await skipBackup.waitFor({ state: "visible", timeout: STEP_MS });
-  await skipBackup.click();
+  await tab
+    .locator("#go:disabled", { hasText: "Back up here" })
+    .waitFor({ timeout: STEP_MS });
+  await tab.locator("#skip:enabled").click({ timeout: STEP_MS });
   await heading(tab, closingHeading);
 
   // 6d. Custom web address (Settings-only, reachable via Web address chip).
   await openClosingStep(tab, '[data-web="open"], [data-open-step="address"]');
-  await heading(tab, "Your web address");
+  await heading(tab, "Your Life’s web address");
   await settle(tab, "10-address");
-  await answer(tab, /^(Keep random address|Continue)$/u);
+  // Its random name is kept and asked for; it comes by itself once a real phone confirms this PC, which none does here.
+  await answer(tab, "Continue");
+  await answer(tab, "Done");
+  await heading(tab, closingHeading);
+
+  // 6e. Teach Life your voice, as the tray opens it. Languages were skipped: it says what comes first, and he can leave.
+  await tab.goto("about:blank");
+  await tab.goto(setupPageUrlOf(address, "voice"));
+  await heading(tab, "Set up voice transcription first");
+  await settle(tab, "11-voice");
+  await tab.locator("#skip:enabled").click({ timeout: STEP_MS });
   await heading(tab, closingHeading);
 } catch (error) {
   await tab

@@ -9,8 +9,8 @@ import type { AudioTiering, HealthWatch, Restic } from "./backup/index";
 import { audioTiering, healthWatch, resticFor } from "./backup/index";
 import type { Rolling } from "./intelligence/index";
 import { rollingVoices } from "./intelligence/index";
-import type { MacModel, MacSocket } from "./mac/index";
-import { macProvider, macSocket } from "./mac/index";
+import type { MacModel, ModelCalls, RunModelCall } from "./mac/index";
+import { macProvider, modelCalls } from "./mac/index";
 import type { ExcerptSampler, QueueCache } from "./naming/index";
 import { excerptSampler, queueCache } from "./naming/index";
 import type { Notice, Nudge, HeyLifeActivities } from "./push/index";
@@ -42,6 +42,7 @@ import { jobWorker } from "./transcribe/index";
 import { createWakeDriftCache, createWakeFlywheel } from "./wake/index";
 import {
   ARCHIVE_COPY_WORKER_URL,
+  ARCHIVE_HEALTH_WORKER_URL,
   VAD_WORKER_URL,
   VOICE_MAP_WORKER_URL,
 } from "./worker-urls";
@@ -54,12 +55,14 @@ export function services(
     apns = pusherFor(config),
     // Every job's audio: the audio store, which index.ts passes; in memory for tests.
     audio = memoryAudioStore(),
-    mac = macSocket(db),
     // The one sender of jobs to the local speech service or MAI, from the audio store; it first
     // closes the phone's speech fragments into blocks (cutter.ts).
-    worker = jobWorker(db, config, audio, mac),
-    // Summaries run only on the Mac, on the owner's Max plan; never on a paid API.
-    intelligence = macProvider(mac, () => !switches().ai),
+    worker = jobWorker(db, config, audio),
+    // What runs a model call, which index.ts passes; none for tests, so none runs a program.
+    runModelCall = null,
+    // The model calls, on the owner's subscription; never on a paid API.
+    calls = modelCalls(db, runModelCall),
+    intelligence = macProvider(calls, () => !switches().ai),
     // Tells the phone a transcript or summary is ready (a silent push to the same app).
     nudge = phoneNudger(db, apns),
     // The voices to name.
@@ -84,11 +87,10 @@ export function services(
     excerpts = excerptSampler(
       db,
       config.IDENTITY_RECOGNITION === "off" ? {} : config,
-      audio,
-      () => mac.vouchedThrough()
+      audio
     ),
     // The archive's invariants, hourly, with an email to the owner when one breaks.
-    health = healthWatch(db, config),
+    health = healthWatch(db, config, ARCHIVE_HEALTH_WORKER_URL),
     // The daily restic snapshot, when RESTIC_* is set.
     restic = resticFor(db, config, ARCHIVE_COPY_WORKER_URL),
     // Nightly tiered audio storage: transcode blocks >=30d/90d and prune cold restic-verified packs.
@@ -98,16 +100,15 @@ export function services(
     // A thin phone's raw pages, labeled and cut into speech fragments here.
     pages = pageProcessor(db, audio, worker, {
       vad,
-      vouched: () => mac.vouchedThrough().getTime(),
     }),
   }: {
     apns?: Pusher;
     audio?: AudioStore;
+    calls?: ModelCalls;
     excerpts?: ExcerptSampler;
     health?: HealthWatch;
     heyLife?: HeyLifeActivities;
     intelligence?: MacModel | null;
-    mac?: MacSocket;
     vad?: VadWorker;
     notice?: Notice;
     nudge?: Nudge;
@@ -115,6 +116,7 @@ export function services(
     queue?: QueueCache;
     restic?: Restic | null;
     rolling?: Rolling;
+    runModelCall?: RunModelCall | null;
     search?: Search | null;
     speakerUpkeep?: VoiceUpkeep;
     tiering?: AudioTiering;
@@ -125,8 +127,7 @@ export function services(
   // switches and the Mac.
   const states: ConversationStates = conversationStates(db, {
     creditsOut: () => false,
-    macAble: () => mac.able(),
-    macStuckSince: () => mac.stuckSince(),
+    macAble: () => calls.able(),
   });
   const log = (what: string) => (error: unknown) =>
     reportError(db, what, error);
@@ -134,7 +135,7 @@ export function services(
   // conversation's voices are read, its clean turns are cut and recognized, the phone hears of it,
   // and its state moves. The 5-minute sweeps catch what a crash cut off.
   worker.onCompleted(async (job, isWake) => {
-    settlePendingPresses(db, mac.vouchedThrough());
+    settlePendingPresses(db);
     rolling.drain().catch(log("rolling"));
     excerpts.job(job.id, isWake).catch(log("excerpts"));
     await nudge("transcript", { job: job.id });
@@ -147,33 +148,22 @@ export function services(
   worker.onWakeSending((mark) => {
     heyLife.transcribing(mark.start).catch(log("heyLife"));
   });
-  // The Mac woke up or came back: what waits for it runs now.
-  mac.onAble(() => {
-    rolling.drain().catch(log("rolling"));
-  });
   // A raw-page source regrouped: as after the iPhone's timeline.
   pages.onRegrouped(() => {
     rolling.drain().catch(log("rolling"));
     states.refresh();
   });
-  // The Mac's word can move its watermark: blocks and jobs held for it go now (cutter.ts, jobs.ts
-  // `claim`).
-  mac.onState(() => {
-    worker.poke();
-    // A thin phone's audio waits to be labeled until the Mac vouches for it (page-labels.ts).
-    pages.poke();
-  });
   const wakeDrift = createWakeDriftCache(db, config);
   const wakeFlywheel = createWakeFlywheel({ audio, config, db });
   return {
     audio,
+    calls,
     config,
     db,
     excerpts,
     health,
     heyLife,
     intelligence,
-    mac,
     notice,
     nudge,
     pages,
@@ -228,6 +218,8 @@ const Env = z.object({
   // The local speech helper stays available for transcription when recognition is off.
   IDENTITY_RECOGNITION: z.enum(["on", "off"]).optional(),
   IDENTITY_SECRET: z.string().min(16).optional(),
+  // Off when the speech helper only recognizes voices: local transcription then waits for one that hears words.
+  IDENTITY_TRANSCRIPTION: z.enum(["on", "off"]).optional(),
   IDENTITY_URL: z.url().optional(),
   // Explicit cloud speech grant passed by the host beside OPENROUTER_API_KEY; acts as a hard ceiling
   // that must match the DB transcriber switch (`hybrid` or `mai`). Absent or mismatched: no cloud sends.
@@ -239,11 +231,8 @@ const Env = z.object({
   // reads and writes Life needs (`LIFE` in app.ts), never phone upload/backup/heartbeat routes.
   LIFE_TOKEN_HASH: Hex64.optional(),
   // The address the server listens on; every interface without it. The Mac host sets 127.0.0.1,
-  // so only Tailscale Serve reaches it.
+  // so only Life's origin (`/voice/…`) reaches it.
   LISTEN_HOST: z.string().min(1).optional(),
-  // The Mac helper's token (apps/voice-quiet), minted by `bun run mint-token mac`. It opens only
-  // the Mac's socket (mac-socket.ts); without it the socket refuses everyone.
-  MAC_TOKEN_HASH: Hex64.optional(),
   // The voice map, its clips and naming answers only.
   MAP_TOKEN_HASH: Hex64.optional(),
   // Optional when local speech handles all languages; required for explicit `hybrid` or `mai` cloud transcription.
@@ -264,21 +253,15 @@ const Env = z.object({
   WAKE_MODEL_THRESHOLD: z.coerce.number().min(0).max(1).optional(),
 });
 
-const REMOTE_DICTATION_GRANT_ENV = "LIFE_REMOTE_DICTATION_GRANTED";
 const WAKE_CLIP_GRANT_ENV = "LIFE_WAKE_CLIP_GRANTED";
 
 export type Config = z.infer<typeof Env> & {
   mai: MaiTransport;
   pushRelayUrl: string;
-  remoteDictationGranted?: boolean;
   wakeClipGranted?: boolean;
 };
 
 export const loadConfig = (env: Record<string, string | undefined>): Config => {
-  const remoteGrant = env[REMOTE_DICTATION_GRANT_ENV];
-  if (remoteGrant !== undefined && remoteGrant !== "1") {
-    throw new Error(`${REMOTE_DICTATION_GRANT_ENV} must be "1" when set`);
-  }
   const wakeClipGrant = env[WAKE_CLIP_GRANT_ENV];
   if (wakeClipGrant !== undefined && wakeClipGrant !== "1") {
     throw new Error(`${WAKE_CLIP_GRANT_ENV} must be "1" when set`);
@@ -287,7 +270,6 @@ export const loadConfig = (env: Record<string, string | undefined>): Config => {
     ...Env.parse(env),
     mai: { baseUrl: "https://openrouter.ai/api/v1", slots: 10 },
     pushRelayUrl: "https://life-push.fly.dev/push",
-    remoteDictationGranted: remoteGrant === "1",
     wakeClipGranted: wakeClipGrant === "1",
   };
 };

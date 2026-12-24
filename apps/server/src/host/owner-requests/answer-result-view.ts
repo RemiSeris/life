@@ -17,9 +17,9 @@ import {
 import type { StoredDraft } from "../../memory/asks/draft";
 import { shownRecipientOf } from "../../memory/asks/draft";
 import type { MatterStepNow } from "../../memory/matters/matter-steps";
-import type { OwnerAnswer } from "../../memory/owner-requests/answer-owner-request";
-import { LATER } from "../../memory/owner-requests/answer-owner-request";
-import { sendStepsOf } from "../../memory/owner-requests/draft-send-parts";
+import type { OwnerAnswer } from "../../memory/needs-owner/answer-owner-request";
+import { LATER } from "../../memory/needs-owner/answer-owner-request";
+import { readSubmittedRequestVersion } from "../../memory/needs-owner/submitted-request-version-reads";
 import { notSentOf } from "../../memory/owner-requests/owner-request-after-answer";
 import type { RequestForOwner } from "../../memory/owner-requests/requests-for-owner";
 import type {
@@ -35,12 +35,12 @@ import {
 } from "../../memory/owner-requests/submitted-request-events";
 import type { actOf } from "../../memory/owner-requests/submitted-request-state";
 import {
+  ACT_RULES,
   actDueOf,
   actOutcomeOf,
   draftReplyOutcomeOf,
   readAll,
 } from "../../memory/owner-requests/submitted-request-state";
-import { readSubmittedRequestVersion } from "../../memory/owner-requests/submitted-request-version-reads";
 import { atOrganizationPairOf } from "../../memory/people/at-organization";
 import { samePersonPairOf } from "../../memory/people/same-person";
 import { START_STAGES } from "../agents/change-registered-agent";
@@ -150,19 +150,19 @@ function draftSentOf(
       at: line.at,
       channel: draft.channel,
       ...sentIdsOf(eventIdsOf(line)),
-      state: "sent",
+      state: "sent" as const,
       to: shownRecipientOf(draft),
     };
   }
   if (line === undefined) {
-    return { state: "pending" };
+    return { state: "pending" as const };
   }
-  // Each state a literal: the phone's contract test reads them (`LifesEnumsTests.swift`). A `not sent:` voids the answer (`tap.notSent`).
+  // A `not sent:` voids the answer (`tap.notSent`).
   return {
     at: line.at,
     canRetry: false,
     reason: line.error,
-    state: "may_have_gone",
+    state: "may_have_gone" as const,
   };
 }
 
@@ -172,7 +172,9 @@ async function readSendResult(
   tap: ReturnType<typeof tapOf>
 ) {
   if (tap.notSent !== undefined) {
-    return { send: { ...notSentOf(d, tap.notSent), state: "not_sent" } };
+    return {
+      send: { ...notSentOf(d, tap.notSent), state: "not_sent" as const },
+    };
   }
   if (
     tap.answer === undefined ||
@@ -301,12 +303,6 @@ export function changedOf(c: RequestForOwner, a: OwnerAnswer, done: unknown[]) {
       ...(held === undefined ? {} : { until: held.until }),
     };
   }
-  if (c.group === "new matter") {
-    return {
-      answer: a.options[0],
-      matter: c.matter,
-    };
-  }
   if (c.group === "your move") {
     const until = a.options[0] === "not-yet" ? untilOfDone(done[0]) : undefined;
     return {
@@ -339,7 +335,7 @@ export function changedOf(c: RequestForOwner, a: OwnerAnswer, done: unknown[]) {
   };
 }
 
-/** The steps an answer will report, in order: a request's (and its send's, or its end's ticks), a new matter's Start (the agent service's start stages), else Life's guesses' (a your move's ticks, or removals on Drop: `isDropped`). */
+/** The steps an answer will report, in order: a request's (and its send's, or its end's ticks), a your move's Start (the agent service's start stages), else Life's guesses' (a your move's ticks, or removals on Drop: `isDropped`). */
 export function planOf(
   known: SubmittedRequestForOwner | undefined,
   act: ReturnType<typeof actOf>,
@@ -350,13 +346,10 @@ export function planOf(
   if (known !== undefined) {
     return [
       "recorded",
-      ...(act === "send" ? sendStepsOf(known.draft) : []),
       ...(act === "end" && closing.some((s) => s.kind === "todo_item")
         ? [closedStepOf(isDropped)]
         : []),
-      ...(act === "end" ? (["ended"] as const) : []),
-      ...(act === "look" ? (["looking", "done_seen"] as const) : []),
-      ...(act === "add" ? (["added"] as const) : []),
+      ...(act === undefined ? [] : ACT_RULES[act].steps(known)),
     ];
   }
   if (starts) {

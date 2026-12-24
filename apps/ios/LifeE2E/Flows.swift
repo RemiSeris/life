@@ -9,7 +9,7 @@ import XCTest
         launch("S1", paired: nil, open: Self.link("a", code: "ABC234"))
         appears(element(AID.pairConfirm), "the pairing turn")
         tap(AID.pairConfirm)
-        // Paired moves on by itself.
+        tap(AID.pairDone)
         appears(field, "the thread")
         let steps = calls().compactMap { ($0["authorize"] ?? $0["token"] ?? $0["tool"]) as? String }
         // Signed in, the thread is the first read (the catalog's and integrations' follow it).
@@ -57,17 +57,42 @@ import XCTest
     }
 }
 
-/// MS2: a `msg:` link in an answer still opens the message as evidence (one `fetch`), on Life: never Messaging's chat page
-/// (spec §9.1).
-@MainActor final class MS2MessageLinkKeepsEvidenceTests: FlowTest {
-    func testAMessageLinkOpensEvidence() {
+/// SL1: what is broken is one line at the top of the chat, also when it was known before the line was on screen (#4994).
+@MainActor final class SL1BrokenSetupLineTests: FlowTest {
+    func testTheLineShowsAndIsThereAtTheNextLaunch() {
+        launch("OP1Broken")
+        appears(app.buttons["2 things need you"], "the line")
+        launch("OP1Broken", reset: false)
+        appears(app.buttons["2 things need you"], "the line, from the kept read")
+        tap(AID.setupLine)
+        vanishes(field, "the thread, under Settings")
+    }
+}
+
+/// MS2: a `msg:` link in an answer opens its chat page on the message, in Messaging (once its list is read, which names
+/// the sources with chat pages); a mail's is still evidence (one `fetch`), on Life, with no chat read.
+@MainActor final class MS2MessageLinkOpensItsChatTests: FlowTest {
+    func testAMessageLinkOpensItsChat() {
         launch("MS2")
+        poll("the list read") { self.calls().contains { $0["tool"] as? String == "read_chat_list" } }
         askLife()
         let link = app.links["in her message"]
         appears(link, "the message's link")
         link.tap()
+        appears(element(AID.chatPage), "the chat page")
+        XCTAssertFalse(calls().contains { $0["tool"] as? String == "fetch" }, "never read as evidence")
+    }
+
+    func testAMailLinkOpensEvidence() {
+        launch("MS2")
+        poll("the list read") { self.calls().contains { $0["tool"] as? String == "read_chat_list" } }
+        askLife()
+        let link = app.links["by mail"]
+        appears(link, "the mail's link")
+        link.tap()
         poll("the message read") { self.calls().contains { $0["tool"] as? String == "fetch" } }
-        XCTAssertFalse(element(AID.messagingList).exists, "Messaging, not shown")
+        XCTAssertFalse(element(AID.chatPage).exists, "no chat page")
+        XCTAssertFalse(calls().contains { $0["tool"] as? String == "read_messaging_chat_page" }, "no chat read")
         XCTAssertTrue(answers().isEmpty)
     }
 }
@@ -117,12 +142,8 @@ import XCTest
 
     func testAChatLinkInACardOpensTheChat() {
         launch("MS3")
-        tap(AID.inboxTab)
-        let row = element(AID.askRow("dec_000000000019"))
-        if !row.waitForExistence(timeout: 2), app.buttons["Show 2 more"].exists {
-            app.buttons["Show 2 more"].tap()
-        }
-        tap(AID.askRow("dec_000000000019"))
+        appears(field, "the thread")
+        openCard("dec_000000000019")
         let source = app.buttons["Ben, WhatsApp, 9 Dec"]
         appears(source, "the quote's source, a button that opens the chat")
         source.tap()
@@ -182,14 +203,17 @@ import XCTest
 @MainActor final class SE1SettingsChangeOneSettingTests: FlowTest {
     func testSettingsChangeOneSetting() {
         launch("SE1", open: "life://open?screen=settings")
-        tap(AID.settingsSection("todosAndCalendar"))
+        tap(AID.settingsArea("automation"))
+        tap(AID.settingsMore("automation"))
         let autoAdd = element(AID.settingsRow("autoAdd")).switches.firstMatch
         appears(autoAdd, "Auto-add's switch")
         autoAdd.tap()
         poll("one change_setting") { self.calls().filter { $0["tool"] as? String == "change_setting" }.count == 1 }
-        // General leads with his defaults on Everything: a pick is one apply_owner_instruction.
+        // His defaults on Everything sit with what they are about: a pick is one apply_owner_instruction.
         app.navigationBars.buttons.element(boundBy: 0).tap()
-        tap(AID.settingsSection("general"))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        tap(AID.settingsArea("interruptions"))
+        tap(AID.settingsMore("interruptions"))
         let alerts = element(AID.settingsRow("instruction.loudness")).buttons["Interrupt me"]
         appears(alerts, "Card alerts' Interrupt me")
         alerts.tap()
@@ -202,18 +226,13 @@ import XCTest
 @MainActor final class SE3EditPreferencesTests: FlowTest {
     func testAmendParagraph() {
         launch("SE3", open: "life://open?screen=settings")
-        appears(element(AID.settingsSection("general")), "Settings")
-        for _ in 0..<6 where !element(AID.preferences).isHittable { app.swipeUp() }
-        tap(AID.preferences)
-        let paragraph = text("Keep answers brief")
-        appears(paragraph, "the current preference")
-        XCTAssertFalse(text("Only a few words").exists)
-        paragraph.tap()
-        let field = text("What should Life do?")
-        appears(field, "editable paragraph")
+        tap(AID.settingsArea("automation"))
+        tap(AID.settingsWords("ins_000000000022"))
+        let field = text("In your words")
+        appears(field, "his own words, to change")
         field.tap()
         field.typeText(" Except for strategy.")
-        app.buttons["Save"].firstMatch.tap()
+        tap(AID.wordsSave)
         poll("one amendment to the opened preference") {
             let writes = self.calls().filter { $0["tool"] as? String == "apply_owner_instruction" }
             return writes.count == 1 && writes[0]["replaces"] as? String == "ins_000000000022"
@@ -231,6 +250,8 @@ import XCTest
         poll("one open_mac_setup_step") {
             self.calls().filter { $0["tool"] as? String == "open_mac_setup_step" }.count == 1
         }
+        tap(AID.settingsSection("privacy.connectedApps"))
+        tap(AID.connectedApp("Claude Code"))
         tap(AID.pairedAppRevoke("client-agent-service"))
         tap("confirm.act")
         poll("one revoke_paired_app") {
@@ -249,19 +270,18 @@ import XCTest
     }
 }
 
-/// C1b: a draft card keeps one rhythm: its chips in one run under the draft, the answers 24 pt under them.
+/// C1b: a draft's answers stand in one row: the trash, the pencil, the sparkle, then Send.
 @MainActor final class C1DraftRhythmTests: FlowTest {
     func testTheDraftCardsRhythm() {
         launch("C1")
         appears(field, "the thread")
         step(1)
-        tap(AID.inboxTab)
-        tap(AID.askRow(Self.ask))
+        openCard()
         let send = element(AID.askAnswer(Self.ask, "send"))
         appears(send, "Send")
-        // A chip's frame is its 44 pt tap area around its 32 pt capsule.
-        let edit = app.buttons["Edit"]
-        XCTAssertEqual(send.frame.minY - (edit.frame.maxY - 6), 24, accuracy: 1)
+        let row = [element(AID.draftEdit(Self.ask)), element(AID.draftChange(Self.ask)), send]
+        XCTAssertEqual(row.map(\.frame.minX), row.map(\.frame.minX).sorted())
+        for key in row { XCTAssertEqual(key.frame.midY, send.frame.midY, accuracy: 1) }
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.lifetime = .keepAlways
         add(shot)
@@ -403,13 +423,8 @@ import XCTest
 @MainActor final class Q1QuoteSourceTests: FlowTest {
     func testAQuoteSaysWhereItCameFrom() {
         launch("Q1")
-        tap(AID.inboxTab)
-        let row = element(AID.askRow("dec_000000000019"))
-        if !row.waitForExistence(timeout: 2), app.buttons["Show 2 more"].exists {
-            app.buttons["Show 2 more"].tap()
-        }
-        appears(row, "the card in Inbox")
-        row.tap()
+        appears(field, "the thread")
+        openCard("dec_000000000019")
         let source = app.buttons["Relay Co, Mail, 7 Dec"]
         appears(source, "the quote's source, a button that opens the message")
         let fetches = { self.calls().filter { $0["tool"] as? String == "fetch" }.count }
@@ -424,10 +439,8 @@ import XCTest
 @MainActor final class C16OutdatedWhileOpenTests: FlowTest {
     func testOutdatedWhileOpen() {
         launch("C16")
-        tap(AID.inboxTab)
-        let row = element(AID.askRow(Self.ask))
-        appears(row, "the ask in Inbox")
-        row.tap()
+        appears(field, "the thread")
+        openCard()
         appears(element(AID.askAnswer(Self.ask, "send")), "Send")
         step(1)
         vanishes(element(AID.askAnswer(Self.ask, "send")), "Send gone once the ask is outdated")
@@ -584,8 +597,7 @@ import XCTest
         launch("U2")
         appears(field, "the thread")
         step(1)
-        tap(AID.inboxTab)
-        tap(AID.askRow(Self.ask))
+        openCard()
         let chip = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "made-up-quote.pdf")).firstMatch
         appears(chip, "the draft's file")
         chip.tap()
@@ -724,9 +736,10 @@ import XCTest
 }
 
 @MainActor final class ComponentGalleryTests: FlowTest {
-    /// The gallery opens from Settings → Diagnostics, never from the thread's top bar.
-    func testOpenAndCloseFromDiagnostics() {
-        launch("P1", open: "life://open?screen=settings/diagnostics")
+    /// The gallery opens from Settings → Computer → Connection and setup → Developer, never from the thread's top bar.
+    func testOpenAndCloseFromDeveloper() {
+        // Developer has no link of its own: one of its settings opens it.
+        launch("P1", open: "life://open?screen=settings/phone.composerScreenCapture")
         app.buttons["Component gallery"].tap()
         appears(app.navigationBars["Component gallery"], "the component gallery")
         app.buttons.containing(NSPredicate(format: "label BEGINSWITH %@", "AskList")).firstMatch.tap()
@@ -735,7 +748,7 @@ import XCTest
         app.navigationBars.buttons.element(boundBy: 0).tap()
         appears(app.navigationBars["Component gallery"], "back on the list")
         app.buttons["Close"].firstMatch.tap()
-        appears(app.buttons["Component gallery"], "Diagnostics again")
+        appears(app.buttons["Component gallery"], "Developer again")
     }
 }
 
@@ -747,14 +760,18 @@ import XCTest
         appears(text("An answer."), "the short answer")
         field.tap()
         let keyboard = app.keyboards.firstMatch
-        appears(keyboard, "the software keyboard")
+        keyboardComesUp("the software keyboard")
+        comesToRest(field)
         let oneLineHeight = field.frame.height
-        let send = app.buttons["Send"]
+        // Send is there once he has words (acceptance #10); the microphone always is, on the same row.
         // In the field, his words take their own row above the keys, all above the keyboard.
-        XCTAssertLessThan(field.frame.midY, send.frame.minY)
-        XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY)
+        XCTAssertLessThan(field.frame.midY, dictate.frame.minY)
+        XCTAssertLessThanOrEqual(dictate.frame.maxY, keyboard.frame.minY)
         field.typeText(
             "Could you plan a weekend trip with a few options for each day and some time to explore the town?")
+        let send = app.buttons["Send"]
+        poll("Send") { send.isHittable }
+        comesToRest(field)
         XCTAssertGreaterThan(field.frame.height, oneLineHeight)
         XCTAssertLessThan(field.frame.midY, send.frame.minY)
         XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY)
@@ -764,15 +781,16 @@ import XCTest
         poll("the beginning of the long answer is visible") { text("Weekend plans").isHittable }
         // Out of the field, the words and the keys share one row again.
         let isOneRow = {
-            abs(self.field.frame.height - oneLineHeight) <= 1 && abs(self.field.frame.midY - send.frame.midY) <= 1
+            abs(self.field.frame.height - oneLineHeight) <= 1
+                && abs(self.field.frame.midY - self.dictate.frame.midY) <= 1
         }
         poll("the composer, one row again", isOneRow)
         app.scrollViews.firstMatch.swipeDown()
         field.tap()
-        appears(keyboard, "keyboard while reading earlier")
-        XCTAssertLessThanOrEqual(send.frame.maxY, keyboard.frame.minY)
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.3)).press(
-            forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.97)))
+        keyboardComesUp("keyboard while reading earlier")
+        comesToRest(dictate)
+        XCTAssertLessThanOrEqual(dictate.frame.maxY, keyboard.frame.minY)
+        dragTheKeyboardAway()
         vanishes(keyboard, "interactive keyboard dismissal")
         poll("the composer, one row after the drag", isOneRow)
     }
@@ -790,16 +808,36 @@ import XCTest
         var lowest = field.frame.minY
         field.tap()
         poll("the keyboard up and the tabs gone") {
-            let top = field.frame.minY
-            XCTAssertLessThanOrEqual(top, lowest + 1, "the field only moves up")
-            lowest = min(lowest, top)
-            if tabs.exists { XCTAssertFalse(field.frame.intersects(tabs.frame), "the field over the tabs") }
+            if let shown = fieldAndTabs() {
+                XCTAssertLessThanOrEqual(shown.field.minY, lowest + 1, "the field only moves up")
+                lowest = min(lowest, shown.field.minY)
+            }
             return keyboard.exists && !tabs.exists
         }
-        app.scrollViews.firstMatch.swipeDown()
+        keyboardComesUp("the software keyboard")
+        dragTheKeyboardAway()
         poll("the keyboard down and the tabs back under the field") {
-            if tabs.exists { XCTAssertFalse(field.frame.intersects(tabs.frame), "the field over the tabs") }
+            _ = fieldAndTabs()
             return !keyboard.exists && tabs.exists
+        }
+    }
+
+    /// Both frames from one look at the screen, the tabs' nil once gone: asked one by one, each is of another moment.
+    private func fieldAndTabs() -> (field: CGRect, tabs: CGRect?)? {
+        func find(_ node: any XCUIElementSnapshot, _ isIt: (any XCUIElementSnapshot) -> Bool) -> CGRect? {
+            if isIt(node) { return node.frame }
+            for child in node.children { if let found = find(child, isIt) { return found } }
+            return nil
+        }
+        do {
+            let screen = try app.snapshot()
+            guard let field = find(screen, { $0.label == "Ask Life or hold to talk" }) else { return nil }
+            let tabs = find(screen) { $0.identifier == AID.messagingTab }
+            if let tabs { XCTAssertFalse(field.intersects(tabs), "the field over the tabs") }
+            return (field, tabs)
+        } catch {
+            XCTFail("the screen couldn't be read: \(error)")
+            return nil
         }
     }
 }
@@ -809,8 +847,8 @@ import XCTest
 @MainActor final class V1NamingAVoiceTests: FlowTest {
     func testNamingAVoice() {
         launch("V1")
-        tap(AID.inboxTab)
-        tap(AID.voicesRow)
+        appears(field, "the thread")
+        openLink("life://open?screen=voices")
         // The list: every waiting voice, nothing answered from it, and nothing auto-plays on appear (Rule 10).
         appears(element(AID.voicesListRow("dec_000000000042")), "the list of voices")
         appears(app.buttons["Play Clara Hart?"], "Play control on the voices list")
@@ -872,16 +910,17 @@ import XCTest
     }
 }
 
-/// M2: a chat page's open link sits under the bar, where a tap reaches it; on a phone without the app (the gallery
-/// counts every app as installed, the simulator has none), the tap leaves a quiet line naming the app.
+/// M2: a chat page's bar opens the chat in its network's own app; on a phone without it (the gallery counts every app as
+/// installed, the simulator has none), a toast names the app.
 @MainActor final class M2ChatPageHeadLinkTests: FlowTest {
     func testTheHeadsOpenLinkTakesATap() {
         app.launchArguments = ["-catalog", "messaging"]
         app.launch()
         let link = app.descendants(matching: .any).matching(identifier: "Open in Telegram").firstMatch
         for _ in 0..<10 where !link.exists { app.swipeUp() }
-        appears(link, "the chat page head's open link")
+        appears(link, "the chat page bar's app button")
         link.tap()
-        appears(app.staticTexts["Telegram isn't on this phone"], "the quiet line naming the app")
+        let missing = NSPredicate(format: "label CONTAINS %@", "Telegram isn’t on this phone")
+        appears(app.descendants(matching: .any).matching(missing).firstMatch, "the toast naming the app")
     }
 }

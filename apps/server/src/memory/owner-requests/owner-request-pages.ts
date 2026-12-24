@@ -5,6 +5,7 @@ import {
   LIFE_ACT_ICONS,
 } from "../../wire/answer-icon";
 import { NEED_KINDS, NEED_KINDS_LINE, needPageOf } from "../asks/needs";
+import { interruptionLevelLine } from "../matters/interruption-level";
 import { ASK_PAGE } from "../refs/ref-kinds";
 import { CHANGES, DONE_SEEN_BY } from "./request-submission";
 
@@ -39,9 +40,9 @@ export const readRequestRules = () =>
 export const RECIPIENT_RULE =
   "when a name fits several people, pick the one the context makes certain (who the matter or ask is about, who he last wrote to about it: `read_chat_history` with `who`, `read_people_and_organizations`); only when it is not certain, ask him which one, the likeliest people as the answers, and nothing else";
 
-/** The pages `fetch("ask/<name>")` opens (`prompts/ask-pages.v9.md`, one `## <name>` heading each: `draft`, `options`, `payment`, `plan`, `visual`; and `push`, its own prompt). */
+/** The pages `fetch("ask/<name>")` opens (`prompts/ask-pages.v10.md`, one `## <name>` heading each: `draft`, `options`, `payment`, `plan`, `visual`; and `push`, its own prompt). */
 const PAGES: Record<string, string> = Object.fromEntries([
-  ...briefText("ask-pages.v9", [], {
+  ...briefText("ask-pages.v10", [], {
     answerIcons: ANSWER_ICONS.filter((i) => !isLifeActIcon(i)).join(", "),
     lifeActIcons: LIFE_ACT_ICONS.join(", "),
     owner: "{{owner}}",
@@ -53,7 +54,7 @@ const PAGES: Record<string, string> = Object.fromEntries([
       const [name = "", ...text] = page.split("\n");
       return [name, text.join("\n").trim()];
     }),
-  ["push", briefText("ask-push-page.v1", [], { owner: "{{owner}}" }).trim()],
+  ["push", briefText("ask-push-page.v2", [], { owner: "{{owner}}" }).trim()],
 ]);
 
 /** All detail pages `fetch("ask/<name>")` opens (excluding `ask/owner_request` itself). */
@@ -66,6 +67,9 @@ export function readAskPage(id: string) {
   const name = ASK_PAGE.exec(id)?.[1] ?? "";
   if (name === "owner_request") {
     return `${readRequestRules()}\n\nPages: ${ASK_DETAIL_PAGES.join(", ")}`;
+  }
+  if (name === "push") {
+    return `${(PAGES.push ?? "").replaceAll("{{owner}}", readOwnerName())}\n\n${interruptionLevelLine()}`;
   }
   const page = Object.hasOwn(PAGES, name) ? PAGES[name] : needPageOf(name);
   return page?.includes("{{owner}}")

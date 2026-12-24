@@ -1,21 +1,26 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 
-import { DAY } from "../../core/clock";
+import { clock, DAY } from "../../core/clock";
+import { appendJsonl } from "../../core/jsonl";
 import { OWNER_ASKER } from "../../core/life-names";
 import * as models from "../../models/llm";
+import { Correction } from "../../records/correction";
 import type { SourceEvent } from "../../records/source";
-import type { Descriptor, MessagingReads } from "../../sources/shared/contract";
+import type { MessagingReads } from "../../sources/shared/chat-contract";
+import type { Descriptor } from "../../sources/shared/contract";
+import { fakeMessaging } from "../../test-data/messaging-fake";
 import type { ChatMessage, ChatSummary } from "../../wire/chat-message";
 import type { MessageDraft, StoredDraft } from "../asks/draft";
 import { cursorAt } from "../asks/draft";
+import { submitOwnerRequest } from "../needs-owner/submit-owner-request";
 import { typedRequestOf } from "../owner-requests/request-submission";
-import { submitOwnerRequest } from "../owner-requests/submit-owner-request";
+import { sentDraftsOf } from "../owner-requests/sent-drafts";
 import type { SubmittedRequestForOwner } from "../owner-requests/submitted-request-events";
 import { OWNER_REQUESTS } from "../owner-requests/submitted-request-events";
 import * as agentQuestions from "../owner-requests/submitted-requests";
 import { chatRefOf } from "../refs/refs";
-import { COMMUNICATION_STYLES } from "../store/memory-paths";
+import { COMMUNICATION_STYLES, CORRECTIONS } from "../store/memory-paths";
 import * as sourcesModule from "../units/sources";
 import {
   communicationStylePath,
@@ -28,7 +33,7 @@ import {
   styleOrWant,
 } from "./record-style-wants";
 import type { StylePeople } from "./style-samples";
-import { MIN_HIS_MESSAGES, sentDraftsOf } from "./style-samples";
+import { MIN_HIS_MESSAGES } from "./style-samples";
 import { mailStyleRefOf, styleTargetOfChat } from "./style-targets";
 import { readStyleWants, STYLE_WANTS } from "./style-wants";
 
@@ -155,6 +160,24 @@ test("drafts-always-styled: a group and an unpaged 1:1 take a chat style, a page
   expect(await styleTargetOfChat(chatRefOf("whatsapp", ONE), nobody)).toBe(
     chatRefOf("whatsapp", ONE)
   );
+  // Someone writing in another chat since the pass began never lends the group their style.
+  const { add, reads } = fakeMessaging([
+    { chat: GROUP, isGroup: true, members: ["ana", "bo"] },
+    { chat: ONE, members: ["ana"] },
+  ]);
+  add(GROUP, { at: NOW.toISOString(), id: `whatsapp:${GROUP}/1` });
+  add(ONE, {
+    at: new Date(NOW.getTime() + DAY).toISOString(),
+    id: `whatsapp:${ONE}/2`,
+  });
+  expect(
+    await styleTargetOfChat(
+      chatRefOf("whatsapp", GROUP),
+      maiPaged,
+      () => reads,
+      new Date(NOW.getTime() + DAY / 2)
+    )
+  ).toBe(chatRefOf("whatsapp", GROUP));
 
   // Drafts submit directly without requiring a styleDigest echo, while readChatStyles still computes and surfaces style guidance.
   const ask = (over: Partial<MessageDraft> = {}) =>
@@ -274,6 +297,45 @@ test("drafts-always-styled: a chat style is made from the chat's own sample with
     });
   } finally {
     ask.mockRestore();
+  }
+});
+
+test("deletion-hides-derived: a style read from words he deletes meanwhile is not written, even a first one", async () => {
+  const ref = chatRefOf("whatsapp", GROUP);
+  rmSync(communicationStylePath(ref), { force: true });
+  his[GROUP] = MIN_HIS_MESSAGES;
+  const ask = spyOn(models, "askOnce").mockImplementation(() => {
+    appendJsonl(CORRECTIONS, Correction, [
+      {
+        at: new Date(clock().getTime() + 1).toISOString(),
+        cuts: [],
+        kind: "deleted",
+        oldHashes: [],
+        refs: ["msg:whatsapp|m1"],
+        said: "0123456789abcdef",
+        schemaVersion: 1,
+        shown: [],
+        withSources: false,
+      },
+    ]);
+    return Promise.resolve(
+      JSON.parse(
+        JSON.stringify({
+          lines: [
+            { kind: "chat", quotes: [], text: "Short.", writer: "owner" },
+          ],
+        })
+      )
+    );
+  });
+  try {
+    expect(await makeCommunicationStyle({ ref, sample: ref }, SENT, NOW)).toBe(
+      "failed"
+    );
+    expect(styleForChat(ref, () => [])).toEqual({ digest: "none", lines: [] });
+  } finally {
+    ask.mockRestore();
+    rmSync(CORRECTIONS, { force: true });
   }
 });
 

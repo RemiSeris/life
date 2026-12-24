@@ -41,12 +41,12 @@ export function extraDesignDecisionChecksOf({
       expect(door).toContain("struct OverlayPage");
       expect(door).not.toContain("zoomOverlayStage");
     },
-    "onboarding-single-stage": () => {
+    "phone-setup-day": () => {
       const flow = app("Onboarding/OnboardingFlowView");
-      expect(flow).toContain(".safeAreaBar(edge: .top");
-      expect(flow).toContain(".safeAreaBar(edge: .bottom");
-      expect(flow).toContain(".scrollEdgeEffectStyle(.soft, for: .vertical)");
-      expect(flow).toContain("AllSetCelebrationMark(");
+      expect(flow).toContain("DayTrack(");
+      expect(flow).toContain("DayFinale(");
+      expect(flow).toContain("walk.next(after:");
+      expect(app("Onboarding/Day/DayPage")).toContain(".stageElement(");
       expect(app("Root/LaunchSplashView")).toContain(
         "struct LaunchSplashOverlay"
       );
@@ -62,12 +62,9 @@ export function extraDesignDecisionChecksOf({
       const macSetup = read(
         "apps/mac/Sources/LifeApp/SetupSteps/PairStep.swift"
       );
-      const iosOnboarding = [
-        "OnboardingPairStage",
-        "PairMenuBarInstruction",
-        "PairOtherOptionsSheet",
-      ]
+      const iosOnboarding = ["OnboardingPairStage", "PairOtherOptionsSheet"]
         .map((name) => app(`Onboarding/${name}`))
+        .concat(ui("PhoneCopy"))
         .join("\n");
       const oauth = read("apps/server/src/host/http/oauth.ts");
       const winTray = read("apps/server/src/host/windows/tray.ps1");
@@ -144,7 +141,7 @@ export function extraDesignDecisionChecksOf({
       }
     },
     "plain-bullets": () => {
-      expect(app("Messaging/ChatLinkRow")).not.toContain("Palette.flag");
+      expect(app("Items/ChatLinkRow")).not.toContain("Palette.flag");
     },
     "quiet-show-more": () => {
       expect(app("Items/CardList")).toContain(
@@ -162,7 +159,7 @@ export function extraDesignDecisionChecksOf({
       expect(read("apps/mac/Sources/LifeApp/Brand.swift")).toContain(
         "static let ok = Color(light: 0x2c7a4b, dark: 0x78b88a)"
       );
-      expect(read("apps/server/src/memory/units/email.ts")).toContain(
+      expect(read("apps/server/src/host/outputs/report-mail.ts")).toContain(
         'ok: "#2c7a4b"'
       );
     },
@@ -182,14 +179,17 @@ export function extraDesignDecisionChecksOf({
     "send-in-place": () => {
       expect(app("Root/RootView")).not.toContain("SendFlightCopy");
       expect(app("Thread/ThreadView")).toContain("ThreadTurnQuestion(");
+      // His message stands in the draft's own bubble: the swap itself never animates.
       expect(app("Messaging/ChatPageSends")).toContain(
-        "outgoing(one).transition(.identity)"
+        ".transition(.identity)"
       );
     },
     "settings-from-the-read": () => {
       const screen = app("Settings/SettingsScreen");
       expect(screen).toContain("struct SettingsScreen");
-      expect(screen).toContain(".searchable(text: $search");
+      expect(app("Settings/Areas/SettingsListPages")).toContain(
+        ".searchable(text: $search"
+      );
       expect(app("Settings/SettingsSectionPage")).toContain(
         "LiveSettingRow(setting: setting)"
       );
@@ -198,12 +198,14 @@ export function extraDesignDecisionChecksOf({
       );
       expect(app("Pendant/PendantView")).not.toContain("settingsEntry");
       const rootView = app("Root/RootView");
-      expect(rootView).toContain("GlassEffectContainer(");
-      expect(rootView).toContain('.glassEffectID("primary-nav", in: navGlass)');
-      expect(rootView).toContain('.glassEffectID("settings", in: navGlass)');
+      // Two buttons, never merged, and each page grows out of its own (the owner, 23 Dec 2026).
       expect(rootView).toContain(
-        'door.open(.settings(nil), zoomFrom: "toolbar.settings")'
+        ".pageZoomSource(SettingsButton.zoomID(Self.lifeScope))"
       );
+      expect(rootView).toContain(
+        ".pageZoomSource(PendantButton.zoomID(Self.lifeScope))"
+      );
+      expect(app("Root/PhoneControls")).toContain("door.open(.settings(nil),");
       const door = app("Root/OutsideThread");
       expect(door).toContain("case settings(SettingsPlace?)");
       expect(door).toContain("case settingInfo(Setting.Info)");
@@ -215,7 +217,7 @@ export function extraDesignDecisionChecksOf({
       expect(app("Thread/ThreadTurnQuestion")).toContain(
         ".overlay(alignment: .topLeading)"
       );
-      expect(read("apps/server/src/memory/reads/your-move.ts")).toContain(
+      expect(read("apps/server/src/memory/needs-owner/your-move.ts")).toContain(
         "title: step.text"
       );
     },
@@ -223,9 +225,6 @@ export function extraDesignDecisionChecksOf({
       const view = app("Thread/ThreadView");
       expect(view).toContain(".scrollPosition($position)");
       expect(view).not.toContain("ScrollViewReader");
-      const setup = app("Onboarding/OnboardingView");
-      expect(setup).not.toContain("ScrollViewReader");
-      expect(setup).not.toContain("scrollTo(");
       const rootView = app("Root/RootView");
       expect(rootView).toContain(".safeAreaBar(edge: .bottom");
       expect(rootView).not.toContain("fieldHeight");
@@ -269,9 +268,17 @@ export function extraDesignDecisionChecksOf({
       expect(row).toContain("Glyph(.tick");
       expect(row).toContain(".foregroundStyle(Palette.ok)");
       expect(row).toContain("Text(verbatim: line)");
-      expect(row).toContain('Text("Saved to memory")');
       expect(app("Thread/ThreadView")).toContain(
         "WriteReceiptRow(receipt: receipt)"
+      );
+    },
+    "write-receipts-open": () => {
+      expect(app("Thread/WriteReceiptRow")).toContain("ChatLinkRow(");
+      const row = app("Items/ChatLinkRow");
+      expect(row).toContain(".foregroundStyle(Palette.ok)");
+      expect(row).toContain("SpringPressStyle(");
+      expect(row).toContain(
+        "minHeight: marker == .confirmed ? Metrics.tapTarget"
       );
     },
     "zoom-from-row": () => {

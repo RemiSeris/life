@@ -3,15 +3,21 @@ import { log } from "../../core/log";
 import { errorOf } from "../../core/log-line";
 import { isOn } from "../../core/outputs";
 import { closeJunkedMatters } from "../../memory/matters/close-junked-matters";
-import { runMatterArrival } from "../../memory/matters/matter-arrival";
-import { recordInboxDelivered } from "../../memory/matters/matter-delivery";
+import { recordShownWithoutAgents } from "../../memory/matters/matter-delivery";
 import { isOpenMatter } from "../../memory/matters/matter-events";
 import { readOpenMatters } from "../../memory/matters/matter-index-reads";
-import { sweepMatters } from "../../memory/matters/matter-sweep";
 import { liveMatterBook, readMatterBook } from "../../memory/matters/matters";
+import { runMatterArrival } from "../../memory/observer/matter-arrival";
+import { showEpisodesToMatters } from "../../memory/observer/matter-episodes";
+import { sweepMatters } from "../../memory/observer/matter-sweep";
+import { lookAtOwnerSteps } from "../../memory/observer/owner-step-look";
 import { readPeople } from "../../memory/people/read-people";
-import { readHeadroom } from "../../memory/runs/schedule";
+import {
+  headroomEveryFiveMinutes,
+  readHeadroom,
+} from "../../memory/runs/schedule";
 import { dayNow } from "../../memory/time/zone-store";
+import type { Window } from "../../memory/time/zone-time";
 import { gather } from "../../memory/units/gather";
 import { enabledSources, quietly } from "../../memory/units/sources";
 import { hostObserverReaders } from "../matters/observer-readers";
@@ -21,12 +27,12 @@ const HELD_DAYS = 30;
 const HELD_PASSES = 25;
 
 /**
- * The night's catch-up after days off can be weeks of messages: it stops at the subscription's reserve, read again before
- * each call, and with no reading takes `UNREAD_CALLS` a night. What it leaves stays unseen and due.
+ * The night's catch-up after days off can be weeks of messages: it stops at the subscription's reserve, read again every
+ * five minutes, and with no reading takes `UNREAD_CALLS` a night. What it leaves stays unseen and due.
  */
 const UNREAD_CALLS = 4;
 
-export const nightGate = (read = readHeadroom) => {
+export const nightGate = (read = headroomEveryFiveMinutes()) => {
   let unread = 0;
   return async (): Promise<boolean> => {
     const headroom = await read();
@@ -34,6 +40,18 @@ export const nightGate = (read = readHeadroom) => {
       unread += 1;
     }
     return headroom !== "over" && unread <= UNREAD_CALLS;
+  };
+};
+
+/** The owner step look's groups a night, few enough to leave the passes after it their turn. The rest stays due. */
+const OWNER_STEP_GROUPS = 10;
+
+export const ownerStepGate = (read = headroomEveryFiveMinutes()) => {
+  const mayStart = nightGate(read);
+  let left = OWNER_STEP_GROUPS;
+  return async (): Promise<boolean> => {
+    left -= 1;
+    return left >= 0 && (await mayStart());
   };
 };
 
@@ -64,6 +82,14 @@ const screenHeldArrivals = async (
 };
 
 export const runNightlyMatterSweep = async (now: Date) => {
+  // First, a bounded share on a gate of its own: held arrivals and the sweep can use up what the reserve leaves.
+  await lookAtOwnerSteps({
+    mayStart: ownerStepGate(),
+    now,
+    readers: hostObserverReaders(now),
+  }).catch((e: unknown) =>
+    log("run.error", { ...errorOf(e), step: "owner-step-look" })
+  );
   await screenHeldArrivals(now, nightGate()).catch((e: unknown) =>
     log("run.error", { ...errorOf(e), step: "matter.held" })
   );
@@ -83,13 +109,29 @@ export const runNightlyMatterSweep = async (now: Date) => {
     mayStart: async () => (await readHeadroom()) !== "over",
     now,
     readers: hostObserverReaders(now),
-  }).catch(
-    (e: unknown) => log("run.error", { ...errorOf(e), step: "matter.sweep" })
+  }).catch((e: unknown) =>
+    log("run.error", { ...errorOf(e), step: "matter.sweep" })
   );
   if (!isOn("agentService")) {
-    recordInboxDelivered(now);
+    recordShownWithoutAgents(now);
   }
 };
+
+/**
+ * Reads the open matters against the episodes of `window`: by day those written or told anew since the last pass, by
+ * night all of them, a second look at what one pass missed.
+ */
+export const showDayToMatters = async (
+  window: Window,
+  people: Awaited<ReturnType<typeof readPeople>>,
+  { isWhole, now }: { isWhole: boolean; now: Date }
+) =>
+  await showEpisodesToMatters(window, people, {
+    isWhole,
+    mayStart: nightGate(),
+    now,
+    readers: hostObserverReaders(now),
+  });
 
 export const openMattersForIcons = async (
   people: Parameters<typeof readMatterBook>[0],

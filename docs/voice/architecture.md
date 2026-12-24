@@ -40,7 +40,6 @@ flowchart TB
 
   subgraph host["The owner's Mac (Life.app)"]
     Server["apps/server<br/>Bun · Hono · SQLite · audio folder"]
-    Mac["apps/voice-quiet<br/>Mac helper"]
   end
   Identity["apps/identity<br/>speaker embeddings (optional)"]
   Android["Android phone (apps/android)<br/>drains an Omi, sends raw pages"]
@@ -69,7 +68,7 @@ flowchart TB
   Android -- "raw pages, device token (docs/voice/sync.md)" --> Server
   Server -. "silent push" .-> SyncStore
   Server --> Identity
-  Mac <-->|"WebSocket: dictation, summaries"| Server
+  Life -- "calls heard on the computer, as raw pages, Life token" --> Server
   Life -- "REST, read or corrections token (docs/voice/voice-source.md)" --> Server
 ```
 
@@ -105,19 +104,20 @@ Kit builds and tests on the Mac:
   that names the Mac's key goes over iroh (`MacLinkURLProtocol`, the one session maker for Life and the server). The
   app's Keychain (`Keychain`, its service a parameter) and the Mac link's secret (`MacLinkSecret`) live here too.
 - `Export`: the export, backup and restore formats (`docs/voice/formats.md`).
+- `HeyLife`: one "Hey Life" ask from its wake to his words going out ([where each part is](hey-life.md)).
 - `Incidents`, `Glance`, `OwnerSettings`, `Health`: capture facts for screens, the Watch and widgets; settings;
   crash and health reports.
 
 **The app** (`Life/`) is SwiftUI on top: one `@Observable` store per feature, no app model. The card UI it shares with
 the expanded notification (type, motion, glyphs, Life's words, a card's blocks and its draft, with `Palette` and
 `Metrics`) is `LifeUI/`, a static framework both link, so no file compiles into two targets.
+The Home Screen widget makes no call of its own: the app writes `HomeGlance` to the app group's caches after its reads
+(`HomeGlancePublisher`), and the widget draws it with `LifeUI`.
 
 **The server** owns everything after capture: audio blocks in its audio store (a folder), transcription jobs, words in capture time,
 grouping into conversations, speakers and people, chapters and summaries, places, search by meaning, and the REST
-surface for readers (`docs/voice/voice-source.md`). `apps/voice-identity` turns voice excerpts into embeddings and keeps no audio. The Mac helper is a
-sensor and a runner: it reports which processes have the microphone on and when the Mac sleeps, which the server turns
-into quiet ranges (`apps/voice-server/src/mac/quiet-dictation.ts`), and runs the model calls the server sends on the selected ChatGPT or Claude
-subscription, reporting their raw output (`mac-llm.ts` reads it). For a thin phone (the Android app), the server also does
+surface for readers (`docs/voice/voice-source.md`). `apps/voice-identity` turns voice excerpts into embeddings and keeps no audio. The server runs its model calls itself on the
+selected ChatGPT or Claude subscription (`mac/model-calls.ts`, through `apps/server/src/models/voice-model-call.ts`). For a thin phone (the Android app), the server also does
 the phone's part: `apps/voice-server/src/thin-phone/` holds Kit's capture rules, ported on purpose, and turns raw pages into
 the same speech fragments (its `README.md`).
 
@@ -146,12 +146,12 @@ On the phone, each piece of state has one owner, and only that owner writes it:
 | `ReadCache`                   | `LifeStore`                       | `life-reads/` (Application Support)         | The last good answer of each of Life's reads, as the tool's JSON text, out of backups                                                                                                                     |
 | `PictureCache`                | `PartyBook` (`LifeStore.parties`) | `person-pictures/` (the app group's caches) | People's pictures by id (`read_people_and_organization_pictures`), kept for good                                                                                                                          |
 
-**Life.** `LifeStore` (built at launch, in the environment) is the phone's side of Life's connector: the inbox, the
+**Life.** `LifeStore` (built at launch, in the environment) is the phone's side of Life's connector: his open requests, the
 matters, a matter in full and the agents, each a `ReadState` (`LifeReadState`, in Kit). The phone is paired to Life by
 the code its Mac shows, through Life's own sign-in, and calls the connector like any app; the fixtures of what it reads
 are written by Life's server tests (`fixtures/wire/life/`). His actions (answer, agents, his edits of a matter) are
 `ActionState`s in `LifeStore.runs` (`ActionRuns`), their calls made by `LifeActions`; a push opens its card by `pushId` and carries no words or
-count, so the app writes the notification's text from the connector and sets the badge from its own inbox read.
+count, so the app writes the notification's text from the connector and sets the badge from its own read of what waits on him.
 Everyone a read names is a `Party`, kept by ref in `LifeStore.parties` (`PartyBook` in `apps/ios/Kit/Sources/LifeReadState/PartyBook.swift`): the newest read of each wins, and a read begun before a new pairing changes nothing. `PictureCache` batches their pictures, and the shared `Face` (`apps/ios/LifeUI/Face.swift`) draws them. Messaging cards and Settings open the same phone sign-in page for an added bridge.
 
 **Databases.** `source.sqlite` is the audio itself and gates ACK: losing a row there loses recordings.
@@ -203,7 +203,7 @@ conversation, people and voice-naming screens are cut and come back as Life's sc
 **A new server field or route.**
 
 1. Add it to the route file for its domain in `apps/voice-server/src/routes/`, with its Zod schema (`.openapi("Name")`),
-   and the logic in the matching `src/<domain>.ts`, tested beside it in `<domain>.test.ts`.
+   and the logic in its folder ([which one](../../apps/voice-server/src/README.md)), tested beside it.
 2. A table change goes in `packages/voice-db/src/schema`; generate the migration with
    `bun run --cwd packages/voice-db db:generate` and commit it.
 3. Run `bun run --cwd apps/voice-server openapi`. The gate fails if `openapi.json` is stale.
@@ -228,9 +228,8 @@ saving, then Saved, or goes back with the server's reason.
 
 **A rule the phone and server both apply.** Avoid it: the server decides. One is left, with its cases in
 `fixtures/`, read by both test suites: the time map (`TimeMap.swift`, `transcript.ts` `captureMillis`,
-`time-map.json`). The Mac's vouching is the server's alone, and the phone doesn't wait for it. The server checks it
-twice on purpose: the cutter closes no block past it (a late quiet range costs one fragment), and the job worker's
-`claim`, the final check before dispatch, holds a job until it (a range after the block closed withdraws the job). A new shared rule needs its cases in `fixtures/`.
+`time-map.json`). Quiet ranges are the server's to check, twice on purpose: the cutter withdraws a fragment one touches
+(a late range costs one fragment), and the job worker's `claim`, the final check before dispatch, withdraws the job. A new shared rule needs its cases in `fixtures/`.
 
 See [Life’s check selection](../operations.md#the-check) for how shared fixtures affect publication.
 
@@ -264,10 +263,8 @@ Everything the owner reads is on the phone, so every screen works offline and op
   admission transaction by the one writer (`cutter.ts` `holderOf`); a job's pages are its fragments'. The phone sends whole pages from its cursor around the
   pages the server holds; the same fragment sent again answers the same row, and a held page is refused (409). Old
   jobs keep their keys. The cutter is the only way a job is made.
-- **Dictation is stored, never processed.** The raw packs on the server (the phone's backup) hold everything the
-  Pendant heard, dictation to the Mac included, and a speech fragment may hold dictation the Mac hasn't reported yet
-  until its block closes. Only jobs, with the quiet ranges of the Mac's dictation and
-  of audio played out loud cut out, reach MAI, `apps/voice-identity` or a model. A button press grants
+- **A quiet range is stored, never processed.** The raw packs on the server (the phone's backup) hold everything the
+  Pendant heard. Only jobs, with the quiet ranges cut out, reach MAI, `apps/voice-identity` or a model. A button press grants
   [no exception](decisions.md).
 - **One owner per fact.** The server owns conversations, words, speakers and summaries; the phone caches them and
   sends the owner's edits as requests. Never run the app on a copy of the phone's data with the production token.

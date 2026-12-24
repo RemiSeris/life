@@ -16,14 +16,14 @@ import { setSettings } from "../../core/settings";
 import type { MessageDraft, StoredDraft } from "../../memory/asks/draft";
 import type { RequestNeed } from "../../memory/asks/needs";
 import { NEED_KINDS, needsShownOf } from "../../memory/asks/needs";
-import { editDraftByHand } from "../../memory/owner-requests/hand-edit";
-import { askRevision } from "../../memory/owner-requests/owner-request-revision";
-import { submitOwnerRequest } from "../../memory/owner-requests/submit-owner-request";
-import { OWNER_REQUESTS } from "../../memory/owner-requests/submitted-request-events";
+import { editDraftByHand } from "../../memory/needs-owner/hand-edit";
+import { askRevision } from "../../memory/needs-owner/owner-request-revision";
+import { submitOwnerRequest } from "../../memory/needs-owner/submit-owner-request";
 import {
   agentQuestionCheckOf,
   submittedRequestOf,
-} from "../../memory/owner-requests/submitted-request-summary";
+} from "../../memory/needs-owner/submitted-request-summary";
+import { OWNER_REQUESTS } from "../../memory/owner-requests/submitted-request-events";
 import { agentQuestionsNow } from "../../memory/owner-requests/submitted-requests";
 import { expectWire } from "../../test-data/connector/wire-fixture";
 import { BLOCKS, parseBlock } from "../../wire/answer-blocks";
@@ -45,11 +45,12 @@ beforeEach(() => {
   rmSync(OWNER_REQUESTS, { force: true });
   setSettings({
     appointmentsCalendar: { account: "me@example.com", calendar: "Life" },
+    host: { screenOnPhone: true },
   });
 });
 afterEach(() => {
   rmSync(OWNER_REQUESTS, { force: true });
-  setSettings({ appointmentsCalendar: null });
+  setSettings({ appointmentsCalendar: null, host: null });
 });
 
 const NEEDS: Record<(typeof NEED_KINDS)[number], RequestNeed> = {
@@ -69,6 +70,13 @@ const NEEDS: Record<(typeof NEED_KINDS)[number], RequestNeed> = {
   },
   amount: { currency: "THB", kind: "amount", value: 4500 },
   app: { kind: "app", name: "Grab", url: "https://grab.example.com/open" },
+  call: {
+    kind: "call",
+    name: "Kit Rowan",
+    number: "+33199001234",
+    role: "Notary",
+    source: "Kit's mail of 20 Nov",
+  },
   event: {
     end: "2036-12-01T12:00:00+07:00",
     kind: "event",
@@ -150,7 +158,7 @@ const ask = (title: string, more: object, chat = read) =>
 
 test("the card parts beyond its question: quick edits, what changed, and each option's flag", async () => {
   using paymentEvidence: ReturnType<typeof spyOn> = spyOn(
-    await import("../../memory/reads/payment-evidence"),
+    await import("../../memory/lookups/payment-evidence"),
     "readPaymentEvidenceProblem"
   ).mockReturnValue(undefined);
   const ids = [
@@ -256,7 +264,7 @@ test("the card parts beyond its question: quick edits, what changed, and each op
       toChat("158@s.whatsapp.net")
     )
   ).id;
-  // A Face ID check card: internal `verifiesOwner` mark, answered only from his paired iPhone after Face ID.
+  // A Face ID check card: internal `verifiesOwner` mark, answered only from his paired phone after it checked him.
   const faceId = (
     await submitOwnerRequest(
       "owner",
@@ -307,6 +315,26 @@ test("the card parts beyond its question: quick edits, what changed, and each op
       { verifiesOwner: true }
     )
   ).id;
+  // An agent's card only his hands can go on with: "See my computer" opens its screen on his phone and answers nothing.
+  const seen = (
+    await submitOwnerRequest(
+      "planner",
+      {
+        ask: "Solve the check on your computer",
+        context: "The booking page asks if you are human.",
+        deadline: new Date(Date.now() + 2 * DAY).toISOString(),
+        onSilence: null,
+        options: [
+          { id: "see", label: "See my computer", showsComputer: true },
+          { id: "done", label: "Done" },
+        ],
+        question: "Solve the check so the booking can go on?",
+        title: "Your computer needs you",
+      },
+      undefined,
+      read
+    )
+  ).id;
   // Every card but the one his change replaced.
   const open = agentQuestionsNow().filter((d) => d.id !== changed);
   expect(open.map((d) => d.id)).toEqual([
@@ -316,8 +344,9 @@ test("the card parts beyond its question: quick edits, what changed, and each op
     revised,
     faceId,
     unlock,
+    seen,
   ]);
-  // Each as the inbox holds it (the shape `read_life_conversation` gives an open ask's `card`).
+  // Each as the open requests hold it (the shape `read_life_conversation` gives an open ask's `card`).
   expectWire(
     "ask_request_parts",
     open.map((d) => ({
@@ -338,7 +367,7 @@ test("the card parts beyond its question: quick edits, what changed, and each op
       onMatters: [],
       onSilence: d.onSilence,
       ...submittedRequestOf(d),
-      openingPart: "now",
+      isWaitingOnOwner: true,
       pushId: `push-${d.id}`,
       question: d.question,
       ref: d.id,

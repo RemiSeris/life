@@ -11,10 +11,10 @@ import { phoneSource } from "../../sources/phone/phone";
 import { photosSource } from "../../sources/photos/photos";
 import { screenSource } from "../../sources/screen/screen";
 import type { Descriptor } from "../../sources/shared/contract";
-import { voiceSource } from "../../sources/voice-server/voice-server-feed";
+import { voiceSource } from "../../sources/voice/voice-source";
 import {
-  linkedWhatsappSource,
   whatsappSource,
+  windowsWhatsappSource,
 } from "../../sources/whatsapp/whatsapp-source";
 import { agentSource } from "./agent-source";
 import { toldLifeSource } from "./told-life";
@@ -27,10 +27,12 @@ import { toldLifeSource } from "./told-life";
  * Cut order: of two units with the same content, the first stays and the second is dropped as a duplicate.
  * Checked against `SOURCE_NAMES` at start (`memory/units/sources.ts`) and in `source-registry.test.ts`.
  */
-export const REGISTERED_SOURCES: readonly Descriptor[] = [
+export const registeredSourcesOf = (
+  windows: boolean
+): readonly Descriptor[] => [
   voiceSource,
   imessageSource,
-  WINDOWS ? linkedWhatsappSource : whatsappSource,
+  windows ? windowsWhatsappSource : whatsappSource,
   phoneSource,
   ...bridgedSources,
   githubSource,
@@ -45,6 +47,7 @@ export const REGISTERED_SOURCES: readonly Descriptor[] = [
   appleHealthSource,
   photosSource,
 ];
+export const REGISTERED_SOURCES = registeredSourcesOf(WINDOWS);
 
 /**
  * What is wrong with a registry `sources` against the stored names `names` (in order) and, when given, a settings

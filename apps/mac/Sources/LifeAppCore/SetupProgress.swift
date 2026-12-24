@@ -12,7 +12,6 @@ public final class SetupProgress {
         case codex = "sign-in-codex"
         case openRouter = "sign-in-openrouter"
         case sources = "sources-save"
-        case voice = "voice-sign-in-chatgpt"
         case webAddressPick = "web-address-pick"
         case webAddressRead = "web-address-read"
         case qr = "whatsapp-qr"
@@ -30,8 +29,9 @@ public final class SetupProgress {
     public private(set) var isSaving = false
     public private(set) var failed = false
     public private(set) var paired = false
-    private var lastRequestedOn = false
-    /// In-memory enum-only timeline for local `"Copy diagnostics…"`, recorded even when remote setup reporting is off.
+    /// Which way his last tap went: a failed save offers that same way again.
+    public private(set) var lastRequestedOn = false
+    /// In-memory enum-only timeline for local `"Save diagnostics"`, recorded even when remote setup reporting is off.
     public private(set) var recentEvents: [DiagnosticsExport.EventRecord] = []
 
     @preconcurrency

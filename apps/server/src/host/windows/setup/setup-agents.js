@@ -1,5 +1,8 @@
 // Codex management controls, AI accounts rendering, and shared HTML helpers for the Windows setup page (`setup.js`).
 
+/** A setup he stopped: what he can do now, by the buttons' own names. */
+export const CANCELLED = "Cancelled. Try again, or press Change account.";
+
 /** @param {unknown} text */
 export const esc = (text) =>
   (typeof text === "string" ||
@@ -335,8 +338,6 @@ const CODEX_WAIT_TEXT = {
   installing: "Installing Codex…",
   reused: "Using your signed-in ChatGPT account",
   "signing-in": "Waiting for sign-in…",
-  "signing-in-again":
-    "One more ChatGPT sign-in for Life’s private memory home. Your personal Codex settings stay untouched.",
 };
 
 /** @param {CodexCtx} ctx
@@ -353,17 +354,17 @@ const updateCodexWait = (ctx, line, text) => {
 /** @param {CodexCtx} ctx
  * @param {{ wait: string, why: string }} line
  * @param {{ aborted?: boolean, code: number, error?: string }} out */
-const finishCodexInstallLine = async (ctx, line, out) => {
+const finishCodexInstallLine = (ctx, line, out) => {
   if (out.aborted === true) {
-    return { ok: false, why: "Cancelled." };
+    return { ok: false, why: CANCELLED };
   }
   if (out.code !== 0) {
     const why =
       out.error !== undefined && out.error !== "" ? out.error : line.why;
     return { ok: false, why };
   }
+  // The models load only when he asks for them (Refresh models): trying each one takes a while, and Life is ready now.
   patchCodex(ctx.state, { codexStatus: "", codexWhy: "" });
-  await loadCodexModels(ctx);
   return { ok: true };
 };
 
@@ -382,7 +383,7 @@ const runCodexInstallLine = async (ctx, line) => {
       (text) => updateCodexWait(ctx, line, text),
       controller.signal
     );
-    return await finishCodexInstallLine(ctx, line, out);
+    return finishCodexInstallLine(ctx, line, out);
   } finally {
     Object.assign(ctx.aborts, { ai: undefined });
   }
@@ -456,7 +457,7 @@ export const createCodexActions = (deps) => {
       const line = {
         fix: "Try again",
         run: () => runCodexInstallLine(ctx, line),
-        t: "Install and sign in to Codex",
+        t: "Sign in with ChatGPT",
         wait: "Checking Codex…",
         why: "Codex couldn’t finish setup.",
       };
@@ -783,12 +784,14 @@ const agentBackupTileOf = (rows) => {
  *     configured: string,
  *     effective: string,
  *     hasNoAccount?: boolean,
+ *     instanceId?: string,
  *     source: string,
  *     status?: string,
  *     switch?: { reason: string, status: string, target: string }
  *   },
  *   at: string,
  *   backup?: string,
+ *   choicesAt?: string,
  *   memory: { isPausedReserve?: boolean, provider: string, status?: string }
  * }} AIOverview
  */
@@ -852,19 +855,35 @@ const aiOverviewOf = (rawState) => {
 /** @param {string} engine
  * @param {AIOverview | undefined} overview
  * @param {{ why?: string, state?: string } | undefined} aiInt
- * @param {{ done?: boolean, why?: string } | undefined} flow */
-const memoryReadinessOf = (engine, overview, aiInt, flow) => {
+ * @param {{ done?: boolean, why?: string } | undefined} flow
+ * @param {boolean} needsAI the pick isn't saved yet, so `aiInt` is still the AI before it
+ * @param {boolean} isClosing */
+const memoryReadinessOf = (
+  engine,
+  overview,
+  aiInt,
+  flow,
+  needsAI,
+  isClosing
+) => {
   const label =
     overview?.memory.provider ??
     (engine === "codex"
       ? "ChatGPT (Codex)"
-      : engine === "openrouter"
+      : engine === "openrouter" || engine === "both"
         ? "DeepSeek"
         : "Claude");
-  if (flow?.why !== undefined && flow.why !== "") {
+  // A payment or sign-in that lands after the failure is the newer truth.
+  const isOver = aiInt?.state === "working" && !needsAI;
+  // The step's failed line names buttons the closing page doesn't have: there, the server's check answers.
+  if (!isClosing && flow?.why !== undefined && flow.why !== "" && !isOver) {
     return { detail: flow.why, kind: "not_ready", label: "Not ready" };
   }
-  if (aiInt?.state === "broken") {
+  // Never signed in, it waits on him; just signed in, the server's own check can still be a minute old.
+  if (
+    aiInt?.state === "broken" ||
+    (aiInt?.state === "waiting_on_user" && flow?.done !== true)
+  ) {
     return {
       detail: aiInt.why ?? `${label} needs attention for memory.`,
       kind: "not_ready",
@@ -884,150 +903,103 @@ const memoryReadinessOf = (engine, overview, aiInt, flow) => {
   return { kind: "checking", label: `Checking ${label}…` };
 };
 
-/** @param {string} engine
- * @param {AIOverview | undefined} overview */
-const agentsReadinessFromRowsOf = (engine, overview) => {
-  if (engine === "openrouter") {
-    return {
-      detail:
-        "DeepSeek covers memory only. Add an agent account for Ask Life when you’re ready.",
-      kind: "memory_only",
-      label: "Memory only",
-    };
-  }
-  const rows = AGENTS.rows ?? [];
-  const status = overview?.askLife.status ?? overview?.agents.status;
-  const match = rows.find(
-    (r) => r.instanceId === (engine === "codex" ? "codex" : "claudeAgent")
-  );
-  if (match !== undefined && match.enabled && match.signedIn && match.ready) {
-    const effectiveName =
-      overview?.askLife.source !== "unset"
-        ? overview?.askLife.effective
-        : undefined;
-    return status !== undefined && status !== ""
-      ? { detail: status, kind: "not_ready", label: "Not ready" }
-      : {
-          kind: "ready",
-          label: `✓ ${effectiveName ?? match.label}`,
-        };
-  }
-  if (match !== undefined) {
-    const detail = !match.enabled
-      ? `${match.label} is turned off for agents. Open AI accounts to turn it on.`
-      : !match.signedIn
-        ? `Sign in to ${match.label} in AI accounts so Ask Life can run.`
-        : (match.note ?? `${match.label} is not ready for agents yet.`);
-    return { detail, kind: "not_ready", label: "Not ready" };
-  }
-  return {
-    detail:
-      "No ready agent account found yet. Open AI accounts to check status.",
-    kind: "not_ready",
-    label: "Not ready",
-  };
-};
+/** The agent service reads T3's catalog every 30 seconds: an older one says T3 stopped answering. */
+const CATALOG_FRESH_MS = 5 * 60_000;
 
-/** @param {string} engine
+/** Ready only on what was read: T3's own row for the account Ask Life runs on, else T3's catalog while it is fresh
+ * (`choicesAt`), which lists ready accounts alone.
+ * @param {string} engine
  * @param {AIOverview | undefined} overview */
 const agentsReadinessOf = (engine, overview) => {
-  const status = overview?.askLife.status ?? overview?.agents.status;
-  // Follow the server's effective agent selection first whenever `aiOverview` is available.
-  if (overview !== undefined) {
-    if (
-      overview.askLife.source === "unset" &&
-      overview.askLife.effective === "Off"
-    ) {
-      return {
-        detail:
-          status ??
-          (overview.askLife.configured !== ""
-            ? overview.askLife.configured
-            : "Agents are turned off."),
-        kind: "not_ready",
-        label: "Not ready",
-      };
-    }
-    if (
-      overview.askLife.source === "memory_only" ||
-      (engine === "openrouter" && overview.askLife.hasNoAccount === true)
-    ) {
-      return {
-        detail:
-          "DeepSeek covers memory only. Add an agent account for Ask Life when you’re ready.",
-        kind: "memory_only",
-        label: "Memory only",
-      };
-    }
-    if (
-      overview.askLife.source === "custom" ||
-      overview.askLife.source === "inherited_agents" ||
-      overview.askLife.source === "hand_over"
-    ) {
-      if (overview.askLife.hasNoAccount === true) {
-        return {
-          detail:
-            status ??
-            "No agent account is ready yet. Open AI accounts to sign in.",
-          kind: "not_ready",
-          label: "Not ready",
-        };
-      }
-      return status !== undefined && status !== ""
-        ? { detail: status, kind: "not_ready", label: "Not ready" }
-        : { kind: "ready", label: `✓ ${overview.askLife.effective}` };
-    }
+  /** @param {string} detail */
+  const notReady = (detail) => ({
+    detail,
+    kind: "not_ready",
+    label: "Not ready",
+  });
+  const askLife = overview?.askLife;
+  const status = askLife?.status ?? overview?.agents.status ?? "";
+  if (askLife?.source === "unset" && askLife.effective === "Off") {
+    return notReady(status || askLife.configured || "Agents are turned off.");
   }
-  if (AGENTS.rows !== undefined) {
-    return agentsReadinessFromRowsOf(engine, overview);
-  }
-  if (AGENTS.why !== "") {
-    return { detail: AGENTS.why, kind: "not_ready", label: "Not ready" };
-  }
-  if (engine === "openrouter") {
-    return {
-      detail:
-        "DeepSeek covers memory only. Add an agent account for Ask Life when you’re ready.",
-      kind: "memory_only",
-      label: "Memory only",
-    };
-  }
-  if (overview === undefined) {
-    return { kind: "checking", label: "Checking agent account…" };
-  }
+  const followsPick =
+    askLife?.source === "custom" ||
+    askLife?.source === "inherited_agents" ||
+    askLife?.source === "hand_over";
+  const hasNoAccount =
+    askLife?.hasNoAccount === true ||
+    (!followsPick && overview?.agents.hasNoAccount === true);
   if (
-    overview.askLife.hasNoAccount === true ||
-    overview.agents.hasNoAccount === true
+    askLife?.source === "memory_only" ||
+    (engine === "openrouter" &&
+      askLife?.source !== "inherited_setup" &&
+      (!followsPick || hasNoAccount))
   ) {
     return {
       detail:
-        status ?? "No agent account is ready yet. Open AI accounts to sign in.",
-      kind: "not_ready",
-      label: "Not ready",
+        "DeepSeek covers memory only. Add an agent account for Ask Life when you’re ready.",
+      kind: "memory_only",
+      label: "Memory only",
     };
   }
-  return status !== undefined && status !== ""
-    ? { detail: status, kind: "not_ready", label: "Not ready" }
-    : { kind: "ready", label: `✓ ${overview.askLife.effective}` };
+  const { rows, why } = AGENTS;
+  const instanceId =
+    askLife?.instanceId ??
+    (followsPick ? undefined : engine === "codex" ? "codex" : "claudeAgent");
+  const row = rows?.find((r) => r.instanceId === instanceId);
+  if (row !== undefined && !(row.enabled && row.signedIn && row.ready)) {
+    return notReady(
+      !row.enabled
+        ? `${row.label} is turned off for agents. Open AI accounts to turn it on.`
+        : !row.signedIn
+          ? `Sign in to ${row.label} in AI accounts so Ask Life can run.`
+          : (row.note ?? `${row.label} is not ready for agents yet.`)
+    );
+  }
+  if (status !== "") {
+    return notReady(status);
+  }
+  const isCatalogRead =
+    overview?.choicesAt !== undefined &&
+    Date.parse(overview.at) - Date.parse(overview.choicesAt) < CATALOG_FRESH_MS;
+  if (row !== undefined || (isCatalogRead && !hasNoAccount)) {
+    const name = hasNoAccount ? row?.label : askLife?.effective;
+    return { kind: "ready", label: `✓ ${name ?? row?.label}` };
+  }
+  if (rows === undefined && why !== "") {
+    return notReady(why);
+  }
+  if (rows === undefined && !isCatalogRead) {
+    return { kind: "checking", label: "Checking agent account…" };
+  }
+  return notReady(
+    hasNoAccount
+      ? "No agent account is ready yet. Open AI accounts to sign in."
+      : "No ready agent account found yet. Open AI accounts to check status."
+  );
 };
 
-/** Independent verified Memory and Agents/Ask Life readiness for `AIStep`.
+/** Independent verified Memory and Agents/Ask Life readiness, for `AIStep` and (`isClosing`) the closing page.
  * @param {unknown} rawState
- * @param {{ problem?: string, state?: string } | undefined} aiInt */
-export const aiReadinessOf = (rawState, aiInt) => {
+ * @param {{ problem?: string, state?: string, why?: string } | undefined} aiInt
+ * @param {boolean} [isClosing] */
+export const aiReadinessOf = (rawState, aiInt, isClosing = false) => {
   if (typeof rawState !== "object" || rawState === null) {
     return null;
   }
   const state =
-    /** @type {{ ai?: string | null, app?: { started?: boolean } | null, flows?: { ai?: { done?: boolean, running?: boolean, why?: string } }, settings?: { engine?: string } | null }} */ (
+    /** @type {{ ai?: string | null, app?: { started?: boolean } | null, flows?: { ai?: { done?: boolean, running?: boolean, why?: string } }, keepsAI?: boolean, needsAI?: boolean, settings?: { engine?: string } | null }} */ (
       rawState
     );
   const flow = state.flows?.ai;
   if (flow?.running === true) {
     return null;
   }
+  // A change that didn't end in a sign-in: Life still runs on the AI before it.
+  const isKept = state.keepsAI === true && state.needsAI === true;
   const engine =
-    state.ai ?? (state.app?.started === true ? state.settings?.engine : null);
+    (isKept ? null : state.ai) ??
+    (state.app?.started === true ? state.settings?.engine : null);
   if (
     engine === null ||
     engine === undefined ||
@@ -1043,13 +1015,20 @@ export const aiReadinessOf = (rawState, aiInt) => {
   const overview = aiOverviewOf(rawState);
   return {
     agents: agentsReadinessOf(engine, overview),
-    memory: memoryReadinessOf(engine, overview, aiInt, flow),
+    memory: memoryReadinessOf(
+      engine,
+      overview,
+      aiInt,
+      isKept ? undefined : flow,
+      state.needsAI === true,
+      isClosing
+    ),
   };
 };
 
 /** Renders the independent verified Memory and Agents/Ask Life readiness tile for `AIStep`.
  * @param {unknown} rawState
- * @param {{ problem?: string, state?: string } | undefined} aiInt */
+ * @param {{ problem?: string, state?: string, why?: string } | undefined} aiInt */
 export const aiReadinessTileOf = (rawState, aiInt) => {
   const readiness = aiReadinessOf(rawState, aiInt);
   if (readiness === null) {
@@ -1069,8 +1048,13 @@ export const aiReadinessTileOf = (rawState, aiInt) => {
       : kind === "not_ready"
         ? ' class="flag"'
         : "";
+  // The step's failed line, above the tile, already says why.
+  const { flows } = /** @type {{ flows?: { ai?: { why?: string } } }} */ (
+    rawState
+  );
   const memDetail =
-    readiness.memory.detail !== undefined
+    readiness.memory.detail !== undefined &&
+    readiness.memory.detail !== flows?.ai?.why
       ? `<div class="why">${esc(readiness.memory.detail)}</div>`
       : "";
   let agentsFooter = "";
@@ -1098,23 +1082,33 @@ const agentMarkHtmlOf = (instanceId) => {
 };
 
 /** AI accounts: the AI accounts T3 runs his agents on, each turned on or off and signed in through T3.
- * @param {unknown} [rawState] */
-export function agentsPage(rawState) {
+ * Then the AI Life uses for memory, blocked and blocking while either signs in.
+ * @param {unknown} [rawState]
+ * @param {string} [memoryHtml] */
+export function agentsPage(rawState, memoryHtml = "") {
   const lead =
-    '<p class="lead">Sign in to the subscription you chose in setup. If you have several accounts, pick one in Settings › Agents › Agents run on.</p>';
+    '<p class="lead">Manage the accounts your agents run on and the account Life uses for memory.</p>';
   const summary = overviewTileOf(aiOverviewOf(rawState));
+  const heading =
+    '<h3 class="grp">Agent accounts<small>If you have several, pick one in Settings › AI usage › Agent AI.</small></h3>';
+  const memory = `<h3 class="grp">Memory and summaries</h3>${memoryHtml}`;
+  const { flows } = /** @type {{ flows?: { ai?: { running?: boolean } } }} */ (
+    rawState ?? {}
+  );
+  const off = flows?.ai?.running === true ? " inert" : "";
   if (AGENTS.rows === undefined) {
-    return `${mark()}<h2 class="q">AI accounts</h2>${lead}${summary}<div class="say">${AGENTS.why === "" ? "Checking accounts…" : ""}</div>${whyLine(AGENTS.why)}`;
+    return `${mark()}<h2 class="q">AI accounts</h2>${lead}${summary}${heading}<div class="say">${AGENTS.why === "" ? "Checking accounts…" : ""}</div>${whyLine(AGENTS.why)}${memory}`;
   }
+  const backup = agentBackupTileOf(AGENTS.rows);
   // The why sits in a block that is always there, so a refusal redraws it alone and never blanks what he typed.
   const rows = AGENTS.rows
     .map((a) => {
       const limitLine = agentLimitSummaryOf(a);
       const icon = agentMarkHtmlOf(a.instanceId);
-      return `<div class="tile"><div class="kv"><span class="agent-head">${icon}${esc(a.label)}</span><b>${esc(agentStateOf(a))}</b></div>${limitLine !== "" ? `<div class="say flag">${esc(limitLine)}</div>` : ""}${a.signedIn && a.note !== undefined ? `<div class="say">${esc(a.note)}</div>` : ""}${agentSignInOf(a)}${agentChipsOf(a)}</div>`;
+      return `<div class="tile"${off}><div class="kv"><span class="agent-head">${icon}${esc(a.label)}</span><b>${esc(agentStateOf(a))}</b></div>${limitLine !== "" ? `<div class="say flag">${esc(limitLine)}</div>` : ""}${a.signedIn && a.note !== undefined ? `<div class="say">${esc(a.note)}</div>` : ""}${agentSignInOf(a)}${agentChipsOf(a)}</div>`;
     })
     .join("");
-  return `${mark()}<h2 class="q">AI accounts</h2>${lead}${summary}${rows}${agentBackupTileOf(AGENTS.rows)}<div${AGENTS.why !== "" ? "" : " hidden"}>${whyLine(AGENTS.why)}</div><div class="priv">Each account signs in on its own site. Life never stores passwords.</div>`;
+  return `${mark()}<h2 class="q">AI accounts</h2>${lead}${summary}${heading}${rows}${off === "" || backup === "" ? backup : `<div inert>${backup}</div>`}<div${AGENTS.why !== "" ? "" : " hidden"}>${whyLine(AGENTS.why)}</div>${memory}<div class="priv">Each account signs in on its own site. Life never stores passwords.</div>`;
 }
 
 export default null;

@@ -15,11 +15,11 @@ import type { Admitted } from "../../host/http/auth";
 import { admittedPort, PUBLIC_PORT_ROUTES } from "../../host/http/auth";
 import { publicPortRoutes } from "../../host/http/server";
 import { createStatusReads } from "../../host/http/status-reads";
+import { agentToolPortHandler } from "../agent-tool-port";
 import { register } from "../assignments/assignment-writes";
 import type { AgentService } from "../store/agent-service-writes";
 import { openAgentServiceStore } from "../store/agent-service-writes";
 import { fakeRuntime } from "../test-support/fake-runtime";
-import { agentToolRequestHandler } from "./agent-tool-server";
 
 // boundary-inventory: every route of Life's three ports answers 401 or 403 to no token and to a wrong one, but the
 // short list that is public on purpose (OAuth, the protected-resource metadata, Life's brand and icons, the voice
@@ -32,6 +32,8 @@ const PUBLIC = [
   /^\/docs\/brand\.md$/,
   /^\/assets\//,
   /^\/icon(?:-512\.png|\.svg)$/,
+  // An artifact he published, by its unguessable link (`artifact-publish.test.ts`).
+  /^\/p\//u,
 ];
 const REFUSED = new Set([401, 403]);
 const PARAM = /:\w+/g;
@@ -96,7 +98,7 @@ test("boundary-inventory: the agent tool server answers none of an agent's paths
     runtimes: { fake: fakeRuntime().runtime },
   };
   const id = register(agentService, { brief: "Test brief", runtime: "fake" });
-  const fetchAgentTool = agentToolRequestHandler(agentService);
+  const fetchAgentTool = agentToolPortHandler(agentService);
   const origin = "http://127.0.0.1";
   const open: string[] = [];
   for (const url of [

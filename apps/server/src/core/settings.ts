@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { z } from "zod";
 
 import { AgentRole } from "./agent-role";
+import { clock } from "./clock";
 import { Reporting } from "./developer-reporting";
 import { Engine } from "./engine";
 import { keptReader } from "./file-read-cache";
@@ -13,6 +14,7 @@ import {
   InstanceId,
   SelectedModel,
   PI_FLASH,
+  RETIRED_RUNTIME_INSTANCES,
   isOtherOpenRouterModel,
   SelectionOption,
   SettingSelection,
@@ -67,7 +69,7 @@ export type PayWith = z.infer<typeof PayWith>;
 /**
  * His chat signals per network (a source's name): whether his read receipts (`readReceipts`) and his typing (`typing`)
  * go out from Messaging (chat acts, `host/messaging/chat-acts.ts`). Set from his phone alone
- * (`change_setting`'s `messaging.readReceipts` and `messaging.typing`, Settings → Messaging). Each key's default is
+ * (`change_setting`'s `messaging.readReceipts` and `messaging.typing`, Settings’ Read receipts and typing). Each key's default is
  * here, never in a reader: no network, so a network left out is off.
  */
 export const MessagingSignals = z
@@ -82,10 +84,10 @@ export type MessagingSignals = z.infer<typeof MessagingSignals>;
 /** Explicit transcription mode stored in settings (`voice.transcriber`). */
 export const VoiceTranscriber = z.enum(["local", "hybrid", "mai"]);
 export type VoiceTranscriber = z.infer<typeof VoiceTranscriber>;
-
-/** Explicit iPhone dictation mode stored in settings (`phone.dictation`). */
-export const PhoneDictation = z.enum(["apple", "host", "remote"]);
-export type PhoneDictation = z.infer<typeof PhoneDictation>;
+/** Whether his choice needs speech installed on this computer: alone, or beside the cloud's. */
+export const usesLocalSpeech = (
+  transcriber: VoiceTranscriber | undefined
+): boolean => transcriber === "local" || transcriber === "hybrid";
 
 /** Only for recognizing saved choices during the one-time Flash conversion. */
 export const OPENROUTER_MODEL_PATTERN =
@@ -114,6 +116,8 @@ export const Settings = z
       .optional(),
     /** The model runner for imports and historical model backfills; absent, his `engine` (`readBackfillEngine`). */
     backfillEngine: Engine.optional(),
+    /** Who draws the portraits on people's pages; absent, his `engine`, and only when that is Claude (`readPortraitEngine`). No other engine draws one. */
+    portraitEngine: Engine.extract(["claude"]).optional(),
     /**
      * The local day (`YYYY-MM-DD`) the backfill reads his history from: absent means no backfill. His pick of a range in
      * setup is the approval; the month's amount and the quota's reserve bound it (`host/night/backfill.ts`).
@@ -122,20 +126,25 @@ export const Settings = z
     /**
      * The daily restic snapshot (`backup.ts`): its repository, and `password`, the shell command an older setting stored
      * that prints it (a command needs a `sh`: the Mac only). Left out, restic reads Life's key file itself
-     * (`SECRETS.backupKey`). Without the setting there is no backup.
+     * (`SECRETS.backupKey`). Without the setting there is no backup; `off` alone, with no repository, is his choice to
+     * go without one he never set up.
      */
     backup: z
       .object({
         off: z.boolean().optional(),
         password: z.string().optional(),
-        repository: z.string(),
+        repository: z.string().optional(),
       })
       .strict()
+      .refine(
+        (backup) => backup.off === true || backup.repository !== undefined,
+        "a backup that is on needs its repository"
+      )
       .optional(),
     /**
      * What Life may spend in a month, in billed dollars (his subscriptions don't count), changed by his word
      * (`change_setting`, his yes of 25 Nov 2026). Asked once before it is passed (a fix ask); past it, background work
-     * slows, recording and answering never stop; one piece of work stops at his `workSpendingStopPercent` of it (`spendingStopOf`, `host/status/spending.ts`).
+     * slows, recording and answering never stop; one piece of work stops at his `workSpendingStopPercent` of it (`spendingStopOf`, `host/health/spending.ts`).
      * Absent means no amount: no stop.
      */
     budget: z
@@ -259,6 +268,8 @@ export const Settings = z
       .object({
         /** Keep the host awake, lid closed included (`host/platform/never-sleep.ts`); on unless `false`. */
         neverSleep: z.boolean().optional(),
+        /** His computer's screen on his phone, to click and type there (`host/http/computer-screen.ts`); off unless `true`. */
+        screenOnPhone: z.boolean().optional(),
         /** Unlock this Mac from his iPhone with Face ID (`host/platform/unlock-mac.ts`); off unless `true`. */
         unlockFromPhone: z.boolean().optional(),
       })
@@ -345,8 +356,8 @@ export const Settings = z
         /** Android only: the Omi sync runs, and starts again after a restart. */
         androidSyncOn: z.boolean().optional(),
         appearance: z.enum(["auto", "dark", "light"]).optional(),
-        /** How the iPhone transcribes dictation: Apple on-device Speech (`apple`, default, no streaming), Mac Parakeet Ultra (`host`, streaming), or Remote Microsoft MAI via OpenRouter (`remote`, chunked streaming). */
-        dictation: PhoneDictation.optional(),
+        /** The app's taps and buzzes; on unless false. */
+        haptics: z.boolean().optional(),
         /** How Messaging lists his chats: one row per chat, or one per person, their 1:1 chats merged. */
         messagingRows: z.enum(["chat", "person"]).optional(),
         notificationWording: z
@@ -396,6 +407,11 @@ export const Settings = z
       })
       .strict()
       .optional(),
+    /**
+     * The setup steps he doesn't need (`wire/settings/setup-step-catalog.ts`), by id, so no phone offers them again. Any
+     * string: a step retired later must never stop the settings from opening.
+     */
+    setupSkipped: z.array(z.string().min(1).max(40)).max(50).optional(),
     /** The sources he turned on, by name: no other is read, searched or shown. */
     sources: z.array(SourceName).default([]),
     /**
@@ -418,6 +434,18 @@ export const Settings = z
      */
     updateChecks: z.boolean().optional(),
     /**
+     * The words of his computer's screen (`host/processes/remember-screen.ts`). `remembersWords`: off unless `true`, and off
+     * no helper runs. `excludedApps`: the apps he leaves out, by bundle id or name, beside the ones Life always does
+     * (`sources/screen/screen-words.ts`).
+     */
+    screen: z
+      .object({
+        excludedApps: z.array(z.string().trim().min(1)).optional(),
+        remembersWords: z.boolean().optional(),
+      })
+      .strict()
+      .optional(),
+    /**
      * Voice's processes on this Mac (`host/processes/voice.ts`): `speakers`, speaker recognition, on unless false; `url`,
      * optional override for the voice server's loopback address (absent: `VOICE_URL`). The voice server snapshots into
      * Life's backup repository whenever `backup` is set.
@@ -435,6 +463,11 @@ export const Settings = z
          * granted to the voice server by `LIFE_WAKE_CLIP_GRANTED` with the key (`host/processes/voice.ts`).
          */
         heyLifeTranscriber: z.enum(["local", "mai"]).optional(),
+        /**
+         * Whether Life listens to the owner's calls on this computer, both sides (`host/processes/call-sound.ts`): off
+         * unless `true`, and off nothing records and the computer asks nothing.
+         */
+        listensToCalls: z.boolean().optional(),
         speakers: z.boolean().optional(),
         /**
          * His explicit transcription mode (`voice.transcriber`): `local` (on this computer only), `hybrid` (six local
@@ -471,6 +504,82 @@ export type Settings = z.infer<typeof Settings>;
 /** A JSON object: not null, not an array. */
 export const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
+
+/**
+ * One-time: v0.12 and older kept agents by Life's runtime names; each becomes its T3 instance, with its model and effort.
+ * No default runtime meant the memory engine's own (Claude's, Codex's, else pi): said now, or his work could go to another AI.
+ * A choice made since stands.
+ * A name T3 has no instance for, a retired role, and v0.10's `claudeApp` and `webSearch` are left out: the backup keeps them.
+ */
+function convertRuntimes(raw: unknown) {
+  if (!(isObject(raw) && isObject(raw.agentService))) return false;
+  const {
+    claudeApp,
+    defaultRuntime,
+    roleRuntimes,
+    runtimes,
+    webSearch,
+    ...service
+  } = raw.agentService;
+  if (
+    [claudeApp, defaultRuntime, roleRuntimes, runtimes, webSearch].every(
+      (v) => v === undefined
+    )
+  ) {
+    return false;
+  }
+  const selectionOf = (name: unknown) => {
+    const known = Object.entries(RETIRED_RUNTIME_INSTANCES).find(
+      ([n]) => n === name
+    );
+    if (!known) return undefined;
+    const [runtime, { effort, instanceId }] = known;
+    const set = isObject(runtimes) ? runtimes[runtime] : undefined;
+    const { effort: value, model }: Record<string, unknown> = isObject(set)
+      ? set
+      : {};
+    return {
+      instanceId,
+      // pi ran on OpenRouter alone, whose one model is Flash now.
+      ...(typeof model === "string"
+        ? { model: runtime === "pi" ? PI_FLASH : model }
+        : {}),
+      ...(typeof value === "string"
+        ? { options: [{ id: effort, value }] }
+        : {}),
+    };
+  };
+  const instanceDefaults = Object.keys(isObject(runtimes) ? runtimes : {})
+    .map(selectionOf)
+    .filter((s) => s !== undefined)
+    .map(({ instanceId, ...preference }) => [instanceId, preference] as const)
+    .filter(([, preference]) => Object.keys(preference).length > 0);
+  const { engine } = raw;
+  const engineRuntime =
+    engine === "claude" || engine === "codex" ? engine : "pi";
+  const defaultSelection =
+    service.setupProvider === undefined
+      ? (selectionOf(defaultRuntime) ?? selectionOf(engineRuntime))
+      : undefined;
+  const main = isObject(roleRuntimes)
+    ? selectionOf(roleRuntimes.main)
+    : undefined;
+  const newer = (key: string) => (isObject(service[key]) ? service[key] : {});
+  raw.agentService = {
+    ...(defaultSelection ? { defaultSelection } : {}),
+    ...service,
+    ...(instanceDefaults.length > 0
+      ? {
+          instanceDefaults: {
+            ...Object.fromEntries(instanceDefaults),
+            ...newer("instanceDefaults"),
+          },
+        }
+      : {}),
+    ...(main ? { roleSelections: { main, ...newer("roleSelections") } } : {}),
+  };
+  return true;
+}
 
 /** One-time conversion. Only model fields are changed. Reject unrelated invalid data before writing. */
 function convertFlash(raw: unknown) {
@@ -509,6 +618,88 @@ function convertFlash(raw: unknown) {
   return changed;
 }
 
+/** The pacing numbers that are now constants of their rules (his yes of 22 Dec 2026). */
+const RETIRED_NUMBERS = [
+  "askWithinDays",
+  "autoAddDaily",
+  "cardMaxHoldHours",
+  "eventWakeGapMinutes",
+  "notNowHoldHours",
+  "ownPromiseWaitHours",
+  "urgentWithinHours",
+  "wakeSettleSeconds",
+];
+
+/** One-time drop of `RETIRED_NUMBERS`; the backup keeps their values. */
+function dropRetiredNumbers(raw: unknown) {
+  if (!(isObject(raw) && isObject(raw.preferences))) return false;
+  const before = Object.entries(raw.preferences);
+  const kept = before.filter(([k]) => !RETIRED_NUMBERS.includes(k));
+  if (kept.length === before.length) return false;
+  if (kept.length > 0) raw.preferences = Object.fromEntries(kept);
+  else delete raw.preferences;
+  return true;
+}
+
+/** One-time: "Everything" (`low`) is gone; it becomes "Life decides" (his pick of 22 Dec 2026). */
+function convertEverything(raw: unknown) {
+  if (
+    !(isObject(raw) && isObject(raw.preferences)) ||
+    raw.preferences.minInterruptImpact !== "low"
+  ) {
+    return false;
+  }
+  raw.preferences.minInterruptImpact = "medium";
+  return true;
+}
+
+/** One-time drop of `phone.dictation` (his yes of 23 Dec 2026): the phone hears it, and asks when in doubt. */
+function dropPhoneDictation(raw: unknown) {
+  if (
+    !(isObject(raw) && isObject(raw.phone)) ||
+    raw.phone.dictation === undefined
+  ) {
+    return false;
+  }
+  const { dictation: _, ...kept } = raw.phone;
+  if (Object.keys(kept).length > 0) raw.phone = kept;
+  else delete raw.phone;
+  return true;
+}
+
+const convertSettings = (raw: unknown) =>
+  // Each runs, whatever the others changed.
+  [
+    convertRuntimes,
+    convertFlash,
+    dropRetiredNumbers,
+    convertEverything,
+    dropPhoneDictation,
+  ]
+    .map((convert) => convert(raw))
+    .includes(true);
+
+const WithDailyTodoLimit = z.object({
+  preferences: z.object({ autoAddDaily: z.number().int().min(0).max(20) }),
+});
+const OLD_DAILY_DEFAULT = 3;
+
+/** The daily limit on automatic to-dos he had set, still in `path` and not its old default; read before it is dropped. */
+export function readRetiredDailyTodoLimit(path: string): number | undefined {
+  let raw: unknown;
+  try {
+    raw = rawSettings(path);
+  } catch {
+    // Corrupt settings stop the migration itself, with its own error.
+    return undefined;
+  }
+  const read = WithDailyTodoLimit.safeParse(raw);
+  return read.success &&
+    read.data.preferences.autoAddDaily !== OLD_DAILY_DEFAULT
+    ? read.data.preferences.autoAddDaily
+    : undefined;
+}
+
 const rawSettings = (path: string): unknown =>
   existsSync(path) ? JSON.parse(readFileSync(path, "utf-8")) : {};
 
@@ -519,7 +710,7 @@ export function needsSettingsMigration(path = SETTINGS): boolean {
   }
   try {
     const copy: unknown = JSON.parse(readFileSync(path, "utf-8"));
-    return convertFlash(copy);
+    return convertSettings(copy);
   } catch {
     return false;
   }
@@ -528,7 +719,7 @@ export function needsSettingsMigration(path = SETTINGS): boolean {
 /**
  * Explicit settings owner migration (called by host startup admission and staged restore, never inside `readSettings`).
  * Holds `settings.lock`, refuses checkout writes to Life.app's live state (`isAppState`), validates before writing,
- * and saves a backup before replacing `settings.json`.
+ * and saves a dated backup before replacing `settings.json`.
  */
 export function migrateSettingsFile(
   path = SETTINGS,
@@ -551,12 +742,12 @@ export function migrateSettingsFile(
   }
   return withSyncLock(join(dirname(path), "settings.lock"), () => {
     const raw = rawSettings(path);
-    const changed = convertFlash(raw);
+    const changed = convertSettings(raw);
     const parsed = Settings.parse(raw);
     if (changed) {
       copyFileSync(
         path,
-        `${path}.before-flash-${crypto.randomUUID()}`,
+        `${path}.before-conversion-${clock().toISOString().replaceAll(/[T:]/g, "-")}-${crypto.randomUUID()}`,
         constants.COPYFILE_EXCL
       );
       writeSettings(path, raw);
@@ -645,9 +836,16 @@ export const readPreferences = (): Required<Preferences> => ({
   ...settings().preferences,
 });
 
+/** Whether he chose Only what I ask: nothing Life thinks of notifies him by itself, whatever sends it. The one check for every sender but the gate, which weighs each card (`gateVerdictOf`). */
+export const isOnlyWhatHeAsks = (): boolean =>
+  readPreferences().minInterruptImpact === "asked";
+
 /** When enabled ("Draft my replies"), reply-owed matters get a worker on his default runtime even under requests-only. */
 export const isAgentRepliesOn = (): boolean =>
   settings().messaging.agentReplies;
+
+/** Whether his phone may show his computer's screen, and a card offer it: off until he turns it on. */
+export const isScreenOnPhone = () => settings().host?.screenOnPhone === true;
 
 /** His monthly amount as the file holds it now, read afresh: his `change_setting` reaches the agent service without a restart. */
 export const readMonthlyUsd = () => settings().budget?.monthlyUsd;

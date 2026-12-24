@@ -92,7 +92,7 @@ test("voice-reader-route-contract: paging across commits never skips a seq or se
         env.db.transaction((tx) => logChange(tx, "person", id));
       }
     }
-    const page = feed(env.db, cursor, null, 3);
+    const page = feed(env.db, cursor, 3);
     expect(Number(page.cursor)).toBeGreaterThanOrEqual(cursor);
     for (const row of page.removed) {
       expect(seen.has(row.ref)).toBe(false);
@@ -123,6 +123,7 @@ test("turns come with their conversation, and again with a newer seq when revise
   expect(first.turns[0]?.speaker).toEqual({
     basis: null,
     displayName: "Speaker 1",
+    isNoOne: false,
     isOwner: false,
     label: "speaker_0",
     personId: null,
@@ -287,13 +288,12 @@ test("a reader's token opens the contract's reads, and corrections only with tha
 });
 
 // Regression case: voice-life-token-scope (Life used the phone's all-powerful device token instead of a scoped Life capability).
-test("voice-life-token-scope: Life's token opens only Life's reads and explicit writes, never phone or Mac routes", async () => {
+test("voice-life-token-scope: Life's token opens only Life's reads and explicit writes, never the phone's routes", async () => {
   const life = "life-test-token";
   const scoped = createApp(
     services(
       testConfig("http://localhost:1", {
         LIFE_TOKEN_HASH: sha256Hex(life),
-        MAC_TOKEN_HASH: sha256Hex("mac-test-token"),
       }),
       env.db,
       { intelligence: null, search: null }
@@ -314,10 +314,14 @@ test("voice-life-token-scope: Life's token opens only Life's reads and explicit 
     ["GET", "/changes"],
     ["GET", "/apple-health"],
     ["GET", "/naming-queue"],
+    ["GET", "/owner-voice"],
+    ["GET", "/owner-voice/clip"],
     ["GET", "/switches"],
     ["GET", "/turns/clip"],
     ["GET", "/vocabulary"],
     ["POST", "/notifications"],
+    ["POST", "/owner-voice/candidates"],
+    ["POST", "/owner-voice/confirm"],
     ["POST", "/naming-queue/answer"],
     ["PUT", "/switches"],
     ["PUT", "/vocabulary"],
@@ -330,13 +334,15 @@ test("voice-life-token-scope: Life's token opens only Life's reads and explicit 
     ["POST", "/events"],
     ["POST", "/health/heartbeat"],
     ["POST", "/dictation/composer"],
-    ["POST", "/dictation/composer/remote"],
-    ["POST", "/dictation/transcript"],
     ["POST", "/transcription-jobs"],
+    // Teaching a voice from the computer never opens a recorded sample or a whole block, which may hold other people.
+    ["GET", `/transcripts/${randomUUID()}/audio`],
+    ["POST", "/owner-voice"],
+    ["GET", "/owner-voice/wake-seeds"],
+    ["POST", "/owner-voice/wake-seeds"],
   ] as const) {
     expect(await status(path, method), `${method} ${path}`).toBe(403);
   }
-  expect(await status("/quiet-ranges/socket")).toBe(401);
 });
 
 test("a cursor past the archive starts over instead of skipping", async () => {
@@ -617,4 +623,74 @@ test("feed carries per-turn speaker.basis: recognized vs owner vs null, scoped t
   expect(
     afterGuest.turns.find((t) => t.turnIndex === 0)?.speaker
   ).toMatchObject({ basis: "recognized", isOwner: true });
+});
+
+test("feed says when the answer names no one, a split voice included; a named or unanswered voice does not", async () => {
+  const { jobId } = conversation();
+  const ana = randomUUID();
+  env.db.insert(people).values({ id: ana, name: "Ana" }).run();
+  // The recogniser split speaker_1: its turn has its own unnamed row, and the label sounds like a stranger.
+  env.db
+    .insert(speakerAssignments)
+    .values([
+      {
+        jobId,
+        source: "recognized",
+        speakerLabel: "speaker_1",
+        status: "unknown",
+        turnIndex: 1,
+      },
+      {
+        jobId,
+        source: "recognized",
+        speakerLabel: "speaker_1",
+        status: "stranger",
+      },
+    ])
+    .run();
+  const noOne = async () =>
+    (await get("since=0")).turns.map((t) => t.speaker.isNoOne);
+  const answer = (target: Parameters<typeof assign>[1]["target"]) =>
+    assign(env.db, {
+      jobId,
+      speakerLabel: "speaker_1",
+      target,
+      turnIndex: null,
+    });
+  // A label that only sounds like a stranger says nothing of the turn split from it.
+  expect(await noOne()).toEqual([false, false]);
+  // "A stranger" is `unknown` here.
+  const noOneAnswers: Parameters<typeof assign>[1]["target"][] = [
+    { kind: "unknown" },
+    { kind: "media" },
+    { kind: "not_relevant" },
+    {
+      candidates: { people: [ana], unknown: true },
+      kind: "several",
+      personId: null,
+    },
+  ];
+  for (const target of noOneAnswers) {
+    answer(target);
+    expect(await noOne()).toEqual([false, true]);
+  }
+  answer({ kind: "person", personId: ana });
+  expect(await noOne()).toEqual([false, false]);
+});
+
+test("a turn that itself sounds like a stranger names no one", async () => {
+  const { jobId } = conversation();
+  env.db
+    .insert(speakerAssignments)
+    .values({
+      jobId,
+      source: "recognized",
+      speakerLabel: "speaker_0",
+      status: "stranger",
+    })
+    .run();
+  expect((await get("since=0")).turns.map((t) => t.speaker.isNoOne)).toEqual([
+    true,
+    false,
+  ]);
 });

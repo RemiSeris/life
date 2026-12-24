@@ -30,6 +30,20 @@ export const MaterialChange = z.enum([
 ]);
 export type MaterialChange = z.infer<typeof MaterialChange>;
 
+/**
+ * Why Life follows a matter (glossary "followed for"): his standing instruction, or one of the four a miss
+ * costs him (`money`, `legal`, `health`, `promise`), which win over the others; `none`, judged and only optional.
+ */
+export const MatterFollowedFor = z.enum([
+  "instruction",
+  "money",
+  "legal",
+  "health",
+  "promise",
+  "none",
+]);
+export type MatterFollowedFor = z.infer<typeof MatterFollowedFor>;
+
 export const MatterFeedback = z.enum(["useful", "not_useful"]);
 export type MatterFeedback = z.infer<typeof MatterFeedback>;
 export const MatterStepKind = z.enum([
@@ -130,7 +144,10 @@ const READING = {
   deadline: isoDateTime.nullable().optional(),
   delivery: MatterDelivery.optional(),
   evidence: MatterEvidence.optional(),
+  followedFor: MatterFollowedFor.optional(),
   impact: MatterImpact.optional(),
+  /** When the night's sweep last looked at it: what keeps a passed `until` from coming due again each night. */
+  lookedAt: isoDateTime.optional(),
   materialChange: MaterialChange.optional(),
   matterKey: text(200).optional(),
   /** When the night's sweep next looks at it, privately (`dueAtOf`): its recheck, never a reason to tell him. */
@@ -242,6 +259,8 @@ const MatterEventKinds = z.discriminatedUnion("kind", [
     .object({
       ...head,
       areas: z.array(slug).optional(),
+      /** The ending, when what happened changed it; absent on lines before 23 Dec 2026, which kept their opening's. */
+      goal: GoalText.optional(),
       kind: z.literal("revised"),
       nextStep: NextStep.optional(),
       refs: z.array(RawRef).max(6).default([]),
@@ -436,20 +455,24 @@ export interface MatterNow extends Pick<
   deadline?: string | null;
   deferredAt?: string;
   delivery?: MatterDelivery;
-  /** When he tapped No on its new-matter card (`control: dismissed`). */
+  /** When he dismissed it (`control: dismissed`). */
   dismissedAt?: string;
   evidence?: MatterEvidence;
   /** His mark on whether it was worth his time. */
   feedback?: MatterFeedback | null;
+  /** Why Life follows it; absent, not judged yet. */
+  followedFor?: MatterFollowedFor;
   goal: string;
   /** His latest hand-back or current hold, timed by his control event. */
   handBack?: { at: string; heldSince: string; id: string };
   heldSince?: string;
   id: string;
   impact?: MatterImpact;
-  /** Its newest accepted event's instant. */
+  /** Its newest accepted event's instant, a look's own mark (`lookedAt`) aside. */
   lastEventAt: string;
   lifecycle: MatterLifecycle;
+  /** When the night's sweep last looked at it; absent before a first look. */
+  lookedAt?: string;
   materialChange?: MaterialChange;
   matterKey?: string;
   mergedInto?: string;
@@ -478,6 +501,29 @@ export interface MatterNow extends Pick<
   /** Who wrote the messages Life's readings of a reply matter cited (`RawRef.by`, none when unreadable) and where; only the fold adds, none is taken out. */
   writers?: { by?: string; source?: SourceName }[];
 }
+
+const ONE_OF_THE_FOUR: ReadonlySet<MatterFollowedFor | undefined> = new Set<
+  MatterFollowedFor | undefined
+>(["legal", "money", "health", "promise"]);
+
+/** Whether missing it costs him: money, legal, health or a promise. Pure. */
+export const isOneOfTheFour = (f: MatterFollowedFor | undefined) =>
+  ONE_OF_THE_FOUR.has(f);
+
+/** Whether Life may not let `m` go without his word or proof: one of the four, or not judged yet. Pure. */
+export const isProtectedMatter = (m: Pick<MatterNow, "followedFor">) =>
+  m.followedFor === undefined || isOneOfTheFour(m.followedFor);
+
+/** What the key of a matter the owner step look opened starts with. */
+export const OWNER_STEP_KEY = "owner-step:";
+
+/** Whether `m` stays as it is because he asked for it: by its `origin`, or opened by the owner step look with no reason stored, which is how that look keeps `asked`. Pure. */
+export const isAskedForMatter = (
+  m: Pick<MatterNow, "followedFor" | "matterKey" | "origin">
+) =>
+  m.origin !== "inferred" ||
+  (m.followedFor === undefined &&
+    m.matterKey?.startsWith(OWNER_STEP_KEY) === true);
 
 /** Active waits on `m` (`[waitId, watch]` pairs), supporting both `waits` and single `watch`. Pure. */
 export const activeWaitsOfMatter = (

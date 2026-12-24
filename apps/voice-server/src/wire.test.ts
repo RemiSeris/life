@@ -9,8 +9,9 @@ import {
 } from "bun:test";
 
 import {
+  activityIdOf,
   apnsRequestOf,
-  heyLifeActivityPushOf,
+  lifeActivityPushOf,
 } from "@life/push-relay/apns-request";
 import { RelayPush } from "@life/push-relay/push";
 import { sha256Hex } from "@life/server/src/core/hash";
@@ -29,7 +30,6 @@ import { eq } from "drizzle-orm";
 
 import { createApp } from "./app";
 import { LAST_SUMMARY_VERSION } from "./intelligence/voices-call";
-import { storeMacHeard } from "./mac/mac-transitions";
 import { storeHistory } from "./phone/location";
 import { services } from "./services";
 import { memoryAudioStore } from "./store/audio-store";
@@ -44,7 +44,7 @@ import {
   testConfig,
   testDb,
 } from "./test-support/testing";
-import { PARSER_VERSION } from "./transcribe/mai";
+import { PARSER_VERSION } from "./transcribe/provider-transcript";
 
 let env: Awaited<ReturnType<typeof testDb>>;
 let app: ReturnType<typeof createApp>;
@@ -151,7 +151,7 @@ function job(jobId: string) {
 }
 
 // Every field of every row the phone keeps is set, so a type the phone decodes wrong fails Kit's
-// `WireTests` (the Mac's live state, `dictatingSince` and `llm`, needs its socket).
+// `WireTests` (`mac.llm`, whether model calls run).
 it("GET /changes: a page with each kind and every field, a retired conversation and a removed row", async () => {
   job(JOB);
   mapJob(env.db, JOB, [[T, T + 60_000]]);
@@ -289,7 +289,6 @@ it("GET /changes: a page with each kind and every field, a retired conversation 
     ],
     visits: [],
   });
-  storeMacHeard(env.db, new Date(iso(500)));
   await send("PUT", "/vocabulary", { terms: ["Oakridge"] });
   // Set last: the routes above recompute it (conversation-state.ts).
   env.db
@@ -523,10 +522,41 @@ describe("apns-wire-fixtures-route", (): void => {
   const byLex = (a: string, b: string): number => a.localeCompare(b);
 
   it("apns-wire-fixtures-route: every Push kind's APNs payload matches fixtures/wire/apns-payloads.json", async (): Promise<void> => {
+    // The phone decodes its `content-state` as `LifeActivityState` (Kit's `LifeActivityPushContractTests`).
+    const voiceAsk = lifeActivityPushOf({
+      around: {
+        agentCount: 2,
+        agents: [
+          {
+            doing: "Comparing three quotes",
+            done: 3,
+            isSilent: false,
+            provider: "claudeAgent",
+            title: "Bike repair",
+            total: 5,
+          },
+          { isSilent: true, provider: "codex", title: "Trip to Lisbon" },
+        ],
+        agentsLead: false,
+        needs: "faceID",
+      },
+      ask: {
+        id: activityIdOf(1_798_000_000_000),
+        wake: { end: 1_798_000_002_500, start: 1_798_000_000_000 },
+      },
+      asked: "What is on tomorrow",
+      event: "update",
+      now: 1_798_000_005_000,
+      phase: { answering: { entry: 4127, step: "Reading the calendar" } },
+    });
+    if (!("heyLife" in voiceAsk.state.lead)) {
+      throw new Error("a voice ask leads as one");
+    }
     const samples: RelayPush[] = [
       { kind: "calendar.added", pushId: calendarId },
       { kind: "exactAlert.matched", pushId: calendarId },
       { kind: "hostUpdate.available" },
+      { kind: "notifications.test" },
       { kind: "requestForOwner.new", pushId: cardId },
       { kind: "requestsForOwner.removed", removed: [cardId, calendarId] },
       { kind: "thread.answered", pushId: calendarId },
@@ -534,13 +564,13 @@ describe("apns-wire-fixtures-route", (): void => {
       { kind: "thread.heard", pushId: calendarId },
       { kind: "voice.ready" },
       { kind: "voice.waiting" },
-      // The phone decodes its `content-state` as `HeyLifeState` (Kit's `HeyLifePushContractTests`).
-      heyLifeActivityPushOf({
-        asked: "What is on tomorrow",
-        now: 1_798_000_005_000,
-        phase: { answering: { entry: 4127, step: "Reading the calendar" } },
-        wake: { end: 1_798_000_002_500, start: 1_798_000_000_000 },
-      }),
+      voiceAsk,
+      // The same ask from a computer on Life 0.17.0 or older (#4806).
+      {
+        event: "update",
+        kind: "heyLife.activity",
+        state: voiceAsk.state.lead.heyLife.state,
+      },
     ];
     const schemaKinds = RelayPush.options
       .map((o): string => o.shape.kind.value)
@@ -558,6 +588,17 @@ describe("apns-wire-fixtures-route", (): void => {
       );
     }
     setSystemTime();
+    const typed = lifeActivityPushOf({
+      ask: { id: "0b8f6a52-5d0e-4c1a-9e1f-1c3a2b4d5e6f" },
+      asked: "Book the bike in",
+      event: "end",
+      now: 1_798_000_005_000,
+      phase: { answered: { entry: 4128, firstLine: "Booked for Friday." } },
+    });
+    RelayPush.parse(typed);
+    payloads["liveActivity.typed"] = {
+      aps: { "content-state": typed.state },
+    };
     await expectWire("apns-payloads", payloads);
   });
 });

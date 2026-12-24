@@ -1,9 +1,13 @@
 import type { Database } from "bun:sqlite";
 
+import { z } from "zod";
+
+import { parseJsonWith } from "../core/json";
 import { requestedWorkSince } from "../core/settings";
 import { ASK_TOLD } from "../events/events";
 import type { SelectedEvent } from "./agent-service-read";
-import { handedCountOf, readCursor } from "./agent-service-read";
+import { handedCountOf, lastSweptEnd, readCursor } from "./agent-service-read";
+import { isHisOwn } from "./wake-policy";
 
 // What Life owes on work handed on from his thread (`handed_work`): where its result goes, the result and its delivery,
 // one stored record per handed ask (a cursor). Written by `agent-service/store/handed-results.ts` alone.
@@ -17,22 +21,36 @@ export interface HandedResult {
   text: string;
 }
 
-/** One handed ask: its told ask's id, the assignment its result goes to (none: his conversation), its delivery and its result. */
+/**
+ * One handed ask: its told ask's id, the assignment its result goes to (none: his conversation), its delivery and its
+ * result. `card`: the card its ended work left to tell him instead, with the words his conversation gets if that card
+ * never notifies him (`isFailure`: they say it ended without a result). `failureToldAt`: when he was last told that the
+ * work on it, still open, keeps failing (`tellStillFailing`); the result is still owed.
+ */
 export interface HandedRecord {
   ask: string;
+  card?: {
+    id: string;
+    isFailure?: true;
+    refs: readonly string[];
+    text: string;
+  };
   deliveredAt?: string;
+  failureToldAt?: string;
   reportsTo?: string;
   result?: HandedResult;
 }
 
 export interface HandedRow {
+  /** When it was handed over. */
+  at: string;
   entry: number;
   record: HandedRecord;
 }
 
-/** Handed ask `entry` to `assignment`'s record name: the entry first, so his deletion of the entry finds each. */
-export const handedRecordName = (entry: number, assignment: string): string =>
-  `work:${entry}:${assignment}`;
+/** The record name of ask `ask` handed on from entry `entry`: the entry first, so his deletion of the entry finds each. */
+export const handedRecordName = (entry: number, ask: string): string =>
+  `work:${entry}:${ask}`;
 
 /** The handed asks of `assignment` still his and of this period, oldest first; past `after` (a subject's boundary) when given. */
 const handedRowsOf = (
@@ -41,20 +59,30 @@ const handedRowsOf = (
   { after, isRead }: { after: number; isRead: boolean }
 ): HandedRow[] =>
   db
-    .query<{ entry: number; record: string }, [string, number, string, string]>(
-      `select h.entry_id as entry, c.value as record from handed_work h
+    .query<
+      { at: string; entry: number; record: string },
+      [string, number, string, string]
+    >(
+      `select h.handed_at as at, h.entry_id as entry, c.value as record from handed_work h
         join thread_entry e on e.id = h.entry_id and e.deleted_at is null
-        join cursor c on c.name = 'work:' || h.entry_id || ':' || h.assignment_id
+        join cursor c on c.name = 'work:' || h.entry_id || ':' || h.ask
         where h.assignment_id = ?1 and h.rowid > ?2 and (?3 = '' or julianday(h.handed_at) >= julianday(?3))
         ${
           isRead
             ? `and exists (select 1 from event where assignment_id = ?1 and name = ?4 and event_id = json_extract(c.value, '$.ask') and (consumed_at is not null or dropped_at is not null or ${handedCountOf("event")} > 0))`
             : "and ?4 <> ''"
         }
-        order by h.handed_at, h.entry_id`
+        order by h.handed_at, h.rowid`
     )
     .all(assignment, after, requestedWorkSince() ?? "", ASK_TOLD)
-    .map((r) => ({ entry: r.entry, record: JSON.parse(r.record) }));
+    .map((r) => ({ ...r, record: JSON.parse(r.record) }));
+
+/** The handed asks of `assignment`, given to a turn or not, their result still owed or not; past `after` when given. */
+export const handedAsksOf = (
+  db: Database,
+  assignment: string,
+  after = 0
+): HandedRow[] => handedRowsOf(db, assignment, { after, isRead: false });
 
 /** The handed asks a turn of `assignment` was given whose result is still owed. One never given to a turn goes to another worker instead. */
 export const owedWorkOf = (
@@ -66,6 +94,24 @@ export const owedWorkOf = (
     (r) => r.record.deliveredAt === undefined
   );
 
+/**
+ * Whether the failure he was told of at `told` is over for `assignment`: a turn of it ran to its end since, or he acted on
+ * it. A new ask of his counts for itself (its own `failureToldAt`), never for the older ones.
+ */
+export const hasMovedSince = (
+  db: Database,
+  assignment: string,
+  told: string
+): boolean =>
+  Date.parse(lastSweptEnd(db, assignment) ?? "") > Date.parse(told) ||
+  db
+    .query<{ name: string }, [string, string, string]>(
+      `select name from event where assignment_id = ?1 and julianday(received_at) > julianday(?2)
+        and not (name = ?3 and event_id in (select ask from handed_work where assignment_id = ?1))`
+    )
+    .all(assignment, told, ASK_TOLD)
+    .some(isHisOwn);
+
 /** Every handed ask of this period whose result is still owed, on work still open: its entry, the assignment it went to, and where its result goes when not to his conversation. */
 export const undeliveredWork = (
   db: Database
@@ -75,9 +121,9 @@ export const undeliveredWork = (
       `select h.entry_id as entry, h.assignment_id as assignment, c.value as record from handed_work h
         join thread_entry e on e.id = h.entry_id and e.deleted_at is null
         join assignment s on s.id = h.assignment_id and s.closed_at is null
-        join cursor c on c.name = 'work:' || h.entry_id || ':' || h.assignment_id
+        join cursor c on c.name = 'work:' || h.entry_id || ':' || h.ask
         where ?1 = '' or julianday(h.handed_at) >= julianday(?1)
-        order by h.entry_id`
+        order by h.entry_id, h.rowid`
     )
     .all(requestedWorkSince() ?? "")
     .flatMap(({ assignment, entry, record }) => {
@@ -92,6 +138,30 @@ export const undeliveredWork = (
           ]
         : [];
     });
+
+/** The finished assignments whose card is still to tell him (`HandedRecord.card`): a JSON list of ids. */
+export const CARD_RESULTS_CURSOR = "card-results";
+
+/** Each handed ask whose finished work left a card to tell him, that card not settled yet, with its assignment. */
+export const cardResultsOf = (
+  db: Database
+): {
+  assignment: string;
+  card: NonNullable<HandedRecord["card"]>;
+  row: HandedRow;
+}[] => {
+  const raw = readCursor(db, CARD_RESULTS_CURSOR);
+  return raw === null
+    ? []
+    : parseJsonWith(raw, z.array(z.string()), CARD_RESULTS_CURSOR).flatMap(
+        (assignment) =>
+          owedWorkOf(db, assignment).flatMap((row) =>
+            row.record.card === undefined
+              ? []
+              : [{ assignment, card: row.record.card, row }]
+          )
+      );
+};
 
 /** The handed asks of `from` whose result goes to assignment `to`, oldest first. */
 export const reportingWorkOf = (

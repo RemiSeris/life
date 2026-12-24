@@ -7,7 +7,7 @@ import Timeline
 
 @testable import AudioPipeline
 
-private let device = "pendant-1"
+private let device = "limitless-pendant"
 private let base: Int64 = 1_790_000_000_000
 
 private func temporaryDirectory() -> URL {
@@ -230,6 +230,44 @@ private func store(seconds: Int, at directory: URL) async throws -> (SourceStore
     #expect(try await store.claimJob(now: .now.addingTimeInterval(120)) != nil)
 }
 
+/// Pages whose device id this build doesn't know (a later build's pendant, after going back) are kept as they are: never
+/// read as another kind's, their job waits, and they hold up nobody else's.
+@Test(arguments: ["omi-future", "third-pendant"])
+func pagesOfAnUnknownDeviceAreKeptAndTheirJobWaits(unknown: String) async throws {
+    let directory = temporaryDirectory()
+    let store = try SourceStore(directory: directory)
+    let packets = try encode(signal(seconds: 1))
+    // First in the queue, and a payload that a Limitless reading would accept.
+    var stored: [Data] = []
+    for index in UInt64(0)..<3 {
+        var raw = page(index, packets: packets)
+        raw.key = PageKey(deviceID: unknown, index: index)
+        #expect(try await store.persist(raw) == .stored)
+        stored.append(raw.payload)
+    }
+    _ = try await store.persist(page(0, packets: packets))
+    let output = DerivedAudioDirectory(url: directory.appending(path: "derived"))
+    let worker = DerivedAudioWorker(store: store, output: output, canRunHeavyWork: { true })
+
+    #expect(await worker.run { _ in /* nothing to hand on */ } == 1, "the known pendant's job ran")
+    #expect(await worker.run { _ in /* nothing to hand on */ } == 0)
+
+    #expect(try await store.queuedJobs(deviceID: device).isEmpty)
+    #expect(try await store.queuedJobs(deviceID: unknown) == [0...2])
+    #expect(try await store.failedJobCount() == 0)
+    #expect(try output.manifest(deviceID: unknown).segments.isEmpty)
+    #expect(try await store.pages(deviceID: unknown, from: 0, limit: 10).map(\.payload) == stored)
+    await #expect(throws: AudioPipelineError.unknownDevice(unknown)) {
+        try await PageScan.scan(store, deviceID: unknown, indices: 0...2)
+    }
+    await #expect(throws: AudioPipelineError.unknownDevice(unknown)) {
+        try await PageScan.scan(store, deviceID: unknown, afterSeq: 0)
+    }
+    #expect(throws: DecodeGap.Reason.unreadablePage) { try opusPackets(stored[0], deviceID: unknown) }
+    let job = try #require(try await store.claimJob())
+    #expect(job.deviceID == unknown && job.attempts == 1, "no attempt was spent on it")
+}
+
 /// 12 s of audio derived by the worker (analysis included), from a capture long past.
 private func derivedArchive() async throws
     -> (SourceStore, DerivedAudioWorker, DerivedAudioDirectory, PlaybackSegment)
@@ -363,6 +401,15 @@ extension Array {
     let windows = try detector.windows(start: start, millis: Int64(samples.count / 16))
     #expect(windows.prefix(3).allSatisfy { $0.activity == .speech })
     #expect(windows.suffix(3).allSatisfy { $0.activity == .silence })
+
+    // Leave both recurrent state and an incomplete frame behind before the next file.
+    try detector.append(Array(samples.prefix(777)))
+    try detector.reset()
+    let fresh = try SileroDetector()
+    let next = Array(samples.prefix(4096))
+    try detector.append(next)
+    try fresh.append(next)
+    #expect(detector.probabilities == fresh.probabilities)
 }
 
 @Test func manifestFollowsSidecarWritesAndRemovals() throws {
@@ -653,4 +700,19 @@ extension Array {
     _ = try await store.persist(page(0, packets: packets, offsets: offsets))
     let start = CaptureInstant(millis: base)
     #expect(try await sample.audio(in: start..<start.advanced(by: 1200)) == nil)
+}
+
+/// Send carries only what the computer doesn't hold, which it can only while a preview and the final are the same
+/// bytes until their last page.
+@Test func theFinalAndItsPreviewsShareAllButTheLastSeconds() throws {
+    let recording = try DictationRecording(encoding: .oggOpus)
+    let samples = signal(seconds: 90)
+    try recording.append(Array(samples.prefix(89 * 16_000)))
+    let preview = try #require(try recording.previewAudio())
+    try recording.append(Array(samples.dropFirst(89 * 16_000)))
+    let final = try recording.finish()
+    let shared = zip(preview, final).prefix { $0 == $1 }.count
+    // 24 kbit/s: a second is about 3 kB, a page at most a second.
+    #expect(preview.count > 200_000 && preview.count - shared < 4_000)
+    #expect(final.count - shared < 8_000)
 }

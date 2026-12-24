@@ -90,7 +90,7 @@ test("a failure leaves data as it was, and nothing built beside it", async () =>
 test("init seeds where he is by the phone's zone first", async () => {
   const data = join(mkdtempSync(join(tmpdir(), "life-init-zone-")), "data");
   const server = voiceServer({
-    "/status/live": () => ({ phoneHeartbeat: { timeZone: "Asia/Jakarta" } }),
+    "/status/live": () => ({ phoneHeartbeats: [{ timeZone: "Asia/Jakarta" }] }),
   });
   try {
     await init({ email: [], name: "Sam Doe", phone: [] }, data);
@@ -133,9 +133,18 @@ test("each engine choice is its own changes: memory on Claude, on OpenRouter, or
   ).toEqual([
     agentService,
     { key: "engine", value: "openrouter" },
+    { key: "messaging.agentReplies", value: true },
     { key: "memoryLanguage", value: "French" },
     { key: "sources", value: [...DEFAULT_SOURCES] },
   ]);
+  // An install that already chose about agents, on or off, keeps its automation as it is; so does choosing AI again.
+  for (const kept of [{}, { off: true }]) {
+    expect(
+      initialChangesOf("claude", { agentService: kept, sources: [] }).map(
+        (c) => c.key
+      )
+    ).toEqual(["engine", "sources"]);
+  }
   // Phone normalization strips punctuation and requires E.164.
   expect(normalizePhone(" +33 6 12-34-56-78 ")).toBe("+33612345678");
   expect(normalizePhone("0612345678")).toBeUndefined();

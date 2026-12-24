@@ -9,10 +9,11 @@ import {
   VOICE_NAMING_NOW,
   VOICE_NAMING_V1_LINE,
 } from "../../test-data/voice-naming-harness";
+import { voiceDbOf } from "../../test-data/voice-store-test-db";
 import { readConversationSummaryWork } from "./conversation-summaries";
 import type { NamingInput } from "./naming-evidence";
 import { readReplies } from "./read-replies";
-import { voiceNaming } from "./voice-naming";
+import { hideAnswered, voiceNaming } from "./voice-naming";
 
 type Row = Record<string, unknown>;
 type VoiceNamingHarness = Awaited<ReturnType<typeof createVoiceNamingHarness>>;
@@ -191,11 +192,11 @@ test("a voice named later by his answer asks its part again, and the old guess n
   await run(s, () => ({ voices: [] }));
   expect((await workOf(s)).counts.calls).toBe(0);
   const store = s.open();
-  store.db.run(
+  voiceDbOf(store).run(
     "update turns set person_id = 'p1', person_name = 'Dana' where job_id = ? and turn_index % 3 = 1",
     [s.job]
   );
-  store.db.close();
+  store.close();
   const again = await workOf(s);
   expect(again.counts).toEqual({ calls: 1, parts: 1 });
   expect(readReplies(s.where).flat()).toHaveLength(1);
@@ -219,7 +220,7 @@ test("the hidden run shows a voice he answered as an unnamed V with no likeness,
       s.open
     );
     return {
-      hidden: await namingWorkOf(found, s, { hiding: true }),
+      hidden: await namingWorkOf(found, s, { hiding: hideAnswered }),
       shown: await namingWorkOf(found, s),
     };
   };
@@ -278,7 +279,7 @@ test('the hidden run hides a voice he answered "A stranger" and does not check i
     s.where,
     s.open
   );
-  const work = await namingWorkOf(found, s, { hiding: true });
+  const work = await namingWorkOf(found, s, { hiding: hideAnswered });
   expect(work.counts.parts).toBe(1);
   await voiceNaming(
     work,
@@ -335,6 +336,26 @@ test("a voice he answered as a lifelog id the directory knows only by name still
   ]);
   // The brief counts the same turn that made her possible: heard in person on one day.
   expect(asked0.people[0]?.brief).toContain("heard in person on 1 days");
+  // case naming-brief-counts-recognised: recognised by sound yesterday, never answered, she still counts as met then.
+  const met = await run(
+    sceneOf({
+      before: true,
+      id: "p9",
+      name: "Dana",
+      others: 2,
+      voices: (job, before) => [
+        row(job, {
+          likeness: [{ personId: "p9", score: 0.8 }],
+          speakerLabel: "speaker_2",
+        }),
+        row(before, { basis: "recognized", personId: "p9", status: "person" }),
+      ],
+    }),
+    () => ({ voices: [] })
+  );
+  expect(JSON.stringify(met.work.asked[0]?.call.input)).toContain(
+    "heard in person on 1 days"
+  );
 });
 
 test("again asks a part with a stored reply once more, and the newest line is the current one", async () => {

@@ -36,6 +36,11 @@ declare module "*/setup-handlers.js" {
   export default path;
 }
 
+declare module "*/setup-messaging.js" {
+  const path: string;
+  export default path;
+}
+
 declare module "*/setup-run.js" {
   const path: string;
   export default path;
@@ -43,6 +48,7 @@ declare module "*/setup-run.js" {
 
 declare module "*/setup-state.js" {
   export const LANGS: string[];
+  export const MAC_ONLY: ReadonlyMap<string, string>;
   export const STEPS: string[];
   export const S: Record<string, unknown>;
   export const aiCommand: () => string[] | null;
@@ -60,6 +66,7 @@ declare module "*/setup-state.js" {
     started?: boolean;
   }) => boolean;
   export const nextStep: () => string;
+  export const isAlone: () => boolean;
   export const live: () => string[];
   export const phoneOriginProblem: () => string;
   export const progressSteps: () => string[];
@@ -73,7 +80,8 @@ declare module "*/setup-agents.js" {
   export function agentsPage(): string;
   export function aiReadinessOf(
     rawState: unknown,
-    aiInt?: { problem?: string; state?: string }
+    aiInt?: { problem?: string; state?: string; why?: string },
+    isClosing?: boolean
   ): {
     agents: { detail?: string; kind: string; label: string };
     memory: { detail?: string; kind: string; label: string };
@@ -119,6 +127,7 @@ declare module "*/setup-agents.js" {
 }
 
 declare module "*/setup-steps.js" {
+  export function speechScopeOf(state: unknown): "local" | "hybrid" | "mai";
   export function speechStatusOf(job: {
     state: string;
     line: string;
@@ -199,6 +208,22 @@ declare module "*.svg" {
 }
 
 declare module "*.ttf" {
+  const path: string;
+  export default path;
+}
+
+declare module "*/setup-address.js" {
+  export function createAddressActions(ctx: {
+    S: Record<string, unknown>;
+    command: (
+      args: string[],
+      input?: string,
+      onLine?: (line: string) => void
+    ) => Promise<{ code: number; out: string }>;
+    draw: () => void;
+    json: (text: string) => unknown;
+    leave: () => void;
+  }): { answerAddress: () => Promise<void> };
   const path: string;
   export default path;
 }

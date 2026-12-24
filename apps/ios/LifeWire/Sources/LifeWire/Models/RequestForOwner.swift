@@ -7,19 +7,11 @@ public enum RequestForOwnerGroup: String, UnknownTolerant, Sendable {
     case agentQuestion = "agent question"
     case contactsCard = "contacts card"
     case guessedPerson = "guessed person"
-    case newMatter = "new matter"
     case samePerson = "same person"
     /// Someone of his directory whose Contacts card names an organization of it: "Is X at <organization>?"
     case atOrganization = "at organization"
-    /// A matter's open step that is his: it stays in his inbox until done, handed over or put off.
+    /// A matter's open step that is his: it stays open until done, handed over or put off.
     case yourMove = "your move"
-    case unknown
-}
-
-/// Where a check stands on his opening screen (`openingPartOf`, `memory/opening-part.ts`): waiting on him right now,
-/// one of Life's questions for when he has a moment, or what Life reads as probably done.
-public enum OpeningPart: String, UnknownTolerant, Encodable, Sendable {
-    case now, questions, done
     case unknown
 }
 
@@ -90,6 +82,9 @@ public struct RequestForOwner: Decodable, Sendable, Equatable, Identifiable {
         /// Internal to `ask_owner_to_unlock_host`'s card, beside `verifiesOwner`: his iPhone app unlocks his computer
         /// (`LifeStore.unlockHost`, its Face ID-signed grant) before answering with `ownerVerified: true`.
         public let unlocksHost: Bool?
+        /// "See my computer" on an agent's card: his tap opens his computer's screen here and answers nothing, so the
+        /// card waits for him, or for its agent to see it is done.
+        public let showsComputer: Bool?
         public let takes: Takes?
         /// His pick of it, alone and with no words, is his word that the card's step or matter is done: Life writes an
         /// `outdated` correction no code unsays, so the phone holds it for Undo wherever the card is shown.
@@ -98,9 +93,9 @@ public struct RequestForOwner: Decodable, Sendable, Equatable, Identifiable {
         /// Life's `no-reply` role), set on every submitted request card so clients never guess from ids; on multi-select
         /// cards it answers alone.
         public let plainNo: Bool?
-        /// Life's own "I'll handle it" on a draft: he takes the reply over, nothing is sent and Life stops drafting
-        /// (its role, `take-over`, where Life names roles).
-        public let takesOver: Bool?
+        /// Life's own Discard on a draft: only the draft goes. Nothing is sent, the reply stays owed and its matter stays
+        /// Life's.
+        public let discards: Bool?
 
         public enum Ends: String, UnknownTolerant, Sendable {
             case step, matter
@@ -123,15 +118,15 @@ public struct RequestForOwner: Decodable, Sendable, Equatable, Identifiable {
             case putOff = "put-off"
             case runCheck = "run-check"
             case showOnComputer = "show-on-computer"
-            case takeOver = "take-over"
+            case discard
             case unknown
         }
 
         /// Whether this option is a put-off already covered by the dedicated Later control.
         public var isPutOff: Bool { role == .later || role == .putOff }
 
-        /// Whether this option is Life’s draft take-over ("I’ll handle it", `role == .takeOver` or `takesOver == true`).
-        public var isTakeOver: Bool { role == .takeOver || takesOver == true }
+        /// Whether this option is Life’s Discard (`role == .discard` or `discards == true`).
+        public var isDiscard: Bool { role == .discard || discards == true }
     }
 
     public struct Clip: Decodable, Sendable, Equatable {
@@ -218,6 +213,9 @@ public struct RequestForOwner: Decodable, Sendable, Equatable, Identifiable {
         public let important: Bool?
         /// Its icon's key (his pick, else Life's), sent by `read_life_conversation`: the ask row's face when no one is behind it.
         public let icon: String?
+        /// The one person or organization the matter is with, on a card's own `matter`; nil when it is with several, no
+        /// one, or someone Life only guesses, or from a Life that predates it.
+        public let onlyParty: Party?
     }
 
     /// A `life:` link in `context`: exactly the ref `fetch` opens, and what it names, for its glyph.
@@ -258,9 +256,10 @@ public struct RequestForOwner: Decodable, Sendable, Equatable, Identifiable {
         /// with the first). Read through `bubbleWords`.
         public let bubbles: [String]?
         /// `translation` for `bubbles`, one per bubble. Read through `bubbleTranslations`.
-        public let translations: [String]?
+        public let translations: [String?]?
         public let reaction: String?
         public let files: [File]?
+        public let replacesMessage: String?
         public let quoted: Quoted?
         public let mentions: [Mention]?
         public let from: String?
@@ -287,7 +286,7 @@ public struct RequestForOwner: Decodable, Sendable, Equatable, Identifiable {
         }
     }
 
-    /// A Contacts card as Life holds it (`contactsCard`, `memory/owner-requests/person-asks.ts`): never a network identity, a card has no chat.
+    /// A Contacts card as Life holds it (`contactsCard`, `memory/needs-owner/person-asks.ts`): never a network identity, a card has no chat.
     public struct ContactsCard: Decodable, Sendable, Equatable {
         public let name: String
         public let handles: [String]
@@ -313,8 +312,10 @@ public struct RequestForOwner: Decodable, Sendable, Equatable, Identifiable {
         public let openUrl: URL?
         /// Who Life holds the account to be: a person check's person, or whoever a draft's chat resolves to.
         public let party: Party?
+        /// Life only guesses who `party` is, whether or not that guess is asked beside the draft (`confirm`); nil otherwise.
+        public let isPartyGuessed: Bool?
 
-        /// Field by field: one Life sends in a shape this build doesn't know is nil, never a failed inbox.
+        /// Field by field: one Life sends in a shape this build doesn't know is nil, never a failed read.
         public init(from decoder: any Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             network = try? c.decodeIfPresent(String.self, forKey: .network)
@@ -324,10 +325,16 @@ public struct RequestForOwner: Decodable, Sendable, Equatable, Identifiable {
             newest = try? c.decodeIfPresent(Newest.self, forKey: .newest)
             openUrl = (try? c.decodeIfPresent(String.self, forKey: .openUrl)).flatMap { $0.flatMap(URL.init(string:)) }
             party = try? c.decodeIfPresent(Party.self, forKey: .party)
+            do {
+                isPartyGuessed = try c.decodeIfPresent(Bool.self, forKey: .isPartyGuessed)
+            } catch {
+                // Unreadable: a guess, so never a wrong face.
+                isPartyGuessed = true
+            }
         }
 
         private enum CodingKeys: String, CodingKey {
-            case network, handle, shownName, chat, newest, openUrl, party
+            case network, handle, shownName, chat, newest, openUrl, party, isPartyGuessed
         }
     }
 
@@ -353,9 +360,8 @@ public struct RequestForOwner: Decodable, Sendable, Equatable, Identifiable {
     /// An opaque id of this card that a push carries (never its `ref`).
     public let pushId: String?
     public let group: RequestForOwnerGroup
-    /// Nil when it is on no part of his opening screen (a step not due yet, a card being fixed), in a fixture, or a read
-    /// kept before Life sent it.
-    public let openingPart: OpeningPart?
+    /// Whether it waits on him now: an agent's question or broken setup. What the badge counts.
+    public let isWaitingOnOwner: Bool?
     public let title: String
     public let question: String
     public let asker: String
@@ -369,7 +375,7 @@ public struct RequestForOwner: Decodable, Sendable, Equatable, Identifiable {
     public let onSilence: String?
     /// Why it asks, in Markdown (the context sheet), with `life:` links to Life's own things (`lifeLinks`).
     public let context: String?
-    /// A new matter's goal, the one Start hands the agent.
+    /// The goal of his step's matter, the one Hand over hands the agent.
     public let goal: String?
     public let draft: Draft?
     /// A draft card's chat as the card heads it; nil for other cards.
@@ -453,6 +459,8 @@ public struct RequestForOwner: Decodable, Sendable, Equatable, Identifiable {
     /// Who a person check is about, or the chat a request's draft goes into, as the network shows it; nil for other kinds,
     /// when none was found, or from a Life that predates it.
     public let networkIdentity: NetworkIdentity?
+    /// Who a mail draft goes to, when one party alone holds its one address; nil otherwise, or from a Life that predates it.
+    public let mailParty: Party?
     /// A Contacts card's own name and handles; nil for every other kind, or from a Life that predates it.
     public let contactsCard: ContactsCard?
     /// A request whose draft goes to someone Life only guesses: that guess, asked beside it. A request holding one is a RequestForOwner itself, so it is an array.
@@ -649,7 +657,7 @@ extension RequestForOwner {
     public var isAboutWho: Bool {
         switch group {
         case .guessedPerson, .name, .voice, .contactsCard, .samePerson, .atOrganization: true
-        case .ending, .newMatter, .yourMove, .agentQuestion, .fix, .unknown: false
+        case .ending, .yourMove, .agentQuestion, .fix, .unknown: false
         }
     }
 
@@ -660,7 +668,7 @@ extension RequestForOwner {
         if draft != nil { return "Why this reply?" }
         switch group {
         case .ending: return "Why done?"
-        case .newMatter, .yourMove: return "What Life saw"
+        case .yourMove: return "What Life saw"
         case .guessedPerson, .name, .voice, .contactsCard, .samePerson, .atOrganization:
             let name = networkIdentity?.shownName ?? askedName ?? contactsCard?.name ?? suggestedParty?.name
             return name.map { "Why \($0)?" } ?? "Why this person?"
@@ -684,7 +692,7 @@ extension RequestForOwner {
     public var isNamingFilled: Bool { namingOption != nil && filled?.id == namingOption?.id }
 
     /// His answer by one tap on `option`: nil when that option needs more than the tap (a person, a name or his words).
-    /// A your move card's "Hand over" hands over the goal it shows, as a new matter's Start does.
+    /// A your move card's "Hand over" hands over the goal it shows, as the agent's goal.
     public func answer(_ option: Option) -> AnswerRequest? {
         guard option.takes == nil else { return nil }
         let goal = isHandOver(option) ? self.goal : nil
@@ -693,9 +701,9 @@ extension RequestForOwner {
             ref: ref, options: [option.id], note: goal, cardVersion: isLater ? nil : cardVersion)
     }
 
-    /// Whether `option` starts an agent on the card's matter: a new matter's Start, a your move's Hand over.
+    /// Whether `option` starts an agent on the card's matter: a your move's Hand over.
     public func isHandOver(_ option: Option) -> Bool {
-        option.role == .start && (group == .newMatter || group == .yourMove)
+        option.role == .start && group == .yourMove
     }
 
     /// His answer naming who it is, through the option that takes it: a person Life knows, or a typed name, which is a
@@ -766,8 +774,7 @@ extension RequestForOwner {
         }
     }
 
-    /// His own words: with the option he picked that takes them (`option`), else a request's note (no option); a new
-    /// matter's goal goes with its own option that takes them.
+    /// His own words: with the option he picked that takes them (`option`), else a request's note (no option).
     public func answer(words: String, option: String? = nil) -> AnswerRequest? {
         // A sign-in card takes no words of his, anywhere: a password typed as words would be an ordinary answer.
         guard !isSignIn else { return nil }
@@ -814,6 +821,23 @@ extension RequestForOwner {
 
     /// Its draft goes to someone Life only guesses: the guess is asked beside it (`confirm`).
     public var isRecipientGuessed: Bool { !(confirm ?? []).isEmpty }
+
+    /// Who its draft goes to, as Life resolved its chat or its mail address: nil for a group, several addresses, and a
+    /// recipient Life only guesses.
+    public var draftParty: Party? {
+        guard let draft, draft.people == nil, !isRecipientGuessed, networkIdentity?.isPartyGuessed != true
+        else { return nil }
+        return networkIdentity?.party ?? mailParty
+    }
+
+    /// The one person or organization it directly concerns, whose picture its notification shows: who its draft goes to,
+    /// else the only one its matter is with (a payment's never: that is not who is paid). Nil for a question about who someone is, and
+    /// whenever Life names several, no one, or him.
+    public var concernedParty: Party? {
+        guard !isAboutWho, !isSignIn else { return nil }
+        let party = draft != nil ? draftParty : isPayment ? namedPayee : matter?.onlyParty
+        return party?.isOwner == true ? nil : party
+    }
 
     /// The `kind` Life recorded for `ref` in `lifeLinks`; shared by in-app card links and expanded notifications.
     public func linkKind(for ref: String) -> String? { lifeLinks?.first { $0.ref == ref }?.kind.rawValue }
@@ -950,16 +974,16 @@ extension RequestForOwner {
 
     /// `isNoReplyNeeded` for any card's options, a draft's (`isDraft`) or not: the rule `DraftAnswers` shares.
     public static func isNoReplyNeeded(_ option: Option, isDraft: Bool) -> Bool {
-        guard isDraft, !option.isTakeOver, option.outgoing != true else { return false }
+        guard isDraft, !option.isDiscard, option.outgoing != true else { return false }
         return option.role == .noReply
     }
 
     /// Whether `option` is an asker’s plain-no option on a draft card (identified strictly by the wire `plainNo` flag,
-    /// never by option id or label text), kept out of the main row so it never competes with "I’ll handle it".
+    /// never by option id or label text), kept out of the main row so it never competes with Discard.
     public func isDraftPlainNo(_ option: Option) -> Bool { Self.isDraftPlainNo(option, isDraft: draft != nil) }
 
     public static func isDraftPlainNo(_ option: Option, isDraft: Bool) -> Bool {
-        guard isDraft, !option.isTakeOver, option.outgoing != true, !isNoReplyNeeded(option, isDraft: isDraft) else {
+        guard isDraft, !option.isDiscard, option.outgoing != true, !isNoReplyNeeded(option, isDraft: isDraft) else {
             return false
         }
         return option.plainNo == true
@@ -1013,27 +1037,22 @@ extension RequestForOwner {
     /// It asks him to pay: it needs an amount or an account (Life's `isPaymentOf`, which a chat page's draft carries).
     public var isPayment: Bool { needs?.contains { [.amount, .account].contains($0.kind) } == true }
 
-    /// Plain consequence line built strictly from wire fields (`option.closes`, `role == .takeOver` / `takesOver`,
-    /// `askAgainAt`) plus the invariant debt notice. Returns `nil` when wire data is absent so missing slots stay
+    /// Plain consequence line built strictly from wire fields (`option.closes`, `askAgainAt`) plus the invariant debt notice. Returns `nil` when wire data is absent so missing slots stay
     /// hidden and nothing is guessed from option labels (SHARED-RULES §2, §4, §11).
     public func effect(for option: Option, now: Date = .now) -> String? {
         Self.effect(
-            of: option, isNoReply: isNoReplyNeeded(option), isTakeOver: draft != nil && option.isTakeOver,
-            isDrop: isDrop(option), isDebt: isPayment,
+            of: option, isNoReply: isNoReplyNeeded(option), isDrop: isDrop(option), isDebt: isPayment,
             desktopSurface: desktopSurface, askAgainAt: askAgainAt, now: now)
     }
 
     /// The one consequence line of an option, from the wire alone: the card's and every draft bar's
-    /// (`DraftAnswers.effect`). `isNoReply`, `isTakeOver` and `isDrop` are the caller's reading of the option's role.
+    /// (`DraftAnswers.effect`). `isNoReply` and `isDrop` are the caller's reading of the option's role.
     static func effect(
-        of option: Option, isNoReply: Bool, isTakeOver: Bool, isDrop: Bool, isDebt: Bool,
+        of option: Option, isNoReply: Bool, isDrop: Bool, isDebt: Bool,
         desktopSurface: DesktopSurface? = nil, askAgainAt: Date?, now: Date
     ) -> String? {
         if let closure = option.closes {
             return closureEffect(closure, isNoReply: isNoReply, isDebt: isDebt)
-        }
-        if isTakeOver {
-            return "Nothing is sent. Life stops drafting."
         }
         if option.role == .runCheck {
             return "If access is ready, Life sends you a test message and unsends it."

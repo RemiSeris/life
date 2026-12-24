@@ -4,15 +4,18 @@ import { log } from "../../core/log";
 import { errorOf } from "../../core/log-line";
 import { ASK_JOIN_GAP_MS } from "../../core/quiet";
 import type { MarkedWakeEnd } from "../../records/ledger-entry";
-import type { Store } from "../../sources/voice-server/voice-store";
+import type { MarkedJob } from "../../voice-server/voice-server-speech";
+import { readMarkedJobs } from "../../voice-server/voice-server-speech";
+import type { Store } from "../../voice-server/voice-store";
 import {
+  hasMark,
+  readTurnsOfJob,
+  storedTurnsBetween,
   turnRef,
-  turnsBetween,
-  type VoiceTurnRow,
-  voiceTurnOf,
+  twinTurnRefs,
   whose,
-} from "../../sources/voice-server/voice-turns";
-import { ask, readAskForRef } from "../owner-requests/asks";
+} from "../../voice-server/voice-turns";
+import { ask, readAskForRef, readAsksForRefs } from "../acts/asks";
 import { NAMING_MS, type Pending } from "./hearing-queue";
 
 // A wake his phone marked ("On it") always ends with something he sees (`.claude/rules/agent-service.md`, "Every spoken ask
@@ -28,40 +31,25 @@ const WAKE_TOLERANCE_MS = 500;
 /** Margin past the hearing's own longest waits (a bare greeting's minute after its end, a voice's naming). */
 const MARGIN_MS = 10 * SECOND;
 
-interface MarkedJob {
-  id: string;
-  state: string | null;
-  wake_end_at: string;
-  wake_start_at: string;
-}
-
 const refOf = (job: string) => `wake:${job}`;
 
-/** A recording's turns as stored, with their conversation. */
-const turnsOf = (store: Store, job: string) =>
-  store.db
-    .query<VoiceTurnRow, [string]>(
-      "select * from turns where job_id = ? order by start_at, turn_index"
-    )
-    .all(job)
-    .map((row) => ({
-      ...voiceTurnOf(row, new Map()),
-      conversation: row.conversation_id,
-    }));
-type JobTurn = ReturnType<typeof turnsOf>[number];
+type JobTurn = ReturnType<typeof readTurnsOfJob>[number];
 
-/** Whether an ask or a mark of the hearing already covers this recording's speech. */
+/** Whether an ask or a mark of the hearing already covers this recording's speech, or a computer that recorded it too asked it. */
 const isCovered = (
   store: Store,
   job: MarkedJob,
-  turns: readonly { at: string; conversation: string }[]
+  turns: readonly JobTurn[]
 ): boolean => {
+  if (hasMark(store, job.id)) {
+    return true;
+  }
   if (
-    store.db
-      .query<{ one: number }, [string, string]>(
-        "select 1 as one from marks where job_id = ?1 or refs like ?2 limit 1"
+    readAsksForRefs(
+      wakeTurnsOf(job, turns).flatMap((t) =>
+        twinTurnRefs(store, t.jobId, t.turnIndex)
       )
-      .get(job.id, `%"${job.id}:%`)
+    ).length > 0
   ) {
     return true;
   }
@@ -76,7 +64,7 @@ const isCovered = (
       .at(-1) ?? from;
   const to = new Date(Date.parse(last) + 1).toISOString();
   return [...near].some((conversation) =>
-    turnsBetween(store, conversation, from, to).some(
+    storedTurnsBetween(store, conversation, from, to).some(
       (t) => readAskForRef(turnRef(t.jobId, t.turnIndex, t.at)) !== undefined
     )
   );
@@ -146,18 +134,13 @@ export const endSilentMarkedWakes = (
 ): void => {
   try {
     const since = new Date(now - LOOKBACK_MS).toISOString();
-    const jobs = store.db
-      .query<MarkedJob, [string]>(
-        `select id, state, wake_start_at, wake_end_at from transcription_jobs
-        where wake_start_at is not null and wake_end_at is not null and julianday(wake_start_at) >= julianday(?)`
-      )
-      .all(since);
+    const jobs = readMarkedJobs(store, since);
     for (const job of jobs) {
       const ref = refOf(job.id);
       if (readAskForRef(ref)) {
         continue;
       }
-      const turns = turnsOf(store, job.id);
+      const turns = readTurnsOfJob(store, job.id);
       const ended = endOf(store, job, turns, pending, now);
       if (ended === undefined) {
         continue;

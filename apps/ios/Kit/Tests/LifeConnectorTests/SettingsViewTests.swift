@@ -16,8 +16,8 @@ import Testing
     }
     let view = try SettingsView.parsed(designText("read_settings"))
     // A number says its unit: after it, or before it when Life says so.
-    let days = try #require(view.setting("preferences.askWithinDays"))
-    #expect(days.words(days.value) == "5 days")
+    let hours = try #require(view.setting("preferences.cardDeadlineMarginHours"))
+    #expect(hours.words(hours.value) == "5 hours")
     let usd = try #require(view.settings.first { $0.unit?.isBefore == true })
     #expect(usd.words(.number(40)) == "\(usd.unit?.word ?? "")40")
     // A changed pill says its choice's label, not its stored value; a switch On or Off; not set, nothing.
@@ -31,6 +31,10 @@ import Testing
 @Test func theIPhoneShowsNoAndroidSettingAndTheRootShortWords() throws {
     let view = try SettingsView.parsed(designText("read_settings"))
     #expect(view.setting("phone.androidSyncOn") == nil)
+    // How the chat list groups chats is picked in the list: read for the phone, on no Settings row or line.
+    let rows = try #require(view.setting("phone.messagingRows"))
+    #expect(rows.isChanged && !rows.isVisible(hasPendant: true))
+    #expect(!view.summary(of: "messaging").contains("Person"))
     // At most two values per section, never typed words (an address), a date or a page.
     for section in view.sections {
         let line = view.summary(of: section.id)
@@ -117,14 +121,36 @@ import Testing
     #expect(
         phone
             == PhoneSettingValues(
-                appearance: .dark, dictation: .appleOnDevice, messagingRows: .person, pendantLight: 35,
-                pendantBatteryWarning: 20, pendantStorageWarning: 80, hasNoPendant: false))
+                appearance: .dark, messagingRows: .person, pendantLight: 35,
+                pendantBatteryWarning: 20, pendantStorageWarning: 80, hasNoPendant: false, isHapticsOn: true))
     let none = try SettingsView.parsed(#"{"sections":[],"settings":[]}"#)
     #expect(none.phone == PhoneSettingValues())
     let partial: SettingsView = try SettingsView.parsed(
         #"{"sections":[],"settings":[{"key":"phone.appearance","label":"Theme","section":"appearance","control":{"kind":"pills"},"default":"auto","value":"dark","isChanged":true,"rules":[]}]}"#
     )
-    #expect(partial.phone.appearance == .dark && partial.phone.dictation == nil)
+    #expect(partial.phone.appearance == .dark)
+}
+
+/// `phone.haptics` is on in Life's own read; off, no haptic passes the phone's one gate, from the first tap after a
+/// launch, and a Life without the setting changes nothing.
+@Test func hapticsOffLetsNoHapticThrough() throws {
+    let wire = try SettingsView.parsed(wireText("life/read_settings.json"))
+    #expect(wire.setting("phone.haptics")?.control == .switch && wire.phone.isHapticsOn == true)
+    let off = try SettingsView.parsed(
+        #"{"sections":[],"settings":[{"key":"phone.haptics","label":"Haptics","section":"appearance","control":{"kind":"switch"},"default":true,"value":false,"isChanged":true,"rules":[]}]}"#
+    ).phone
+    #expect(off.isHapticsOn == false)
+
+    let suite = "haptics-\(UUID().uuidString)"
+    let kept = try #require(UserDefaults(suiteName: suite))
+    defer { kept.removePersistentDomain(forName: suite) }
+    #expect(PhoneHaptics.allowed("tap", in: kept) == "tap")
+    PhoneHaptics.keep(off.isHapticsOn, in: kept)
+    #expect(PhoneHaptics.allowed("tap", in: kept) == nil)
+    PhoneHaptics.keep(PhoneSettingValues().isHapticsOn, in: kept)
+    #expect(PhoneHaptics.allowed("tap", in: kept) == nil)
+    PhoneHaptics.keep(true, in: kept)
+    #expect(PhoneHaptics.allowed("tap", in: kept) == "tap")
 }
 
 /// His picks made on the phone go up to Life: once, only where Life still has its default; after, any that differs.
@@ -132,24 +158,23 @@ import Testing
 @Test func thePhonesOwnPicksGoUpOnlyWhereLifeDiffersAndOffersThem() throws {
     let view = try SettingsView.parsed(designText("read_settings"))
     let local = PhoneSettingValues(
-        appearance: .light, dictation: .pairedHost, messagingRows: .chat, pendantLight: 100, pendantBatteryWarning: 30,
+        appearance: .light, messagingRows: .chat, pendantLight: 100, pendantBatteryWarning: 30,
         pendantStorageWarning: 80, hasNoPendant: true)
     #expect(
         view.phoneChanges(to: local, onlyUnset: true) == [
-            .init(key: "phone.dictation", value: .string("host")),
             .init(key: "phone.pendantBatteryWarning", value: .number(30)),
             .init(key: "phone.noPendant", value: .bool(true)),
         ])
     #expect(
         view.phoneChanges(to: local, onlyUnset: false).map(\.key) == [
-            "phone.appearance", "phone.dictation", "phone.messagingRows", "phone.pendantLight",
+            "phone.appearance", "phone.messagingRows", "phone.pendantLight",
             "phone.pendantBatteryWarning", "phone.noPendant",
         ])
     let off = PhoneSettingValues(pendantLight: 0)
     #expect(view.phoneChanges(to: off, onlyUnset: false).isEmpty)
 }
 
-/// A phone that moved its older picks still sends up, once, its pick for a key Life holds later ("Show chats by"),
+/// A phone that moved its older picks still sends up, once, its pick for a key Life holds later (how the chat list groups chats),
 /// while Life still has its default; the keys it moved already never go up again that way.
 @Test func aKeyLifeHoldsLaterTakesThePhonesPickOnce() throws {
     let unset = try designText("read_settings")
@@ -267,19 +292,19 @@ import Testing
         #expect(inactive.destructiveChange(to: offVal) == nil, "\(key) already off")
     }
 
-    // Non-destructive pills (`phone.appearance`) and stepper (`preferences.askWithinDays`) stay false.
+    // Non-destructive pills (`phone.appearance`) and stepper (`preferences.cardDeadlineMarginHours`) stay false.
     let appearance = try #require(wire.setting("phone.appearance"))
     let dark = try withValue(appearance, value: .string("dark"))
     #expect(dark.destructiveChange(to: .string("light")) == nil)
     #expect(dark.needsConfirm(to: .string("light")) == false)
     #expect(dark.destructiveChange(to: .null) == nil)
     #expect(dark.needsConfirm(to: .null) == false)
-    let stepper = try #require(wire.setting("preferences.askWithinDays"))
-    let changedDays = try withValue(stepper, value: .number(7))
-    #expect(changedDays.destructiveChange(to: .number(4)) == nil)
-    #expect(changedDays.needsConfirm(to: .number(4)) == false)
-    #expect(changedDays.destructiveChange(to: .null) == nil)
-    #expect(changedDays.needsConfirm(to: .null) == false)
+    let stepper = try #require(wire.setting("preferences.cardDeadlineMarginHours"))
+    let changedHours = try withValue(stepper, value: .number(7))
+    #expect(changedHours.destructiveChange(to: .number(4)) == nil)
+    #expect(changedHours.needsConfirm(to: .number(4)) == false)
+    #expect(changedHours.destructiveChange(to: .null) == nil)
+    #expect(changedHours.needsConfirm(to: .null) == false)
 }
 
 @Test func phoneSettingsWaitForEveryUpload() {

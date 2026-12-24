@@ -1,22 +1,19 @@
 import { redact } from "../../core/redact";
 import type { Unit } from "../../records/unit";
-import type { VoiceKind } from "../../sources/voice-server/voice-server-speakers";
+import type { VoiceKind } from "../../voice-server/voice-server-speakers";
 import {
   readVoiceKinds,
   voiceKey,
-} from "../../sources/voice-server/voice-server-speakers";
-import type { TranscriptTurn } from "../../sources/voice-server/voice-server-transcript";
-import { readTranscript } from "../../sources/voice-server/voice-server-transcript";
-import {
-  readStore,
-  withCaughtUpStore,
-} from "../../sources/voice-server/voice-store";
-import type { VoiceTurn } from "../../sources/voice-server/voice-turns";
+} from "../../voice-server/voice-server-speakers";
+import type { TranscriptTurn } from "../../voice-server/voice-server-transcript";
+import { readTranscript } from "../../voice-server/voice-server-transcript";
+import { readStore, withCaughtUpStore } from "../../voice-server/voice-store";
+import type { VoiceTurn } from "../../voice-server/voice-turns";
 import {
   authorOf,
   turnRef,
   turnsBetween,
-} from "../../sources/voice-server/voice-turns";
+} from "../../voice-server/voice-turns";
 import { deletionsNow } from "../corrections/corrections";
 import { deletedWordsOf } from "../corrections/deletions";
 import type { Truth } from "../identity/read-truth";
@@ -24,6 +21,7 @@ import { OWNER } from "../identity/read-truth";
 import { localDate } from "../time/zone-store";
 import type { SourceLine } from "./quote-check";
 import { kindOf, listening } from "./sources";
+import { turnsWithDeletedTwin } from "./twin-deletions";
 import type { Built, Resolve } from "./units";
 import {
   conversationKeyOf,
@@ -63,8 +61,16 @@ export const readRequiredTranscript = async (
 ): Promise<TranscriptTurn[]> => {
   const list = await readTranscript(job, hasTiming);
   const deletions = deletionsNow();
+  const twinDeleted = turnsWithDeletedTwin([job], deletions);
   for (const [i, turn] of list.entries()) {
-    turn.text = deletedWordsOf(`${job}:${i}`, turn.text, deletions);
+    const ref = `${job}:${i}`;
+    if (twinDeleted.has(ref)) {
+      turn.text = "";
+      // A cut to a span projects the timed words, not `text`.
+      turn.captureTiming &&= { ...turn.captureTiming, text: "", words: [] };
+    } else {
+      turn.text = deletedWordsOf(ref, turn.text, deletions);
+    }
   }
   return list;
 };

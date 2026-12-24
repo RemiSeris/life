@@ -2,12 +2,12 @@ import type { Context } from "hono";
 import { Hono } from "hono";
 import { z } from "zod";
 
-import { registerVoiceLiveActivityToken } from "../../sources/voice-server/voice-server-push";
+import { registerVoiceLiveActivityToken } from "../../phone-push/voice-server-push";
 import { text } from "../connector/connector-http";
 import type { Admitted } from "./auth";
 import { isHisPhone, signInBodyLimit, signInJsonOf } from "./sign-in-routes";
 
-// `PUT /live-activity-token`: registers a paired phone's Hey Life Live Activity push token (push-to-start when
+// `PUT /live-activity-token`: registers a paired phone's Live Activity push token (push-to-start when
 // `askId` is omitted, or one ask's activity token when given), his phone's app only. Derives `clientId` strictly from
 // the verified OAuth token (never the body) and forwards to the voice server's LIFE-only endpoint.
 

@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
+import { createAddressActions } from "./setup/setup-address.js";
 import { AGENTS } from "./setup/setup-agents.js";
 import {
+  isAlone,
   aiCommand,
   aiIntegration,
   enterPair,
@@ -231,7 +233,7 @@ describe("windows-setup-closing", () => {
     expect(page).not.toMatch(/setTimeout\(\(\) => \{\s*window\.close\(\)/);
     expect(page).toContain('reportStep("done")');
     // One hung read never holds the others: `/app` lands on its own and checks the phone at once.
-    expect(page).toContain('readJson("/app").then(takeApp)');
+    expect(page).toContain("await Promise.all([\n    readApp(),");
     expect(page).not.toContain(
       "const [app, settings, integrations] = await Promise.all"
     );
@@ -392,38 +394,88 @@ test('windows-pair-entry (#3742): "Pair an app…" on a paired install stays on 
   expect(notePhoneOnPairStep({ phonePaired: true, started: true })).toBe(true);
 });
 
-test("Windows shows public visibility and a separate confirmation for changing a random address", () => {
-  const ui = createStepsUI({ S });
-  S.web = { name: "abcdef2345.hostedbyme.app" };
-  expect(stepAnswerOf("address", { S })).toBe("Keep random address");
-  expect(ui.address()).toContain("public certificate logs");
-  expect(ui.address()).toContain("Save for pairing");
-  S.web = { address: "https://abcdef2345.hostedbyme.app", canChange: true };
-  expect(ui.address()).toContain("sign in again");
-  expect(ui.address()).not.toContain('data-web="use"');
-  S.checkedName = "garden";
-  S.webName = "garden";
-  expect(ui.address()).toContain("Change address once");
-  S.web = { address: "https://garden.hostedbyme.app", canChange: false };
-  expect(ui.address()).not.toContain("Check availability");
+const openAddress = (web: object | null, over: object = {}) => {
+  Object.assign(S, {
+    web,
+    webCheck: null,
+    webName: "",
+    webOwn: false,
+    webPassed: [],
+    webPhase: "picking",
+    webRefused: "",
+    webState: "loaded",
+    ...over,
+  });
+  return createStepsUI({ S }).address();
+};
+
+test("Windows shows an address as public and picked once, and says so when it can't be read", () => {
+  const html = openAddress({ name: "abcdef2345.hostedbyme.app" });
+  expect(stepAnswerOf("address", { S })).toBe("Continue");
+  expect(html).toContain("public certificate logs");
+  expect(html).toContain("connecting Claude and ChatGPT again");
+  openAddress(
+    { address: "https://abcdef2345.hostedbyme.app", canChange: true },
+    { webName: "garden", webOwn: true }
+  );
+  expect(stepAnswerOf("address", { S })).toBe("Continue");
+  S.webCheck = { status: "free" };
+  expect(stepAnswerOf("address", { S })).toBe("Use this name");
+  const kept = openAddress({
+    address: "https://garden.hostedbyme.app",
+    expires: "2027-03-01T00:00:00Z",
+  });
+  expect(kept).toContain("Your Life is online");
+  expect(kept).not.toContain("web-name");
+  const failed = openAddress(null, { webState: "failed" });
+  expect(failed).toContain("Life couldn’t read the address.");
+  expect(failed).toContain("data-retry-web");
 });
 
-test("D7 Windows progressSteps tracks deferred sources -> far flow and hides dots on standalone outside pages", () => {
+test("a name on its way sits beside the address that works, and only that one can be copied", () => {
+  const renaming = openAddress({
+    address: "https://abcdef2345.hostedbyme.app",
+    canChange: true,
+    pendingName: "garden",
+  });
+  expect(renaming).toContain("Setting up garden.hostedbyme.app");
+  expect(renaming).toContain(
+    'data-copy-text="https://abcdef2345.hostedbyme.app"'
+  );
+  // A first name on its way: there is no working address to show or copy yet.
+  const first = openAddress({
+    address: null,
+    name: "abcdef2345",
+    pendingName: "garden",
+  });
+  expect(first).toContain("Setting up garden.hostedbyme.app");
+  expect(first).not.toContain("existing address");
+  expect(first).not.toContain("data-copy-text");
+});
+
+test("D7 Windows progressSteps tracks deferred sources -> messaging -> far flow and hides dots on standalone outside pages", () => {
   S.app = { phonePaired: true, started: true };
   S.ints = [{ id: "ai", state: "working" }];
   S.current = "sources";
   S.explicitStep = "sources";
   // With zero enabled sources, far is omitted from progress dots.
-  expect(progressSteps()).toEqual(["sources"]);
-  // Once a source is enabled and no range is saved, progress dots track sources -> far.
+  expect(progressSteps()).toEqual(["sources", "messaging"]);
+  // Once a source is enabled and no range is saved, progress dots track sources -> messaging -> far.
   S.ints = [
     { id: "ai", state: "working" },
     { group: "sources", id: "google", state: "working" },
   ];
-  expect(progressSteps()).toEqual(["sources", "far"]);
+  expect(progressSteps()).toEqual(["sources", "messaging", "far"]);
   S.current = "far";
   S.explicitStep = "far";
-  expect(progressSteps()).toEqual(["sources", "far"]);
+  expect(progressSteps()).toEqual(["sources", "messaging", "far"]);
+  // Messaging has the flow's dots and a Back only when Sources led to it.
+  S.current = "messaging";
+  S.explicitStep = "messaging";
+  S.isAfterSources = true;
+  expect([progressSteps().length, isAlone()]).toEqual([3, false]);
+  S.isAfterSources = false;
+  expect([progressSteps(), isAlone()]).toEqual([[], true]);
   for (const standalone of ["backup", "langs", "address", "agents"]) {
     S.current = standalone;
     S.explicitStep = standalone;
@@ -508,7 +560,7 @@ const isSetupActionsModule = (
   "createSetupActions" in mod &&
   typeof mod.createSetupActions === "function";
 
-test("WP4 R2 Windows readWebStatus clears stale refusal when pending rename resolves and Keep current address renders hidden until typing", async () => {
+test("A rename that lands while the page waits shows its new address", async () => {
   const setupActionsMod: unknown = await import("./setup/setup-actions.js");
   if (!isSetupActionsModule(setupActionsMod)) {
     throw new Error("setup-actions.js did not export createSetupActions");
@@ -519,8 +571,6 @@ test("WP4 R2 Windows readWebStatus clears stale refusal when pending rename reso
     canChange: true,
     pendingName: "fresh-name",
   };
-  S.webMessage = "Temporary refusal";
-  S.webName = "";
   const actions = createSetupActions({
     S,
     codex: { codexLines: () => [] },
@@ -542,15 +592,37 @@ test("WP4 R2 Windows readWebStatus clears stale refusal when pending rename reso
     readState: () => Promise.resolve(),
   });
   await actions.readWebStatus();
-  expect(S.webMessage).toBe("");
   expect(S.web).toHaveProperty("address", "https://fresh-name.hostedbyme.app");
+  expect(createStepsUI({ S }).address()).toContain("Your Life is online");
+});
 
-  S.web = { address: "https://old123.hostedbyme.app", canChange: true };
-  S.webName = "";
-  const html = createStepsUI({
-    LANGS,
+test("A picked name ticks each stage as it passes, and his earlier pick is asked for by its name", async () => {
+  const asked: string[][] = [];
+  const drawn: string[] = [];
+  const { answerAddress } = createAddressActions({
     S,
-    phoneOriginProblem: () => "",
-  }).address();
-  expect(html).toContain('data-web="keep" hidden');
+    command: (args: string[], _: unknown, onLine?: (line: string) => void) => {
+      asked.push(args);
+      if (args[1] === "status") {
+        return Promise.resolve({ code: 0, out: '{"proof":"waiting"}' });
+      }
+      onLine?.('{"stage":"name"}');
+      onLine?.('{"stage":"certificate"}');
+      onLine?.('{"error":"no answer yet"}');
+      return Promise.resolve({ code: 1, out: "" });
+    },
+    draw: () => {
+      drawn.push(createStepsUI({ S }).address());
+    },
+    json: (text: string): unknown => JSON.parse(text),
+    leave: () => undefined,
+  });
+  openAddress({ customPick: "garden", name: "garden.hostedbyme.app" });
+  await answerAddress();
+  expect(asked[0]).toEqual(["web-address", "pick", "garden"]);
+  expect(drawn[0]).toContain("Making it yours");
+  expect(
+    drawn.slice(0, 3).map((html) => html.split('<li class="done">').length - 1)
+  ).toEqual([0, 1, 2]);
+  expect(drawn.at(-1)).toContain("It finishes by itself");
 });

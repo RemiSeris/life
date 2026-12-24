@@ -7,10 +7,14 @@ import { z } from "zod";
 
 import { keptReader } from "../../core/file-read-cache";
 import { parseJsonWith } from "../../core/json";
-import { MACHINE_DIR } from "../../core/platform";
+import { canDeleteOpenFiles, MACHINE_DIR } from "../../core/platform";
 import { SECRETS } from "../../core/secret";
 import type { StoreShape } from "../../core/sqlite";
-import { readOnlyNativeKept } from "../../core/sqlite";
+import {
+  openNativeStore,
+  readOnlyNativeKept,
+  readStoreStamp,
+} from "../../core/sqlite";
 import type { Picture } from "../shared/contract";
 import type { RoomFeatures } from "./matrix-content";
 import { chatTakesOf } from "./matrix-content";
@@ -28,6 +32,9 @@ export const SERVER = "life.local";
 export const OWNER = `@owner:${SERVER}`;
 /** A Matrix user id on the homeserver. */
 export const userOn = (localpart: string) => `@${localpart}:${SERVER}`;
+
+/** A bridge bot's word on a message he sent: taken, failed, or (`delivered_to_users`) on the other person's phone. */
+export const SEND_STATUS = "com.beeper.message_send_status";
 
 /** A YAML file's content, the one reader of bridge and homeserver configs. */
 export const readYaml = (path: string) =>
@@ -223,13 +230,29 @@ export function withHomeserver<T>(
 export const bridgeDbFile = (bridge: string, bridges = BRIDGES) =>
   join(bridges, bridge, `${bridge}.db`);
 
-/** A bridge's own database (`bridgeDbFile`, kept open, `readOnlyNativeKept`) for `read`; none when the bridge isn't on this Mac. */
+/**
+ * A bridge's own database (`bridgeDbFile`) for `read`; none when the bridge isn't here. Kept open (`readOnlyNativeKept`)
+ * only where `canDeleteOpenFiles`: elsewhere every process of Life that ever read it would block the bridge's removal.
+ */
 export function withBridgeDb<T>(
   bridge: string,
   read: (db: Database) => T,
   shape: StoreShape,
-  bridges = BRIDGES
+  bridges = BRIDGES,
+  isKept = canDeleteOpenFiles
 ) {
+  if (!isKept) {
+    const file = bridgeDbFile(bridge, bridges);
+    if (!existsSync(file)) {
+      return undefined;
+    }
+    const opened = openNativeStore(file, `bridge:${bridge}`, shape);
+    try {
+      return read(opened);
+    } finally {
+      opened.close();
+    }
+  }
   const db = readOnlyNativeKept(
     bridgeDbFile(bridge, bridges),
     `bridge:${bridge}`,
@@ -237,6 +260,19 @@ export function withBridgeDb<T>(
   );
   return db ? read(db) : undefined;
 }
+
+/**
+ * A bridge's database as a stamp (`readStoreStamp`), for what is kept until it moves. That keeps the file open, so where
+ * one can't be deleted (`withBridgeDb`) nothing is opened and the stamp moves each second: a chat list asks once per chat.
+ */
+export const bridgeStampOf = (
+  bridge: string,
+  bridges = BRIDGES,
+  isKept = canDeleteOpenFiles
+) =>
+  isKept
+    ? readStoreStamp(bridgeDbFile(bridge, bridges))
+    : String(Math.floor(performance.now() / 1000));
 
 /**
  * The rooms on Life's homeserver (a room's id has no server part since room version 12, so only the homeserver can say
@@ -483,7 +519,7 @@ export interface SyncAnswer {
       string,
       {
         ephemeral?: { events?: { content?: unknown; type: string }[] };
-        timeline?: { events?: unknown[] };
+        timeline?: { events?: { event_id?: string; type?: string }[] };
       }
     >;
   };

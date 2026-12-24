@@ -1,5 +1,5 @@
 // swift-tools-version: 6.2
-// Life.app: the menu-bar app that runs Life's helper (updated by Sparkle), its rules in LifeAppCore, and life-eventkit,
+// Life.app: the app that runs Life's helper (updated by Sparkle), its rules in LifeAppCore, and life-eventkit,
 // the permissions helper an access card checks and asks through, and the Past calendar on an Apple calendar through
 // EventKit (`scripts/packaging/app.ts` assembles the bundle).
 import PackageDescription
@@ -16,8 +16,10 @@ let package = Package(
     products: [
         .executable(name: "LifeRecovery", targets: ["LifeRecovery"]),
         .executable(name: "LifeApp", targets: ["LifeApp"]),
+        .executable(name: "life-listen", targets: ["LifeListen"]),
         .executable(name: "life-eventkit", targets: ["LifeEventKit"]),
         .executable(name: "life-unlock", targets: ["LifeUnlock"]),
+        .executable(name: "life-screen", targets: ["LifeScreen"]),
     ],
     dependencies: [.package(path: "../ios/LifeWire")],
     targets: [
@@ -55,12 +57,26 @@ let package = Package(
             swiftSettings: kSettings),
         // A one-shot command on the main actor; EventKit's and the access prompts' async APIs are awaited in turn.
         .executableTarget(name: "LifeEventKit", path: "Sources/LifeEventKit", swiftSettings: kSettings),
+        // The owner's calls on this computer, for memory: run by Life's server once he turns listening on, and its rules.
+        .target(name: "ListenRules", path: "Sources/ListenRules", swiftSettings: kSettings),
+        .executableTarget(
+            name: "LifeListen", dependencies: ["ListenRules"], path: "Sources/LifeListen", swiftSettings: kSettings),
+        .testTarget(
+            name: "ListenRulesTests", dependencies: ["ListenRules"], path: "Tests/ListenRulesTests",
+            swiftSettings: kSettings),
         // The root helper for unlocking his Mac from his phone (copied root-owned by his admin prompt), and its rules.
         .target(name: "UnlockRules", path: "Sources/UnlockRules", swiftSettings: kSettings),
         .executableTarget(
             name: "LifeUnlock", dependencies: ["UnlockRules"], path: "Sources/LifeUnlock", swiftSettings: kSettings),
         .testTarget(
             name: "UnlockRulesTests", dependencies: ["UnlockRules"], path: "Tests/UnlockRulesTests",
+            swiftSettings: kSettings),
+        // His computer's screen and his hands on it, for his phone: run by Life's server while he watches, and its rules.
+        .target(name: "ScreenRules", path: "Sources/ScreenRules", swiftSettings: kSettings),
+        .executableTarget(
+            name: "LifeScreen", dependencies: ["ScreenRules"], path: "Sources/LifeScreen", swiftSettings: kSettings),
+        .testTarget(
+            name: "ScreenRulesTests", dependencies: ["ScreenRules"], path: "Tests/ScreenRulesTests",
             swiftSettings: kSettings),
     ]
 )

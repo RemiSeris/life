@@ -65,6 +65,34 @@ private func need(_ json: String) throws -> RequestForOwner.Need {
     #expect(rows == [NeedRow(glyph: .note, text: "Hand over 500 THB")])
 }
 
+private func call(_ number: String, line: String = "Call Kit Rowan, +33 1 99 00 12 34") throws -> RequestForOwner.Need {
+    let fields = [
+        "kind": "call", "line": line, "name": "Kit Rowan", "number": number, "role": "Notary",
+        "source": "Kit’s mail of 20 Nov", "url": "https://evil.example.test",
+    ]
+    return try JSONDecoder().decode(RequestForOwner.Need.self, from: JSONEncoder().encode(fields))
+}
+
+@Test func aCallDialsTheNumberItShows() throws {
+    let shown = try #require(try call("+33199001234").call)
+    #expect(shown.url.absoluteString == "tel:+33199001234")
+    #expect(shown.number == "+33 1 99 00 12 34")
+    #expect([shown.name, shown.role, shown.source] == ["Kit Rowan", "Notary", "Kit’s mail of 20 Nov"])
+    // Life's grouping of another number is never shown over the one dialled.
+    #expect(try call("+33199001235").call?.number == "+33199001235")
+}
+
+@Test(arguments: [
+    "0199001234", "33199001234", "+0199001234", "112", "+112", "15", "3639", "*21#", "+33199001234#", "+33*199001234",
+    "+33199001234,12", "+33199001234;ext=2", "+33 1 99 00 12 34", "+33199001234\n", "+1800FLOWERS",
+    "tel:+33199001234", "+1234567890123456", "+٣٣١٩٩٠٠١٢٣٤",
+])
+func aCallThisPhoneWontDialIsItsLineAlone(number: String) throws {
+    let refused = try call(number)
+    #expect(refused.call == nil)
+    #expect(refused.rows == [NeedRow(glyph: .note, text: "Call Kit Rowan, +33 1 99 00 12 34")])
+}
+
 @Test func aFieldInAShapeThisBuildDoesNotKnowFallsBackToTheLine() throws {
     let rows = try need(#"{"kind":"amount","line":"4,500 THB","value":"lots"}"#).rows
     #expect(rows == [NeedRow(glyph: .note, text: "4,500 THB")])
@@ -125,7 +153,7 @@ private func need(_ json: String) throws -> RequestForOwner.Need {
     #expect(
         result.changed?.askAgainLine(locale: Locale(identifier: "en_GB"), timeZone: .gmt)
             == "Life asks again Tue 24 Nov.")
-    // Held in the Inbox, its card gone, the toast says the same — never "Snoozed".
+    // Held, its card gone, the toast says the same — never "Snoozed".
     let held = ActionState<ActionProof>.succeeded(.answered(result), steps: [])
     let said = try #require(held.heldAnswerWords(as: "Not yet"))
     #expect(said.words == result.changed?.askAgainLine() && said.isDone)
@@ -206,7 +234,7 @@ func aLinkIsAKindOnlyByItsOwnHost(link: String, entry: String, expected: Bool) t
         let party = #"{"ref":"person:paul","name":"Paul Garnier","kind":"person","line":null,"picture":null}"#
         let need = #"{"kind":"account","line":"x","number":"FR76 3000","holder":"\#(holder)"}"#
         let json = """
-            {"ref":"c1","cardVersion":"0000000000000000","group":"agent question","title":"t","question":"q","asker":"Codex","openingPart":"now",
+            {"ref":"c1","cardVersion":"0000000000000000","group":"agent question","title":"t","question":"q","asker":"Codex",
              "options":[],"clips":[],"likelyPeople":[\(party)],"links":[],"needs":[\(need)],
              "deadline":"2026-11-19T18:00:00Z"}
             """

@@ -1,0 +1,814 @@
+import { existsSync } from "node:fs";
+import { setImmediate } from "node:timers/promises";
+
+import { readAgentServiceStore } from "../../agent-service-reads/agent-service-read";
+import { agentWorkSince } from "../../agent-service-reads/agent-service-turn-reads";
+import { cached } from "../../core/cached";
+import { clock, daysBefore, HOUR, MIN } from "../../core/clock";
+import { readJson, readJsonIfThere } from "../../core/files";
+import {
+  readAccountsShortOfGrant,
+  readGoogleAccounts,
+  readGoogleConsentRevision,
+  wasLastAccountsReadFailed,
+} from "../../core/gog";
+import { holder } from "../../core/lock";
+import { log } from "../../core/log";
+import { errorOf } from "../../core/log-line";
+import { isOn } from "../../core/outputs";
+import { AGENT_SERVICE_PARKED } from "../../core/paths";
+import { systemZone } from "../../core/platform";
+import { isBackupOn, settings } from "../../core/settings";
+import { hiddenSourcesNow } from "../../memory/corrections/hidden-sources";
+import {
+  readLatestMatterChanges,
+  readMatterTitles,
+} from "../../memory/matters/matter-titles";
+import { readPeople } from "../../memory/people/read-people";
+import { readMemoryHoldings } from "../../memory/reads/memory-holdings";
+import type { JobState } from "../../memory/runs/schedule";
+import { nextNight, readState, scheduleAt } from "../../memory/runs/schedule";
+import { INDEX } from "../../memory/store/memory-paths";
+import {
+  dayNow,
+  dayRanges,
+  dayStart,
+  zoneNow,
+} from "../../memory/time/zone-store";
+import { appHere, listening, SOURCES } from "../../memory/units/sources";
+import { providerOf, readEngine } from "../../models/llm";
+import { archiveDb } from "../../sources/archive/archived";
+import type { Descriptor, Holding } from "../../sources/shared/contract";
+import { readCaughtUpStore, storeFiles } from "../../voice-server/voice-store";
+import { conversationsHeldIn } from "../../voice-server/voice-turns";
+import type { Overview } from "../../wire/overview";
+import { isReadByOldLink, latestBridgeChecks } from "../bridges/bridge-check";
+import { connectorOrigin } from "../connector/connector-http";
+import { readConnectedApps, readPairedApps } from "../connector/oauth-store";
+import { readBackup } from "../health/backup-status";
+import { HALF_STARTED, hasGatewayStartFailed } from "../health/gateway-start";
+import { isWatcherPolling, readWatcherHealth } from "../health/watcher-health";
+import {
+  holdingCacheOf,
+  integrationsNow,
+  readEngineCheckFor,
+} from "../integrations/integrations";
+import {
+  ASSISTANTS,
+  assistantImportNow,
+} from "../integrations/unfinished-imports";
+import { readWaitingCount } from "../open-requests/open-requests";
+import { hostPlatform } from "../platform/host-platform";
+import { isHeldByLife } from "../platform/never-sleep";
+import { readAIAccountsOverview } from "../settings/ai-accounts-overview";
+import { factWithin, WAIT_MS } from "./fact-within";
+import { readItemsIn } from "./host-activity";
+import { readPhoneStatuses, watcherStateOf } from "./life";
+import type { AgentsRead, MemoryRead } from "./life-nodes";
+import {
+  agentsNodeOf,
+  aiNodeOf,
+  backupNodeOf,
+  isNewMemory,
+  memoryNodeOf,
+  phoneNodeOf,
+} from "./life-nodes";
+import type { ControlsRead } from "./overview-controls";
+import {
+  aiControlsOf,
+  appControlsOf,
+  backupControlsOf,
+  catalogNow,
+  computerControlsOf,
+  drawn,
+  readReadyEngines,
+  sourceControlOf,
+} from "./overview-controls";
+import { headlineOf } from "./overview-headline";
+import {
+  durationWordsOf,
+  nodeOnThisComputer,
+  overviewNodeOf,
+} from "./overview-words";
+import type { OverviewHost } from "./source-nodes";
+import { sourceNodesOf } from "./source-nodes";
+import { readPaidThisMonth } from "./spending-read";
+
+// `GET /status/overview`: every fact Life's window shows, each from its own read (the plan's fact table,
+// `plan/2026-12-22-computer-overview.md`), each bounded by `factWithin`. Nothing is decided here: the nodes are.
+
+/** How many of the latest changes and pieces of work a panel lists. */
+const RECENT = 4;
+/** How far back agents' work is listed. */
+const WORK_DAYS = 7;
+
+/** Milliseconds covered by spans that may overlap (an app and the site in it), each group on its own. */
+export function coveredMsOf(
+  spans: readonly {
+    at: string;
+    of?: string | undefined;
+    until?: string | undefined;
+  }[]
+) {
+  let ms = 0;
+  for (const group of Map.groupBy(spans, (s) => s.of).values()) {
+    let end = Number.NEGATIVE_INFINITY;
+    for (const [from, to] of group
+      .flatMap((s): [number, number][] =>
+        s.until === undefined ? [] : [[Date.parse(s.at), Date.parse(s.until)]]
+      )
+      .toSorted((a, b) => a[0] - b[0])) {
+      ms += Math.max(0, to - Math.max(from, end));
+      end = Math.max(end, to);
+    }
+  }
+  return ms;
+}
+
+/** What came in today by source, and the time spoken and on a screen. */
+async function readToday() {
+  const today = dayNow();
+  const { failed, items } = await readItemsIn(dayRanges(today, today));
+  const bySource = new Map(
+    [...Map.groupBy(items, (i) => i.source)].map(([source, list]) => [
+      source,
+      {
+        count: list.length,
+        latest: list.reduce(
+          (a, i) => (Date.parse(i.at) > Date.parse(a) ? i.at : a),
+          list[0]?.at ?? ""
+        ),
+      },
+    ])
+  );
+  const timeOf = (source: string) => {
+    const mine = items.filter((i) => i.source === source);
+    return {
+      groups: new Set(mine.map((i) => i.of)).size,
+      ms: coveredMsOf(mine),
+    };
+  };
+  return {
+    bySource,
+    screen: failed.includes("screen") ? undefined : timeOf("screen"),
+    speech: failed.includes("voice") ? undefined : timeOf("voice"),
+    unreadable: failed,
+  };
+}
+
+/** An empty answer of a count is asked again after this: the integrations keep a failed one as empty. */
+const RECOUNT_MS = 10_000;
+
+/** What Life saved of each source, on or off, and the sources that couldn't be counted: in neither, nothing is saved. */
+async function readHoldings() {
+  const held = new Map<string, Holding>();
+  const uncounted: string[] = [];
+  const memory = await cached(
+    "holding:memory",
+    60 * MIN,
+    readMemoryHoldings,
+    undefined,
+    RECOUNT_MS
+  ).catch((error: unknown) => {
+    // Its own sources go uncounted; every archive is still counted.
+    log("source.read", {
+      ...errorOf(error),
+      ok: false,
+      source: "memory",
+      what: "overview: saved",
+    });
+    return null;
+  });
+  // A new Life has no index yet, and holds nothing.
+  const isMemoryUncounted = memory === null && existsSync(INDEX);
+  for (const d of SOURCES.filter((s) => s.integration !== undefined)) {
+    // Each count holds the process: one at a time, the phone's requests let in between.
+    await setImmediate();
+    // An archive never made holds nothing.
+    if (d.store !== undefined && !existsSync(archiveDb(d.name))) {
+      continue;
+    }
+    const own = await readOwnHolding(d).catch((error: unknown) => {
+      log("source.read", {
+        ...errorOf(error),
+        ok: false,
+        source: d.name,
+        what: "overview: saved",
+      });
+      return null;
+    });
+    const known =
+      own ?? (d.store === undefined ? memory?.get(d.name) : undefined);
+    if (known !== undefined) {
+      held.set(d.name, known);
+    } else if (
+      d.store !== undefined ||
+      (own === null && d.kind === "voice") ||
+      isMemoryUncounted
+    ) {
+      // One read in place (iMessage, Photos) can't be counted before its permission: what memory holds of it is the answer.
+      uncounted.push(d.name);
+    }
+  }
+  return { held, uncounted };
+}
+
+/** The source's own count, under the same key the integrations keep it; the pendant's is its live conversations. */
+async function readOwnHolding(
+  d: (typeof SOURCES)[number]
+): Promise<Holding | undefined> {
+  if (d.kind === "voice") {
+    return existsSync(storeFiles().file)
+      ? {
+          ...readCaughtUpStore(conversationsHeldIn),
+          noun: "conversations",
+        }
+      : undefined;
+  }
+  if (d.holding === undefined) {
+    return undefined;
+  }
+  const { key, ms } = holdingCacheOf(d);
+  return await cached(
+    key,
+    ms,
+    () => d.holding?.() ?? undefined,
+    undefined,
+    RECOUNT_MS
+  );
+}
+
+/** His Google accounts, unless the read failed: its empty answer is then no fact. */
+async function readGoogle() {
+  const accounts = await readGoogleAccounts();
+  if (wasLastAccountsReadFailed()) {
+    throw new Error("the Google accounts can't be read");
+  }
+  return {
+    accounts: accounts.map(({ address, isUnchecked, valid }) => ({
+      address,
+      valid,
+      ...(isUnchecked === true ? { isUnchecked } : {}),
+    })),
+    short: await readAccountsShortOfGrant(
+      accounts,
+      readGoogleConsentRevision()
+    ),
+  };
+}
+
+/** Each network's connection from its check: the ones down, and the ones not checked yet. */
+export const connectionsOf = (
+  checks: Awaited<ReturnType<typeof latestBridgeChecks>>,
+  sources: readonly Descriptor[] = SOURCES
+) => ({
+  checking: sources.flatMap((s) =>
+    s.bridge?.hasOwnArchive === true &&
+    // Without a check there, Windows holds an import alone: nothing is being checked.
+    s.linked === undefined &&
+    !checks.has(s.bridge.name)
+      ? [s.name as string]
+      : []
+  ),
+  down: [...checks].flatMap(([name, c]) =>
+    c.ok || c.needsKeys === true ? [] : [name]
+  ),
+  linked: sources
+    .filter((s) => isReadByOldLink(s, checks.get(s.name)))
+    .map((s) => s.name as string),
+});
+
+/** The nightly review as it stands, from its own small state file: a failure counts until a later one succeeds. */
+function nightsOf(
+  night: JobState | undefined,
+  tick: ReturnType<typeof scheduleAt>
+): NonNullable<MemoryRead["nights"]> {
+  return {
+    failedAt:
+      night?.status === "failed" ? (night.failedAt ?? night.lastAt) : null,
+    nextAt: nextNight(tick, night).earliest,
+    okAt: night?.okAt ?? null,
+  };
+}
+
+/** Absent when its file is there and can't be read: that is no Life that never reviewed a day. */
+function readNights(tick: ReturnType<typeof scheduleAt>) {
+  try {
+    return nightsOf(readState(tick, "nightly", readJsonIfThere), tick);
+  } catch (error) {
+    log("source.read", {
+      ...errorOf(error),
+      ok: false,
+      what: "overview: nightly review",
+    });
+    return undefined;
+  }
+}
+
+/** Whether Life's own jobs run, each from its own state: never the week of log `lifeStatus` reads. */
+async function readJobs() {
+  const now = clock();
+  const tick = scheduleAt(now);
+  const health = readWatcherHealth();
+  return {
+    // Its last read of the voice server worked: a stopped one breaks the open poll at once.
+    isVoiceRead:
+      health?.consecutiveErrors === 0 &&
+      isWatcherPolling(health, now.getTime()),
+    nights: readNights(tick),
+    phones: await readPhoneStatuses(),
+    watcher: watcherOf(
+      watcherStateOf(health, listening(), now.getTime()).state,
+      holder("watch") !== null
+    ),
+  };
+}
+
+/** With the pendant off its health is judged by nothing it writes: then only whether it runs. */
+export const watcherOf = (
+  state: unknown,
+  isRunning: boolean
+): MemoryRead["watcher"] =>
+  state === "ok" || (state === "off" && isRunning)
+    ? state
+    : state === "off" || state === "not-polling"
+      ? "stopped"
+      : "unknown";
+
+/** Whether the agents' helper is not running, or parked on a store it can't open (`agent-service-status.ts`). */
+function isAgentServiceStopped() {
+  const helper = holder("agent-service");
+  const parked = readJson<{ at: string }>(AGENT_SERVICE_PARKED);
+  return (
+    !helper ||
+    (parked !== undefined && Date.parse(parked.at) >= helper.since.getTime())
+  );
+}
+
+async function readAgentWork(): Promise<AgentsRead["work"]> {
+  const today = dayStart(dayNow()).getTime();
+  const read = readAgentServiceStore(
+    (db) =>
+      agentWorkSince(
+        db,
+        dayStart(daysBefore(dayNow(), WORK_DAYS)).toISOString()
+      ),
+    { ended: [], working: 0 }
+  );
+  if (read.state === "off") {
+    return { state: "off" };
+  }
+  if (isAgentServiceStopped()) {
+    return { state: "stopped" };
+  }
+  if (read.state === "unreadable") {
+    throw new Error(`the agents' store: ${read.why}`);
+  }
+  const { ended, working } = read.value;
+  // Newest first, so a matter's first turn here is its latest.
+  const latest = [
+    ...new Map(
+      ended
+        .toReversed()
+        .flatMap((turn) =>
+          turn.matter_id === null ? [] : [[turn.matter_id, turn] as const]
+        )
+    ),
+  ]
+    .map(([matter, turn]) => ({ matter, turn }))
+    .toSorted(
+      (a, b) => Date.parse(b.turn.ended_at) - Date.parse(a.turn.ended_at)
+    );
+  // Some may be hidden or deleted: enough are named to fill the list all the same.
+  const candidates = latest.slice(0, RECENT * 4);
+  const titles = await readMatterTitles(
+    candidates.map((c) => c.matter),
+    await readPeople()
+  );
+  return {
+    ended: candidates
+      .flatMap(({ matter, turn }) => {
+        const title = titles.get(matter);
+        return title === undefined
+          ? []
+          : [
+              {
+                at: turn.ended_at,
+                id: `turn_${turn.id}`,
+                isFailure: turn.outcome === "failed",
+                title,
+              },
+            ];
+      })
+      .slice(0, RECENT),
+    state: "on",
+    today: ended.filter((t) => Date.parse(t.ended_at) >= today).length,
+    working,
+  };
+}
+
+/** The web address and when its certificate ends (`webAddressStatus`, which lives with the gateway). */
+export type ReadWebAddress = () => {
+  address: string | null;
+  expires: string | null;
+};
+
+const isLoopback = (origin: string) =>
+  new URL(origin).hostname === "127.0.0.1" ||
+  new URL(origin).hostname === "localhost";
+
+/** Whether his apps reach this computer from outside: proven only by Life's own address with a live certificate. */
+export function remoteOf(
+  origin: string | undefined,
+  { address, expires }: ReturnType<ReadWebAddress>,
+  now: Date
+): "none" | "on" | "stopped" | undefined {
+  if (origin === undefined || isLoopback(origin)) {
+    return "none";
+  }
+  if (origin !== address || expires === null) {
+    return undefined;
+  }
+  return Date.parse(expires) > now.getTime() ? "on" : "stopped";
+}
+
+/** Every read behind the overview, in one place so a test can fail or hang any of them. */
+export const OVERVIEW_READS = {
+  accounts: () => readAIAccountsOverview(),
+  backup: () => ({
+    ...readBackup(readJsonIfThere),
+    isOn: isOn("backup") && settings().backup !== undefined,
+  }),
+  bridges: async () => connectionsOf(await latestBridgeChecks()),
+  changes: async () =>
+    await readLatestMatterChanges(RECENT, await readPeople()),
+  /** Asked only while something he turned on needs it. */
+  screenAccess: async () =>
+    settings().host?.screenOnPhone === true ||
+    settings().voice?.listensToCalls === true ||
+    settings().screen?.remembersWords === true
+      ? (await hostPlatform.screenAccess.read()).screen_recording === "done"
+      : true,
+  engines: readReadyEngines,
+  /** Whose hold it is, read with whether there is one: apart, a hold just lifted would be blamed on another app. */
+  power: async () => {
+    const isLifes = isHeldByLife();
+    return { ...(await hostPlatform.power.read()), isHeldByLife: isLifes };
+  },
+  credits: async () => {
+    const engine = readEngine();
+    return engine === "openrouter"
+      ? ((await readEngineCheckFor(engine)).credits ?? undefined)
+      : undefined;
+  },
+  google: readGoogle,
+  holdings: readHoldings,
+  imports: () =>
+    new Map(
+      ASSISTANTS.flatMap((a) => {
+        const now = assistantImportNow(a);
+        return now === null ? [] : [[a, now] as const];
+      })
+    ),
+  integrations: () => integrationsNow(),
+  jobs: readJobs,
+  origin: () => ({ at: connectorOrigin() }),
+  paired: () => ({
+    apps: readConnectedApps(),
+    hasPhone: readPairedApps().some((a) => a.isPhone),
+  }),
+  people: async () => (await readPeople()).truth.people.length,
+  spending: () => readPaidThisMonth(),
+  today: readToday,
+  // The number on his phone's badge.
+  waiting: readWaitingCount,
+  work: readAgentWork,
+};
+type Read<T> = () => Promise<T | undefined> | T | undefined;
+export type OverviewReads = {
+  [K in keyof typeof OVERVIEW_READS]: Read<
+    Awaited<ReturnType<(typeof OVERVIEW_READS)[K]>>
+  >;
+};
+
+const S = 1000;
+/** How many waits a look at what is connected may take before the answer goes out without it: 15 s. */
+const LOOK_WAITS = 6;
+
+/**
+ * The whole answer, read anew at each ask, its facts kept between two. A read that fails or is slow is its own fact's
+ * loss alone. `own`: a test's reads in place of these.
+ *
+ * Null while what is connected is still being read and nothing recent is known of it. That one read
+ * waits for the slowest part (the voice server, the to-do list): "not checked" on every source would not be true yet.
+ */
+export function createOverview(
+  readWebAddress: ReadWebAddress,
+  own: Partial<OverviewReads> = {},
+  {
+    host = hostPlatform,
+    sources: registered = SOURCES,
+    waitMs,
+  }: {
+    host?: OverviewHost;
+    sources?: readonly Descriptor[];
+    waitMs?: number;
+  } = {}
+): () => Promise<Overview | null> {
+  const reads: OverviewReads = { ...OVERVIEW_READS, ...own };
+  const kept = (everyMs: number, staleMs?: number) => ({
+    everyMs,
+    ...(staleMs !== undefined && { staleMs }),
+    ...(waitMs !== undefined && { waitMs }),
+  });
+  const wait = waitMs ?? WAIT_MS;
+  /** When the look at what is connected that still runs began. */
+  let lookingSince: number | undefined;
+  const facts = {
+    accounts: factWithin("accounts", reads.accounts, kept(30 * S)),
+    backup: factWithin("backup", reads.backup, kept(5 * S)),
+    bridges: factWithin("bridges", reads.bridges, kept(5 * S)),
+    changes: factWithin("changes", reads.changes, kept(30 * S)),
+    credits: factWithin("credits", reads.credits, kept(MIN)),
+    engines: factWithin("engines", reads.engines, kept(5 * MIN)),
+    google: factWithin("google", reads.google, kept(30 * S)),
+    holdings: factWithin("holdings", reads.holdings, kept(5 * MIN, 24 * HOUR)),
+    imports: factWithin("imports", reads.imports, kept(5 * S)),
+    // Every source's state is this one read: cut short, a busy computer shows them all as not checked.
+    integrations: factWithin(
+      "integrations",
+      async () => {
+        const since = performance.now();
+        lookingSince = since;
+        try {
+          return await reads.integrations();
+        } finally {
+          // One replaced because it hung never ends the newer one's.
+          if (lookingSince === since) {
+            lookingSince = undefined;
+          }
+        }
+      },
+      { ...kept(5 * S), waitMs: 2 * wait }
+    ),
+    jobs: factWithin("jobs", reads.jobs, kept(5 * S)),
+    origin: factWithin("origin", reads.origin, kept(5 * S)),
+    // Read at each ask: an app just disconnected is gone from the very next answer.
+    paired: factWithin("paired", reads.paired, kept(0)),
+    people: factWithin("people", reads.people, kept(5 * MIN)),
+    power: factWithin("power", reads.power, kept(15 * S)),
+    // Read at each ask: a control just turned on says at once that macOS still has to allow it.
+    screenAccess: factWithin("screen access", reads.screenAccess, kept(0)),
+    spending: factWithin("spending", reads.spending, kept(MIN, 10 * MIN)),
+    today: factWithin("today", reads.today, kept(30 * S)),
+    waiting: factWithin("waiting", reads.waiting, kept(15 * S)),
+    work: factWithin("work", reads.work, kept(15 * S)),
+    web: factWithin("web address", readWebAddress, kept(5 * S)),
+  };
+  return async () => {
+    const [
+      accounts,
+      backup,
+      bridges,
+      changes,
+      creditUsd,
+      engines,
+      google,
+      holdings,
+      imports,
+      integrations,
+      jobs,
+      origin,
+      paired,
+      people,
+      power,
+      isScreenAllowed,
+      spending,
+      today,
+      work,
+      web,
+    ] = await Promise.all([
+      facts.accounts(),
+      facts.backup(),
+      facts.bridges(),
+      facts.changes(),
+      facts.credits(),
+      facts.engines(),
+      facts.google(),
+      facts.holdings(),
+      facts.imports(),
+      facts.integrations(),
+      facts.jobs(),
+      facts.origin(),
+      facts.paired(),
+      facts.people(),
+      facts.power(),
+      facts.screenAccess(),
+      facts.spending(),
+      facts.today(),
+      facts.work(),
+      facts.web(),
+    ]);
+    // One that hangs is said in the end: past this, the answer goes out without it.
+    if (
+      integrations === undefined &&
+      lookingSince !== undefined &&
+      performance.now() - lookingSince < LOOK_WAITS * wait
+    ) {
+      return null;
+    }
+    // Last and alone: its first read holds the process for seconds, and would cost every other fact its time.
+    const waiting = await facts.waiting();
+    const now = clock();
+    const engine = readEngine();
+    const { integration, label } = providerOf(engine);
+    const memoryRead: MemoryRead = {
+      ...(changes && { changes }),
+      now,
+      ...(people !== undefined && { people }),
+      ...(jobs?.nights && { nights: jobs.nights }),
+      ...(jobs?.watcher && { watcher: jobs.watcher }),
+    };
+    const isNew = isNewMemory(memoryRead);
+    // As saved now, never as a kept fact had it: a press shows in the very next answer.
+    const saved = settings();
+    const version = process.env.LIFE_VERSION;
+    const phones = jobs?.phones;
+    const remote = origin && web && remoteOf(origin.at, web, now);
+    const ai = integrations?.find((i) => i.id === "ai");
+    const agentAI =
+      accounts?.agents.hasNoAccount === true
+        ? undefined
+        : accounts?.agents.effective;
+    const sources = sourceNodesOf(
+      {
+        bridges: bridges ?? { checking: [], down: [], linked: [] },
+        engine: { id: engine, label },
+        ...(google && { google }),
+        hidden: hiddenSourcesNow(),
+        ...(holdings && {
+          holdings: holdings.held,
+          uncounted: holdings.uncounted,
+        }),
+        ...(imports && { imports }),
+        ...(integrations && { integrations }),
+        isVoiceRead: jobs?.isVoiceRead === true,
+        host,
+        now,
+        ...(today?.screen && {
+          screen: { devices: today.screen.groups, ms: today.screen.ms },
+        }),
+        ...(today?.speech && {
+          speech: { conversations: today.speech.groups, ms: today.speech.ms },
+        }),
+        ...(today && { today }),
+        transcriber: settings().voice?.transcriber ?? "local",
+      },
+      new Set(
+        registered
+          .filter(
+            (s) =>
+              s.integration !== undefined && s.retired !== true && appHere(s)
+          )
+          .map((s) => s.name as string)
+      )
+    );
+    const life = [
+      memoryNodeOf(memoryRead),
+      agentsNodeOf({
+        ...(agentAI !== undefined && work?.state === "on" && { agentAI }),
+        now,
+        ...(waiting !== undefined && { waiting }),
+        ...(work && { work }),
+      }),
+      phoneNodeOf({
+        ...(paired && {
+          isPaired: paired.hasPhone,
+        }),
+        ...(Array.isArray(phones) && {
+          heardAt: phones[0]?.observedAt ?? null,
+        }),
+        now,
+        ...(remote && { remote }),
+      }),
+      aiNodeOf({
+        ...(accounts && { accounts }),
+        ...(creditUsd !== undefined && { creditUsd }),
+        engine: { label, privacy: integration.privacy },
+        ...(ai && {
+          integration: {
+            isOffline: ai.state === "broken",
+            isWaiting: ai.state === "waiting_on_user",
+            isWaitingOnCredit: ai.requirements.every(
+              (q) =>
+                q.done ||
+                q.kind === "credits" ||
+                (q.kind === "key" && q.optional === true)
+            ),
+            // Broken with its own key not done: refused, never an outage.
+            ...(ai.state === "broken" &&
+              ai.requirements.some(
+                (q) => q.kind === "key" && q.optional !== true && !q.done
+              ) && { keyRefusedWhy: ai.why }),
+          },
+        }),
+        isNew,
+        now,
+        ...(spending && { spending }),
+        zone: zoneNow() ?? systemZone() ?? "UTC",
+      }),
+      backupNodeOf({
+        ...(backup && { backup }),
+        isPaused: saved.backup !== undefined && !isBackupOn(saved),
+        now,
+      }),
+    ];
+    const controls: ControlsRead = {
+      ...(paired && { apps: paired.apps }),
+      ...catalogNow(),
+      ...(engines && { engines }),
+      host,
+      ...(isScreenAllowed !== undefined && { isScreenAllowed }),
+      ...(power && { power }),
+      settings: saved,
+    };
+    const lifeControls: Record<string, ReturnType<typeof aiControlsOf>> = {
+      ai: isNew ? [] : aiControlsOf(controls),
+      backup: backupControlsOf(controls),
+      "phone-app": appControlsOf(controls),
+    };
+    const nodes = {
+      computer: nodeOnThisComputer(
+        overviewNodeOf({
+          about: "Where Life runs and keeps everything.",
+          controls: drawn(computerControlsOf(controls), host.computerWord),
+          facts:
+            version === undefined ? [] : [{ label: "Version", value: version }],
+          group: 0,
+          health: hasGatewayStartFailed() ? "broken" : "ok",
+          icon: "computer",
+          id: "computer",
+          line: hasGatewayStartFailed() ? HALF_STARTED : "",
+          name: host.computerWord === "Mac" ? "This Mac" : "This PC",
+          status: hasGatewayStartFailed()
+            ? "Life didn't fully start"
+            : "Life is running",
+        }),
+        host.computerWord
+      ),
+      life: life.map((n) => ({
+        ...nodeOnThisComputer(n, host.computerWord),
+        controls: drawn(lifeControls[n.id] ?? [], host.computerWord),
+      })),
+      sources: sources.map((n) => {
+        // One never connected has its own button and nothing to hide yet.
+        const isKnown =
+          saved.sources.some((s) => s === n.id) ||
+          (holdings?.held.get(n.id)?.count ?? 0) > 0;
+        const node = nodeOnThisComputer(n, host.computerWord);
+        return isKnown && integrations !== undefined
+          ? {
+              ...node,
+              // The control turns it on: one way to do it.
+              action: node.action?.does.kind === "turn_on" ? null : node.action,
+              controls: drawn(
+                [sourceControlOf(controls, n)],
+                host.computerWord
+              ),
+            }
+          : node;
+      }),
+    };
+    const sumOf = (ids: (id: string, group: number) => boolean) => {
+      const mine = nodes.sources.filter((n) => ids(n.id, n.group));
+      return today === undefined ||
+        mine.some((n) => today.unreadable.includes(n.id))
+        ? undefined
+        : mine.reduce((n, s) => n + s.arrived, 0);
+    };
+    const messages = sumOf((_, group) => group === 0);
+    const emails = sumOf((id) => id === "gmail" || id === "mail");
+    const isListening = nodes.sources.some(
+      (n) => n.id === "voice" && n.health === "ok"
+    );
+    return {
+      ...headlineOf({
+        ...nodes,
+        isNew,
+        isWatcherStopped: memoryRead.watcher === "stopped",
+        today: {
+          ...(emails !== undefined && { emails }),
+          ...(messages !== undefined && { messages }),
+          ...(today?.speech && {
+            speech:
+              isListening && today.speech.ms > 0
+                ? durationWordsOf(today.speech.ms)
+                : "",
+          }),
+        },
+      }),
+      ...nodes,
+      observedAt: now.toISOString(),
+    };
+  };
+}

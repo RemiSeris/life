@@ -1,5 +1,5 @@
 import { mayHaveGone, refusalKindOf, refusalWordsOf } from "../../core/refused";
-import type { ChatTakes, Outgoing } from "./contract";
+import type { ChatTakes, Outgoing } from "./chat-contract";
 
 // What a chat takes besides text (files, mentions, a reaction, a reply), as its send path knows it: a bridge's room
 // features (`chatTakesOf`, matrix-content.ts), else the app's own limits. One rule refuses a draft by it
@@ -33,7 +33,7 @@ export function takesProblemOf(d: Outgoing, t: ChatTakes) {
 
 /** What a chat takes, in words for the agent drafting into it (`read_chat_history` with its chat). */
 export const takesWordsOf = (t: ChatTakes) =>
-  `a draft into this chat takes text${t.file ? ", files" : ""}${t.reply ? ", a reply (`onMessage`)" : ""}${t.reaction ? `, a reaction (an emoji on \`onMessage\`${Array.isArray(t.reaction) ? `: only ${t.reaction.join(" ")}` : ""})` : ""}${t.mentions ? ", mentions" : ""}; nothing else`;
+  `a draft into this chat takes text${t.file ? ", files" : ""}${t.reply ? ", a reply (`onMessage`)" : ""}${t.reaction ? `, a reaction (an emoji on \`onMessage\`${Array.isArray(t.reaction) ? `: only ${t.reaction.join(" ")}` : ""})` : ""}${t.mentions ? ", mentions" : ""}${t.edit !== false ? `, an edit of his text (replacesMessage, phone approval required${t.edit.maxAgeS !== undefined ? `, within ${windowDurationOf(t.edit.maxAgeS)}` : ""}${t.edit.maxCount !== undefined ? `, at most ${t.edit.maxCount} edits` : ""})` : ""}; nothing else`;
 
 /** A window in seconds as he reads it: "15 minutes", "48 hours", "2 days". */
 function windowDurationOf(seconds: number) {

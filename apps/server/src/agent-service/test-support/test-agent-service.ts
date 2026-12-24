@@ -15,9 +15,8 @@ import {
 import { clock, DAY, HOUR, iso } from "../../core/clock";
 import type { ListenedSource } from "../../events/events";
 import type { TurnRules } from "../../host/http/tools/shared-write";
-import { ENDS_WORK } from "../../host/http/tools/shared-write";
 import { OWNER } from "../../memory/identity/read-truth";
-import { answerSubmittedRequest } from "../../memory/owner-requests/answer-submitted-request";
+import { answerSubmittedRequest } from "../../memory/needs-owner/answer-submitted-request";
 import {
   CORRECTIONS,
   MATTER_LOG,
@@ -44,6 +43,7 @@ import {
 import { askLife } from "../main-session/main-session";
 import { submitAgentRequest } from "../owner-requests/owner-request-asks";
 import { agentToolRequestHandler } from "../registered-agent-tools/agent-tool-server";
+import { ENDS_WORK } from "../registered-agent-tools/registered-agent-tool";
 import { refuseAgentToolCall } from "../registered-agent-tools/turn-refusal";
 import type { AgentPower } from "../runtimes/contract";
 import {
@@ -99,9 +99,10 @@ export function waitAssignments(agentService: AgentService, ...ids: string[]) {
   }
 }
 
-/** The fields every agent's card writes (`ask`, `recommended`: its best option's id). */
+/** The fields every agent's card writes (`ask`, `push`, `recommended`: its best option's id). */
 export const ownerRequestFields = (recommended: string) => ({
   ask: "Decide it",
+  push: "none" as const,
   recommended,
 });
 
@@ -118,6 +119,7 @@ export const chatSource = (list: SourceEvent[]) =>
     label: "WhatsApp",
     name: "whatsapp",
     read: (since: Date) => list.filter((e) => e.at >= since.toISOString()),
+    onMap: false,
     silentAfter: 0,
   }) as ListenedSource;
 
@@ -132,6 +134,8 @@ export function setup() {
   const path = join(dir, "agent-service.sqlite");
   const agentService: AgentService = {
     db: openAgentServiceStore(path),
+    ownerSituation: () => Promise.resolve({ built: "", text: "" }),
+    runningMatters: () => Promise.resolve({ matters: [] }),
     runtimes: { fake: fake.runtime },
     sources: [chatSource(messages)],
   };
@@ -569,7 +573,7 @@ export async function agentToolRpcOf(
 }
 
 /** The result of an MCP response's `data:` line. */
-const resultOf = (text: string) =>
+export const resultOf = (text: string) =>
   JSON.parse(
     text
       .split("\n")

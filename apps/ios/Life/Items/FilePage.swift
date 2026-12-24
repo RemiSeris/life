@@ -49,7 +49,7 @@ struct FilePage: View {
                         .overlay(alignment: .top) { Spinner(size: .small).padding(Metrics.Spacing.s) }
                         .accessibilityLabel(presentation.name)
                 } else {
-                    Spinner().frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Color.clear
                 }
             case .some(.none):
                 Text("Life couldn’t open this file.").font(.line).foregroundStyle(Palette.muted)
@@ -63,11 +63,13 @@ struct FilePage: View {
                     }
                 }
                 .ignoresSafeArea(edges: .bottom)
-                .transition(.opacity)
+                .transition(Motion.replaces)
             }
         }
-        .motion(Motion.standard, value: url == nil)
         .padding(.top, Metrics.Spacing.s)
+        // Outside the padding, so the spinner reaches the screen's edges and centres on it.
+        .overlay { if url == nil, presentation.preview == nil { PageLoading() } }
+        .motion(Motion.standard, value: url == nil)
         .background(Palette.bg.ignoresSafeArea())
         .navigationTitle(presentation.name)
         .navigationBarTitleDisplayMode(.inline)
@@ -86,7 +88,9 @@ extension FilePage {
     @concurrent nonisolated static func photo(at url: URL) async -> UIImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
             let identifier = CGImageSourceGetType(source) as String?,
-            let type = UTType(identifier), type.conforms(to: .image), !type.conforms(to: .gif)
+            let type = UTType(identifier), type.conforms(to: .image),
+            // A made picture's name has no extension Quick Look could read: its GIF is drawn still.
+            !type.conforms(to: .gif) || url.pathExtension.isEmpty
         else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

@@ -16,7 +16,7 @@ import { NO_DELETIONS } from "../memory/corrections/deletions";
 import { renderMatterDocument } from "../memory/matters/matter-document";
 import { isMatterAuthorizedForUnattendedWork } from "../memory/matters/matter-subject";
 import { appendMatterEvent } from "../memory/matters/matter-writer";
-import { answerSubmittedRequest } from "../memory/owner-requests/answer-submitted-request";
+import { answerSubmittedRequest } from "../memory/needs-owner/answer-submitted-request";
 import { recordDelivered } from "../memory/owner-requests/owner-request-delivery";
 import { agentQuestionsNow } from "../memory/owner-requests/submitted-requests";
 import { CORRECTIONS, MATTER_LOG } from "../memory/store/memory-paths";
@@ -288,6 +288,7 @@ const setupDurableMatterCard = async (
       { id: "skip", label: "Skip" },
     ],
     question: "Book the Friday morning repair slot?",
+    push: "none",
     recommended: "book",
     subject: matterId,
     title: "Confirm repair slot",
@@ -369,6 +370,7 @@ const setupHeldMatterCard = async (
       { id: "pm", label: "Afternoon" },
     ],
     question: "Pick a delivery window?",
+    push: "none",
     recommended: "am",
     subject: matterId,
     title: "Delivery window",
@@ -405,6 +407,7 @@ const setupSoleWorkerMatterCard = async (
       { id: "no", label: "Decline" },
     ],
     question: "Approve the repair quote?",
+    push: "none",
     recommended: "yes",
     subject: matterId,
     title: "Approve quote",
@@ -704,12 +707,12 @@ const answerAfterPoll = async (
 };
 
 describe("durable matter card edge cases", () => {
-  it("endAssignment withdraws undelivered held Matter cards cleanly", async () => {
+  it("endAssignment keeps a Matter card whose push is held: it is in the open requests like a delivered one", async () => {
     const s = setup();
     const held = await setupHeldMatterCard(s, "matter_00000000ac22");
     await endAssignment(s.agentService, held.row, "Done for now");
     expect(agentQuestionsNow().find((d) => d.id === held.cardId)?.state).toBe(
-      "withdrawn"
+      "open"
     );
     await rm(MATTER_LOG, { force: true });
   });

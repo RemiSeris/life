@@ -19,10 +19,13 @@ import { AGENT_ACTS, AGENT_SERVICE_STORE } from "../../core/paths";
 import { setSettings } from "../../core/settings";
 import { readCorrections } from "../../memory/corrections/corrections";
 import { cutOf, deletionsOf } from "../../memory/corrections/deletions";
-import { appendOwnerInstruction } from "../../memory/ledger/apply-instruction";
-import { INSTRUCTIONS } from "../../memory/ledger/instructions";
-import { answerSubmittedRequest } from "../../memory/owner-requests/answer-submitted-request";
-import { submitOwnerRequest } from "../../memory/owner-requests/submit-owner-request";
+import { appendOwnerInstruction } from "../../memory/matters/apply-instruction";
+import {
+  INSTRUCTIONS,
+  OwnerInstruction,
+} from "../../memory/matters/instructions";
+import { answerSubmittedRequest } from "../../memory/needs-owner/answer-submitted-request";
+import { submitOwnerRequest } from "../../memory/needs-owner/submit-owner-request";
 import {
   Added,
   OWNER_REQUESTS,
@@ -39,7 +42,7 @@ import { Correction } from "../../records/correction";
 import { FactCheckAnswer } from "../../records/fact-check-answer";
 import { LedgerEntry } from "../../records/ledger-entry";
 import { action } from "../../test-data/record-fixtures";
-import { OWNER_CHANGES } from "../settings/owner-changes";
+import { OWNER_CHANGES } from "../health/owner-changes";
 import { changeSetting } from "../settings/settings-gate";
 import { readActionLog } from "./action-log";
 
@@ -150,6 +153,28 @@ test("what he deleted or cut is no act: an instruction by its id, a ledger line 
   expect(readActionLog({}, cut).acts.map((a) => a.act)).toEqual([
     "instruction",
   ]);
+});
+
+// Regression case: handed-context-outlives-a-deletion, in the action log.
+test("a start's act leaves out Life's note for the worker", () => {
+  mkdirSync(dirname(LEDGER), { recursive: true });
+  appendJsonl(LEDGER, LedgerEntry, [
+    action({
+      after: {
+        agent: "agent_service",
+        agentChange: {
+          action: "start",
+          context: "The made-up secret beacon",
+          name: "Pages",
+        },
+        confidence: "high",
+      },
+      kind: "ask",
+    }),
+  ]);
+  const acts = JSON.stringify(readActionLog().acts);
+  expect(acts).toContain("Pages");
+  expect(acts).not.toContain("beacon");
 });
 
 test("his settings, his agents, his corrections and deletions, and his calendar's appointments are acts too", async () => {
@@ -655,4 +680,23 @@ test("readActionLog normalizes non-UTC before offsets against UTC JSONL and SQLi
   expect(neg.more).toBe(false);
   expect(neg.acts.every((a) => a.at < afterInstant)).toBe(true);
   expect(neg.acts).toHaveLength(5);
+});
+
+test("a line Life converted from a setting is never quoted as his words", () => {
+  const text = "Add at most 8 to-dos a day on your own; ask me about the rest.";
+  appendJsonl(INSTRUCTIONS, OwnerInstruction, [
+    {
+      at: "2026-12-22T09:00:00.000Z",
+      id: "ins_00000000c0de",
+      said: text,
+      schemaVersion: 2,
+      scope: "to-dos Life adds on its own",
+      text,
+      via: "converted",
+    },
+  ]);
+  const { acts } = readActionLog();
+  expect(acts.find((a) => a.ref === "ins_00000000c0de")?.allowedBy).toBe(
+    "a daily limit he had set, not his words"
+  );
 });

@@ -1,7 +1,9 @@
 import { describe, expect, test as it } from "bun:test";
-import { readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdtemp, readdir } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 
+import { resticRelease } from "@life/server/src/core/pinned";
 import { YAML } from "bun";
 import { z } from "zod";
 
@@ -17,6 +19,7 @@ const compare = (a: string, b: string): number => a.localeCompare(b);
 const stepSchema = z.object({
   env: z.record(z.string(), z.string()).optional(),
   id: z.string().optional(),
+  if: z.string().optional(),
   run: z.string().optional(),
   with: z.record(z.string(), z.unknown()).optional(),
 });
@@ -24,6 +27,8 @@ const stepSchema = z.object({
 const portableWorkflowSchema = z.object({
   jobs: z.object({
     check: z.object({ steps: z.array(stepSchema) }),
+    compare: z.object({ steps: z.array(stepSchema) }),
+    failed: z.object({ steps: z.array(stepSchema) }),
     plan: z.object({
       outputs: z.record(z.string(), z.string()),
       steps: z.array(stepSchema),
@@ -81,6 +86,8 @@ const classifyMacJob = (
 ): "matrix" | "planned" | "static" | null => {
   const isMatrixMac =
     file === "portable.yml" &&
+    // The `failed` job never hands `baseline` a Mac group (tested below).
+    jobId !== "baseline" &&
     runsOn === expr("matrix.runner") &&
     ALL_HOSTED_MATRIX.some((entry) => entry.runner.startsWith("xcode-"));
   if (isMatrixMac) {
@@ -100,8 +107,9 @@ const addDynamicNonPromoteGroups = (
   runner: string
 ): void => {
   for (const ref of SAMPLE_REFS) {
-    for (const runId of ["100", "101", ""]) {
-      target.add(macConcurrencyGroupOf({ ref, runId, runner }));
+    const group = macConcurrencyGroupOf({ ref, runner });
+    if (group !== "") {
+      target.add(group);
     }
   }
 };
@@ -154,6 +162,18 @@ describe("hosted workflow wiring and macOS concurrency bounds", () => {
       expect(step).toBeDefined();
       expect(step?.with?.["lookup-only"]).toBe(true);
     }
+    // `linux` runs voice and application, so it reuses their proof; it never runs apple.
+    for (const [group, isInLinux] of [
+      ["voice", true],
+      ["application", true],
+      ["apple", false],
+    ] as const) {
+      for (const id of [`proof-${group}-full`, `proof-${group}`]) {
+        const step = workflow.jobs.plan.steps.find((s) => s.id === id);
+        expect(step?.if).toContain(`inputs.group == '${group}'`);
+        expect(step?.if?.includes("inputs.group == 'linux'")).toBe(isInLinux);
+      }
+    }
     const runChecks = workflow.jobs.check.steps.find(
       (s) => s.id === "run-checks"
     );
@@ -168,7 +188,64 @@ describe("hosted workflow wiring and macOS concurrency bounds", () => {
     );
   });
 
-  it("bounds non-promotion macOS jobs across every workflow to at most 4 of 5 slots", async () => {
+  // Regression case hosted-mac-base-recheck: a failed Mac check took a second Mac for 30 minutes (23 Dec 2026).
+  it("rechecks the base of failed Linux and Windows groups, never of a Mac group", async () => {
+    const { jobs } = portableWorkflowSchema.parse(
+      YAML.parse(await Bun.file(".github/workflows/portable.yml").text())
+    );
+    const select = jobs.failed.steps.find((step) => step.id === "select");
+    const matrix = [
+      ...ALL_HOSTED_MATRIX,
+      { group: "mac", label: "Other Mac", runner: "macos-15" },
+      { group: "windows", label: "Windows", runner: "windows-2025" },
+    ];
+    const selectedOf = async (failed: string[]): Promise<string[]> => {
+      const output = join(await mkdtemp(join(tmpdir(), "failed-")), "output");
+      const { exitCode } = Bun.spawnSync(
+        ["bash", "-ec", `gh() { printf '%s' "$JOBS"; }\n${select?.run}`],
+        {
+          env: {
+            ...Bun.env,
+            GITHUB_OUTPUT: output,
+            JOBS: JSON.stringify({
+              jobs: failed.map((name) => ({ conclusion: "failure", name })),
+            }),
+            MATRIX: JSON.stringify(matrix),
+          },
+        }
+      );
+      expect(exitCode).toBe(0);
+      const text = await Bun.file(output).text();
+      return z
+        .array(z.object({ label: z.string() }))
+        .parse(JSON.parse(text.replace("matrix=", "")))
+        .map(({ label }) => label);
+    };
+    expect(await selectedOf(matrix.map(({ label }) => label))).toStrictEqual(
+      matrix
+        .filter(({ runner }) => /^(?:ubuntu|windows)-/u.test(runner))
+        .map(({ label }) => label)
+    );
+    expect(
+      await selectedOf(["iOS & macOS Swift checks (macOS)"])
+    ).toStrictEqual([]);
+    // With nothing to recheck, GitHub lists the skipped base job; asking for its log would fail the comparison.
+    expect(
+      jobs.compare.steps.some(
+        (step) => step.run?.includes('.conclusion != "skipped"') === true
+      )
+    ).toBe(true);
+  });
+
+  // Regression case hosted-linux-restic-is-lifes: Ubuntu's 0.16 left a tagged cold pack looked up by its old id.
+  it("tests backups on Linux with the restic Life ships", async () => {
+    const source = await Bun.file(".github/workflows/portable.yml").text();
+    const release = dirname(resticRelease("arm64").url);
+    expect(source).toContain(`${release}/restic_`);
+    expect(source).not.toMatch(/apt-get install.*\brestic\b/u);
+  });
+
+  it("groups main, release and promotion Mac jobs and never makes one branch's Life CI Mac check wait for another's", async () => {
     const workflowDir = ".github/workflows";
     const files = (await readdir(workflowDir))
       .filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"))
@@ -205,35 +282,47 @@ describe("hosted workflow wiring and macOS concurrency bounds", () => {
     );
 
     // Literal job identifiers: github.job is null during concurrency evaluation.
-    expect(audit.matrixFallbacks).toHaveLength(2);
+    expect(audit.matrixFallbacks).toHaveLength(1);
     for (const { group, jobId } of audit.matrixFallbacks) {
+      expect(group).toContain("matrix.concurrencyGroup || ");
       expect(group).toContain(`unbounded-{0}-${jobId}-{1}`);
       expect(group).not.toContain("github.job");
     }
     expect(audit.plannedMacGroups).toHaveLength(1);
     for (const group of audit.plannedMacGroups) {
       expect(group).toContain("needs.plan.outputs.mac_packaged_concurrency");
+      expect(group).toContain("unbounded-{0}-mac-packaged");
       expect(group).not.toContain(MAC_PROMOTE_SLOT_GROUP);
     }
-    expect(audit.staticLiteralGroups).toHaveLength(6);
-    for (const group of audit.staticLiteralGroups) {
+    // Off main, the Windows stages take the next free Mac: in main's group a branch run held main's only place (23 Dec 2026).
+    const windowsStageGroup = expr(
+      "github.ref == 'refs/heads/main' && 'mac-slot-main' || format('unbounded-{0}-windows-t3', github.run_id)"
+    );
+    const literalGroups = audit.staticLiteralGroups.filter(
+      (group) => group !== windowsStageGroup
+    );
+    audit.nonPromoteMacGroups.delete(windowsStageGroup);
+    expect(audit.staticLiteralGroups).toHaveLength(10);
+    expect(literalGroups).toHaveLength(8);
+    for (const group of literalGroups) {
       expect(group).not.toContain("${{");
     }
 
     expect(audit.boundedMacJobs.sort(compare)).toStrictEqual([
+      "mac-recovery.yml:build",
+      "mac-recovery.yml:rehearse",
+      "mac-recovery.yml:upgrade",
       "phone-build.yml:archive",
-      "portable.yml:baseline",
       "portable.yml:check",
       "portable.yml:mac-packaged",
       "release-cache.yml:warm",
+      "release.yml:rehearse-recovery",
       "release.yml:release",
       "release.yml:stage",
       "windows-codex.yml:t3-stage",
       "windows-t3-isolation.yml:stage",
     ]);
-    // Account cap is 5 hosted macOS slots; repository non-promotion cap is <= 4 so slot 5 stays open for promote/*.
-    // The one exception: a release's or rehearsal's Windows stage has its own slot instead of queueing behind Life
-    // CI's; a promotion may wait behind it. Only that job may use the group.
+    // Branches have no group: groups by run id left Macs unused while several runs waited in one (23 Dec 2026). Only a release's Windows stage may use its own group.
     const RELEASE_STAGE_GROUP = "mac-slot-release-stage";
     const stageGroupJobs = [...parsedWorkflows].flatMap(([file, workflow]) =>
       Object.entries(workflow.jobs)
@@ -242,7 +331,13 @@ describe("hosted workflow wiring and macOS concurrency bounds", () => {
     );
     expect(stageGroupJobs).toStrictEqual(["release.yml:stage"]);
     audit.nonPromoteMacGroups.delete(RELEASE_STAGE_GROUP);
-    expect(audit.nonPromoteMacGroups.size).toBeLessThanOrEqual(4);
-    expect(audit.nonPromoteMacGroups.has(MAC_PROMOTE_SLOT_GROUP)).toBe(false);
+    expect([...audit.nonPromoteMacGroups].sort(compare)).toStrictEqual([
+      "mac-slot-main",
+      "mac-slot-phone",
+      // Update rehearsals, by hand: one Mac at most.
+      "mac-slot-recovery",
+      "mac-slot-release",
+      "mac-slot-upgrade",
+    ]);
   });
 });

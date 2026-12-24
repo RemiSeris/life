@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -19,7 +20,7 @@ import {
   quota,
   stamp,
 } from "../../models/llm";
-import type { CallReads, Tier } from "../../models/model-call";
+import type { CallReads, Llm, Tier } from "../../models/model-call";
 import { hasMayKeep, MAY_KEEP } from "../../models/prompt-parts";
 import { readMayKeep } from "../identity/read-truth";
 import { OUT } from "../store/memory-paths";
@@ -132,36 +133,59 @@ export function trackProcessingSteps(
   return p;
 }
 
+/** How the calls of the steps running inside `withCallsAlone` are made: each through it, one at a time. */
+const callsAlone = new AsyncLocalStorage<
+  <T>(call: () => Promise<T>) => Promise<T>
+>();
+
+/** Runs `run` with every step's model call made through `around` and never two at once: the day pass lets memory's lock go around each. */
+export const withCallsAlone = <T>(
+  around: <R>(call: () => Promise<R>) => Promise<R>,
+  run: () => Promise<T>
+) => callsAlone.run(around, run);
+
 /**
  * A run of one memory step (`episodes`, `extract`, `pages`), recorded with its model: its id, today's date, its
  * folder `LIFE_STATE_DIR/memory/runs/<step>-<run>` and the counters every step reports (`stats`).
- * `ask` is one model call, counted; `attempt` runs a piece of work whose failure costs only that piece (counted and
+ * `tier`: the step's tier, or the model itself (`mainSessionLlm`). `ask` is one model call, counted; `attempt` runs a piece of work whose failure costs only that piece (counted and
  * logged, not thrown: the next run retries it); `error` logs a failure that costs nothing; `end` logs the run as ended
- * and returns the step's summary.
+ * and returns the step's summary. `ephemeral`: its calls leave nothing on disk and are asked once (`askOnce`), so it
+ * has no folder. `isTierPinned`: `tier` holds past `memoryTier` (`llmFor`).
  */
 export async function begin(
   step: string,
-  tier: Tier,
+  tier: Tier | Llm,
   fields: Record<string, unknown>,
-  engine?: Engine
+  engine?: Engine,
+  {
+    ephemeral = false,
+    isTierPinned = false,
+  }: { ephemeral?: boolean; isTierPinned?: boolean } = {}
 ) {
-  const llm = llmFor(tier, engine);
+  const llm =
+    typeof tier === "string" ? llmFor(tier, engine, { isTierPinned }) : tier;
   const model = llmSpec(llm);
   const rec = recordRun(`memory.${step}`, { ...fields, model });
   const { now, run } = rec;
   const dir = join(OUT, "runs", `${step}-${run}`);
-  await mkdir(dir, { recursive: true });
+  if (!ephemeral) {
+    await mkdir(dir, { recursive: true });
+  }
   const stats = { calls: 0, failed: 0 };
   // What the owner says Life may keep (truth/me.md): every call of a prompt that has the sentence gets it in its context.
   const mayKeep = readMayKeep();
   const keeps = (prompt: string) => mayKeep !== undefined && hasMayKeep(prompt);
   return {
-    async ask(opts: Omit<Parameters<typeof askOnce>[0], "llm" | "run">) {
+    async ask(
+      opts: Omit<Parameters<typeof askOnce>[0], "ephemeral" | "llm" | "run">
+    ) {
       const given = keeps(opts.prompt) && {
         callParts: [...(opts.callParts ?? []), MAY_KEEP],
         context: { ...(opts.context as object | undefined), mayKeep },
       };
-      const json = await askOnce({ ...opts, ...given, llm, run });
+      const call = () => askOnce({ ...opts, ...given, ephemeral, llm, run });
+      const around = callsAlone.getStore();
+      const json = await (around ? around(call) : call());
       stats.calls += 1;
       return json;
     },
@@ -302,7 +326,7 @@ export async function inBatches<T>(
   batches: T[],
   step: Pick<Step, "dir" | "llm">,
   one: (batch: T, bdir: string) => Promise<void>,
-  concurrency = callsAtOnceOf(step.llm)
+  concurrency = callsAlone.getStore() ? 1 : callsAtOnceOf(step.llm)
 ) {
   let next = 0;
   let failed = false;

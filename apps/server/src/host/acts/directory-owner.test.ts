@@ -1,14 +1,19 @@
 import { describe, expect, it, onTestFinished, spyOn, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { parse, stringify } from "yaml";
 
 import { OWNER_DATA_DIR } from "../../core/paths";
 import { Settings, setSettings, settings } from "../../core/settings";
-import { loadTruth, TRUTH } from "../../memory/identity/read-truth";
+import {
+  loadTruth,
+  readOwnerEntry,
+  TRUTH,
+} from "../../memory/identity/read-truth";
 import { file, setupDirectoryRepo } from "../../test-data/directory-repo";
 import { voiceServer } from "../../test-data/store-fixtures";
+import { isCloudVoiceAuthorized } from "../platform/computer";
 import { reconcileVoiceSwitches } from "../processes/voice-switches";
 import { setupLanguages } from "../setup/setup-languages";
 import {
@@ -88,6 +93,232 @@ test("goals are removed and reordered whole, refused unless every goal is named 
   expect((await loadTruth()).people.find((p) => p.id === "me")?.called).toBe(
     "Tee"
   );
+});
+
+/** One change as a client sends it. */
+const send = (change: Record<string, unknown>): Promise<string> =>
+  changeDirectoryEntry(DirectoryEntryChange.parse({ ...change, said }));
+
+/** `me.md` holding `text`, with projects shop and farm in his directory, until the test ends. */
+async function withGoalsAndProjects(text: string): Promise<void> {
+  const before = file("me.md");
+  const projects = ["farm", "shop"].map((id) =>
+    join(TRUTH, "projects", `${id}.md`)
+  );
+  const areas = file("areas.yaml");
+  onTestFinished(() => {
+    writeFileSync(join(TRUTH, "me.md"), before);
+    writeFileSync(join(TRUTH, "areas.yaml"), areas);
+    for (const p of projects) {
+      rmSync(p, { force: true });
+    }
+  });
+  await send({ action: "add", kind: "area", name: "Trade" });
+  await send({ action: "add", area: "trade", kind: "project", name: "Shop" });
+  await send({ action: "add", area: "trade", kind: "project", name: "Farm" });
+  writeFileSync(join(TRUTH, "me.md"), text);
+}
+
+const THREE_GOALS =
+  "# Me\n\n## Goals\n1. Grow the shop. (`shop`, `farm`)\n2. Open `farm` this year.\n3. Learn Thai.\n";
+const goalsFile = (...goals: string[]): string =>
+  `# Me\n\n## Goals\n${goals.map((g, i) => `${i + 1}. ${g}\n`).join("")}`;
+
+// life#5096 (23 Dec 2026): his app shows a goal without its project ids, so rewording one dropped its projects.
+test("rewording a goal keeps the projects it names, unless the change names them", async (): Promise<void> => {
+  await withGoalsAndProjects(THREE_GOALS);
+  // What his app sends today: the number and the words, no ids.
+  await send({
+    action: "edit",
+    kind: "goal",
+    number: 1,
+    text: "Grow the shop well.",
+  });
+  await send({
+    action: "edit",
+    kind: "goal",
+    number: 2,
+    text: "Open farm next year.",
+  });
+  await send({
+    action: "edit",
+    kind: "goal",
+    number: 3,
+    text: "Learn Thai well.",
+  });
+  expect(file("me.md")).toBe(
+    goalsFile(
+      "Grow the shop well. (`shop`, `farm`)",
+      "Open farm next year. (`farm`)",
+      "Learn Thai well."
+    )
+  );
+  await send({
+    action: "edit",
+    kind: "goal",
+    number: 1,
+    text: "Grow the shop. (`shop`)",
+  });
+  await send({
+    action: "edit",
+    kind: "goal",
+    number: 2,
+    projects: [],
+    text: "Rest.",
+  });
+  await send({
+    action: "edit",
+    kind: "goal",
+    number: 3,
+    projects: ["farm"],
+    text: "Learn Thai.",
+  });
+  expect(file("me.md")).toBe(
+    goalsFile("Grow the shop. (`shop`)", "Rest.", "Learn Thai. (`farm`)")
+  );
+});
+
+// #5110's review: Life's refs are written `project:<id>`; one written as given reads back as no project, and a line
+// break in one would add a goal and a section.
+test("a goal's projects are bare ids: anything else is refused, me.md untouched", async (): Promise<void> => {
+  await withGoalsAndProjects(THREE_GOALS);
+  const refused = [
+    "project:farm",
+    "Farm",
+    "farm`)\n2. Another\n## Notes",
+    "farm\n",
+  ].flatMap((id) => [
+    { action: "edit", number: 1, projects: [id], text: "Grow well." },
+    { action: "add", projects: [id], text: "Grow well." },
+  ]);
+  await Promise.all(
+    refused.map((change) =>
+      expect(send({ ...change, kind: "goal" })).rejects.toThrow(
+        "`projects` takes bare project ids"
+      )
+    )
+  );
+  expect(file("me.md")).toBe(THREE_GOALS);
+  await expect(
+    send({
+      action: "edit",
+      kind: "goal",
+      number: 1,
+      projects: ["ghost"],
+      text: "Grow well.",
+    })
+  ).rejects.toThrow("unknown project ghost");
+  expect(file("me.md")).toBe(THREE_GOALS);
+});
+
+test("projects named under a goal are kept, replaced or dropped with the rest, his notes left as they read", async (): Promise<void> => {
+  const goals =
+    "# Me\n\n## Goals\n1. Grow.\n   Ask `shop` first.\n   (`farm`)\n2. Rest.\n";
+  await withGoalsAndProjects(goals);
+  const edit = async (change: object): Promise<string> => {
+    writeFileSync(join(TRUTH, "me.md"), goals);
+    await send({
+      action: "edit",
+      kind: "goal",
+      number: 1,
+      text: "Grow well.",
+      ...change,
+    });
+    return file("me.md").split("## Goals\n")[1] ?? "";
+  };
+  expect(await edit({})).toBe(
+    "1. Grow well.\n   Ask `shop` first.\n   (`farm`)\n2. Rest.\n"
+  );
+  expect(await edit({ projects: [] })).toBe(
+    "1. Grow well.\n   Ask shop first.\n2. Rest.\n"
+  );
+  expect(await edit({ projects: ["farm"] })).toBe(
+    "1. Grow well. (`farm`)\n   Ask shop first.\n2. Rest.\n"
+  );
+  expect(await edit({ text: "Grow `shop` well." })).toBe(
+    "1. Grow `shop` well.\n   Ask `shop` first.\n2. Rest.\n"
+  );
+});
+
+// #5110's review: read from me.md itself, the words carry their ids; and a first goal he indented is a goal too, so the
+// number his app shows and the line written are the same goal.
+test("a goal shown is found by its words however they were read, at the number his app gives it", async (): Promise<void> => {
+  await withGoalsAndProjects(
+    "# Me\n\n## Goals\n\n 1. Grow. (`shop`)\n2. Rest.\n3. Read.\n"
+  );
+  await send({
+    action: "edit",
+    goalsShown: ["Rest."],
+    kind: "goal",
+    number: 2,
+    text: "Rest more.",
+  });
+  await send({
+    action: "edit",
+    goalsShown: ["1. Grow. (`shop`)"],
+    kind: "goal",
+    number: 1,
+    text: "Grow well.",
+  });
+  await send({
+    action: "reorder",
+    goalsShown: ["Grow well.", "Rest more.", "Read."],
+    kind: "goal",
+    order: [3, 1, 2],
+  });
+  expect(file("me.md")).toBe(
+    "# Me\n\n## Goals\n\n1. Read.\n2. Grow well. (`shop`)\n3. Rest more.\n"
+  );
+});
+
+// life#5096: a list read before his goals changed elsewhere named another goal by the same number.
+test("a goal that moved or changed since he saw it is refused, never the one now at its number", async (): Promise<void> => {
+  const before = file("me.md");
+  onTestFinished(() => {
+    writeFileSync(join(TRUTH, "me.md"), before);
+  });
+  const now = goalsFile("Learn Thai.", "Be well.", "Read more.");
+  writeFileSync(join(TRUTH, "me.md"), now);
+  const stale = [
+    { action: "edit", goalsShown: ["Be well."], number: 1, text: "Be fit." },
+    { action: "remove", goalsShown: ["Be well."], number: 1 },
+    { action: "remove", goalsShown: ["Be well."], number: 4 },
+    { action: "remove", goalsShown: [], number: 1 },
+    {
+      action: "reorder",
+      goalsShown: ["Be well.", "Learn Thai.", "Read more."],
+      order: [2, 1, 3],
+    },
+  ];
+  // Each is refused before anything is written, one at a time (`inTurn`).
+  await Promise.all(
+    stale.map((change) =>
+      expect(send({ ...change, kind: "goal" })).rejects.toThrow(
+        "his goals changed since they were read"
+      )
+    )
+  );
+  expect(file("me.md")).toBe(now);
+  await send({
+    action: "reorder",
+    goalsShown: ["Learn Thai.", "Be well.", "Read more."],
+    kind: "goal",
+    order: [2, 1, 3],
+  });
+  await send({
+    action: "edit",
+    goalsShown: ["Be well."],
+    kind: "goal",
+    number: 1,
+    text: "Be fit.",
+  });
+  await send({
+    action: "remove",
+    goalsShown: ["Read more."],
+    kind: "goal",
+    number: 3,
+  });
+  expect(file("me.md")).toBe(goalsFile("Be fit.", "Learn Thai."));
 });
 
 test("an empty Goals section stays itself beside a later numbered list, and who he is is made when me.md has none", async (): Promise<void> => {
@@ -251,11 +482,66 @@ describe("setup languages absent key", (): void => {
   });
 });
 
+describe("setup languages again", (): void => {
+  test("setup-languages-again: a saved language whose pill stays ticked keeps its own code", async (): Promise<void> => {
+    await withSetupVoiceFixture("sk-or-setup-test", async () => {
+      const start = () => Promise.resolve(0);
+      const opts = { capable: false, windows: true };
+      await changeDirectoryEntry({
+        action: "edit",
+        id: "me",
+        kind: "person",
+        languages: ["pt-BR", "sw"],
+        said,
+      });
+      await setupLanguages(
+        '["Portuguese","Other","French"]',
+        "mai",
+        start,
+        opts
+      );
+      expect(readOwnerEntry()?.languages).toEqual(["pt-BR", "sw", "fr"]);
+      await setupLanguages('["French"]', "mai", start, opts);
+      expect(readOwnerEntry()?.languages).toEqual(["fr"]);
+    });
+  });
+});
+
 describe("speech authorization on Windows", (): void => {
+  it("setup-windows-scopes: local stays local whatever is ticked, and the mixed choice needs its language and the key", async (): Promise<void> => {
+    await withSetupVoiceFixture("sk-or-setup-test", async () => {
+      const save = async (names: string, mode: string) => {
+        const code = await setupLanguages(
+          names,
+          mode,
+          () => Promise.resolve(0),
+          { bundled: true, capable: false, windows: true }
+        );
+        return [code, settings().voice?.transcriber];
+      };
+      expect(await save('["English","Thai"]', "local")).toEqual([0, "local"]);
+      expect(isCloudVoiceAuthorized("local", true)).toBe(false);
+      await expect(save('["English"]', "hybrid")).rejects.toThrow(
+        "Transcription settings changed"
+      );
+      expect(settings().voice?.transcriber).toBe("local");
+      expect(await save('["English","Thai"]', "hybrid")).toEqual([0, "hybrid"]);
+      // Nothing is sent until this PC's own speech is ready to hear what stays.
+      expect(isCloudVoiceAuthorized("hybrid", false)).toBe(false);
+      expect(isCloudVoiceAuthorized("hybrid", true)).toBe(true);
+      expect(await save('["English","Thai"]', "local")).toEqual([0, "local"]);
+      Bun.env.OPENROUTER_API_KEY = "";
+      await expect(save('["Thai"]', "hybrid")).rejects.toThrow(
+        "Connect OpenRouter"
+      );
+      expect(settings().voice?.transcriber).toBe("local");
+    });
+  });
+
   it("setup-windows-save-failure: a failed change log cannot leave an MAI grant for the supervisor", async (): Promise<void> => {
     await withSetupVoiceFixture("sk-or-setup-test", async () => {
       setSettings({ voice: {} });
-      const changes = await import("../settings/owner-changes");
+      const changes = await import("../health/owner-changes");
       const published: (string | undefined)[] = [];
       const log = spyOn(changes, "recordOwnerChange").mockImplementation(
         (): never => {

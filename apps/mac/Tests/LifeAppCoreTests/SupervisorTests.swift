@@ -26,6 +26,11 @@ import os
         if condition() { return }
         await Task.yield()
     }
+    // Work off this actor needs time, not turns: a few seconds at most.
+    for _ in 0..<500 {
+        if condition() { return }
+        try await Task.sleep(for: .milliseconds(10))
+    }
     #expect(condition())
 }
 
@@ -43,9 +48,12 @@ func answer(
     started: Bool = true, paired: Bool = true, login: Bool = false, checks: Bool = false,
     wanted: [[String]] = [["archive"]],
     fingerprint: String = "initial", gateway: String = "initial",
-    fullDiskAccess: Bool? = true
+    fullDiskAccess: Bool? = true, backupKeyUnsaved: Bool = false, languages: [String]? = nil,
+    importRunning: Bool = false
 ) throws -> Info {
     let commands = String(decoding: try JSONEncoder().encode(wanted), as: UTF8.self)
+    // An array of plain words prints as JSON.
+    let owner = languages.map { #"{"name":"Sample Owner","languages":\#($0)}"# } ?? "null"
     let setup = String(decoding: try JSONEncoder().encode(try setupCatalog()), as: UTF8.self)
     let fdaJson: String = fullDiskAccess.map { $0 ? "true" : "false" } ?? "null"
     return
@@ -56,7 +64,8 @@ func answer(
                 {"started":\(started),"phonePaired":\(paired),"fullDiskAccess":\(fdaJson),"nightlyEveryMinutes":30,"restartAfterSeconds":5,
                  "gatewayCommand":["gateway"],"nightlyCommand":["memory","nightly"],
                  "supervised":\(commands),"status":{"url":"http://invalid.test/","key":"made-up"},
-                 "openAtLogin":\(login),"updateChecks":\(checks),"settingsFingerprint":"\(fingerprint)","gatewayFingerprint":"\(gateway)",
+                 "backupKeyUnsaved":\(backupKeyUnsaved),"owner":\(owner),
+                 "openAtLogin":\(login),"importRunning":\(importRunning),"updateChecks":\(checks),"settingsFingerprint":"\(fingerprint)","gatewayFingerprint":"\(gateway)",
                  "setup":\(setup)}
                 """.utf8))
 }
@@ -87,6 +96,18 @@ private func answerWithCommands(
 @MainActor private final class TestValue<Value> {
     var value: Value
     init(_ value: Value) { self.value = value }
+}
+
+/// Services run until they are stopped; the nightly run ends at once, since an update waits for one under way.
+private func sleepingServices(_ args: [String]) -> Process {
+    let process = Process()
+    guard args.first != "memory" else {
+        process.executableURL = URL(filePath: "/usr/bin/true")
+        return process
+    }
+    process.executableURL = URL(filePath: "/bin/sleep")
+    process.arguments = ["60"]
+    return process
 }
 
 @MainActor @Suite struct SupervisorTests {
@@ -311,6 +332,94 @@ private func answerWithCommands(
         #expect(launched.filter { $0 == ["memory", "nightly"] }.count == 1)
     }
 
+    // Regression case: update-waits-for-import.
+    @Test("an update waits for a running import, one begun since the last read included")
+    func updateWaitsForImport() async throws {
+        let info = TestValue(try answer(wanted: [["gateway"]], importRunning: true))
+        let supervisor = Supervisor(
+            readInfo: { .success(info.value) },
+            process: sleepingServices, refreshVoice: { 0 }, readIntegrations: { _ in .success([]) },
+            readHandoffs: { _, _, _ in .failure(.unreachable) })
+        defer { supervisor.stop() }
+        await supervisor.start()
+        #expect(supervisor.updateWorkers != nil)
+        #expect(!supervisor.canDrain)
+        info.value = try answer(wanted: [["gateway"]])
+        await supervisor.refresh()
+        try await soon { supervisor.canDrain }
+        info.value = try answer(wanted: [["gateway"]], importRunning: true)
+        #expect(await supervisor.drainForUpdate() == false)
+        #expect(supervisor.updateWorkers != nil)
+        info.value = try answer(wanted: [["gateway"]])
+        #expect(await supervisor.drainForUpdate())
+    }
+
+    // Regression case: update-waits-for-recovery-key.
+    @Test("an update waits while a backup makes its recovery key and until that key is saved")
+    func updateWaitsForTheRecoveryKey() async throws {
+        let info = try answer(wanted: [["gateway"]])
+        let supervisor = Supervisor(
+            readInfo: { .success(info) },
+            process: sleepingServices, refreshVoice: { 0 }, readIntegrations: { _ in .success([]) },
+            readHandoffs: { _, _, _ in .failure(.unreachable) })
+        defer { supervisor.stop() }
+        let replay = try Replay()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        defer { release.finish() }
+        replay.holdRun = { args in
+            guard args.starts(with: ["backup", "start"]) else { return }
+            for await _ in gate { break }
+        }
+        replay.replies["backup folders"] = (0, #"[{"name":"iCloud Drive","path":"/fake/drive"}]"#, "")
+        replay.replies["backup start /fake/drive"] = (0, "MADE-UP-KEY", "")
+        let setup = Setup(supervisor: supervisor, step: .backup, host: replay.setup().host)
+        await supervisor.start()
+        await setup.readFolders()
+        setup.select(folder: try #require(setup.folders.first))
+        try await soon { supervisor.canDrain }
+
+        let backup = Task { await setup.startBackup() }
+        try await eventually { setup.isBackupInFlight }
+        #expect(!supervisor.canDrain)
+        release.yield()
+        await backup.value
+        #expect(setup.backupKey == "MADE-UP-KEY")
+        #expect(await supervisor.drainForUpdate() == false)
+        #expect(supervisor.updateWorkers != nil)
+        await setup.savedKey()
+        try await soon { supervisor.canDrain }
+    }
+
+    // Regression case: update-waits-out-a-refresh.
+    @Test("a routine refresh under way delays the update, never skips it")
+    func updateWaitsOutARefresh() async throws {
+        let info = try answer(wanted: [["gateway"]])
+        let refresh = TestValue<(@MainActor () async -> Void)?>(nil)
+        let reads = TestValue(0)
+        let supervisor = Supervisor(
+            readInfo: {
+                reads.value += 1
+                let read = reads.value
+                if let begin = refresh.value {
+                    // The drain's own read: a refresh begins under it and is still reading when it answers.
+                    refresh.value = nil
+                    Task { await begin() }
+                    while reads.value == read { await Task.yield() }
+                } else if read > 2 {
+                    try? await Task.sleep(for: .milliseconds(150))
+                }
+                return .success(info)
+            },
+            process: sleepingServices, refreshVoice: { 0 }, readIntegrations: { _ in .success([]) },
+            readHandoffs: { _, _, _ in .failure(.unreachable) })
+        defer { supervisor.stop() }
+        await supervisor.start()
+        try await soon { supervisor.canDrain }
+        refresh.value = { await supervisor.refresh() }
+        #expect(await supervisor.drainForUpdate())
+        #expect(reads.value == 3)
+    }
+
     @Test("supervisor uses gatewayCommand and nightlyCommand from appAnswer without hardcoding")
     internal func supervisorUsesCommandsFromAppAnswer() async throws {
         let info: TestValue<Info> = TestValue(
@@ -509,6 +618,15 @@ func secondaryOperationsSurfaceAndRecover() async throws {
     await supervisor.retry("voiceRefresh")
     #expect(!supervisor.failures.contains { $0.id == "voiceRefresh" })
     #expect(supervisor.failures.contains { $0.id == "voiceExport" && !$0.canRetry })
+    // Its place already holds something: what to do, and no "Try again", which can't work.
+    await supervisor.perform(.voiceExport) { 3 }
+    await supervisor.perform(.voiceImport) { 3 }
+    #expect(
+        supervisor.failures.filter { !$0.canRetry && $0.canDismiss }.map(\.reason) == [
+            "Choose an empty folder.", "This computer already has recordings.",
+        ])
+    await supervisor.perform(.voiceExport) { 1 }
+    #expect(supervisor.failures.contains { $0.reason == "Life couldn't export these recordings." })
     await supervisor.perform(.voiceImport) { 0 }
     #expect(supervisor.failures.map(\.id) == ["voiceExport"])
     await supervisor.perform(.voiceExport) { 0 }
@@ -569,6 +687,53 @@ func supervisorAcknowledgesHandoffsAndFlagsMenuBar() async throws {
     #expect(dismissedIds.value == ["setup:backup"])
     #expect(supervisor.handoffs.isEmpty)
     #expect(!supervisor.isBroken)
+}
+
+/// Real processes take real time.
+@MainActor private func soon(_ condition: () -> Bool) async throws {
+    for _ in 0..<500 {
+        if condition() { return }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    #expect(condition())
+}
+
+@MainActor
+@Test("mac-updates-voice-drain: a finished voice refresh lets an update start, and a failed one is tried again")
+func voiceRefreshEndsAndRetries() async throws {
+    let delays = Delays()
+    let ready = try answer(wanted: [["gateway"], ["archive"]])
+    let code = TestValue<Int32>(1)
+    var refreshes = 0
+    var sleepers: [Process] = []
+    let supervisor = Supervisor(
+        readInfo: { .success(ready) },
+        process: { args in
+            let process = sleepingServices(args)
+            guard args.first != "memory" else { return process }
+            sleepers.append(process)
+            return process
+        },
+        refreshVoice: {
+            refreshes += 1
+            return code.value
+        }, delay: delays.wait, readIntegrations: { _ in .success([]) },
+        readHandoffs: { _, _, _ in .failure(.unreachable) }, handoffDelay: delays.wait)
+    defer { supervisor.stop() }
+    await supervisor.start()
+    try await soon { supervisor.canDrain }
+    #expect(refreshes == 1)
+    code.value = 0
+    await supervisor.refresh()
+    try await soon { refreshes == 2 && supervisor.canDrain }
+    #expect(!supervisor.failures.contains { $0.id == "voiceRefresh" })
+    await supervisor.refresh()
+    #expect(refreshes == 2)
+    #expect(await supervisor.drainForUpdate())
+    #expect(sleepers.allSatisfy { !$0.isRunning })
+    // The update was refused after the drain: Life starts again, voice's stopped jobs with it.
+    await supervisor.start()
+    try await soon { refreshes == 3 && supervisor.canDrain }
 }
 
 @MainActor

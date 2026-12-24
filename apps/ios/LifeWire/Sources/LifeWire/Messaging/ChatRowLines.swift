@@ -2,26 +2,31 @@ import Foundation
 
 /// What a chat row says, read off `ChatRow` alone: its networks' marks, its second line and its time.
 extension ChatRow {
-    /// The networks its marks show, newest first: a merged row's chats' (two at most, each once), else its own.
+    /// The networks its marks show, newest first: a merged row's chats' (four at most, each once), else its own.
     public var networks: [String] {
         guard let merged else { return [source] }
         var seen = Set<String>()
         let sources = merged.sorted { $0.last.at > $1.last.at }.map(\.ref.source).filter { seen.insert($0).inserted }
-        return Array(sources.prefix(2))
+        return Array(sources.prefix(4))
     }
 
     /// Its newest message as the second line says it: "You: …" for his, "Ben: …" in a group, the words alone in a 1:1.
+    /// Someone's newer reaction to a message of his takes its place.
     public var previewLine: String {
+        if let reaction {
+            let act = "eacted \(reaction.key) to your message"
+            return isGroup ? reaction.senderName.map { "\($0) r\(act)" } ?? "R\(act)" : "R\(act)"
+        }
         let who = last.fromMe ? "You" : isGroup ? last.senderName : nil
         return who.map { "\($0): \(last.preview)" } ?? last.preview
     }
 
-    /// Group pictures stay in memory. People use their usual picture cache.
-    public var pictureIDs: (chat: [String], people: [String]) {
+    /// The pictures its face shows: a person's, a group's own, or its members'.
+    public var pictureIDs: [String] {
         switch picture {
-        case .one(let id): isGroup ? ([id], []) : ([], [id])
-        case .stack(let ids, _): ([], ids)
-        case nil: ([], [])
+        case .one(let id): [id]
+        case .stack(let ids, _): ids
+        case nil: []
         }
     }
 }
@@ -50,14 +55,14 @@ extension ListedReach {
         return reach.availability
     }
 
-    /// Whether Settings → Messaging highlights this network's availability in the flag colour.
+    /// Whether Settings’ Messaging networks highlights this network's availability in the flag colour.
     public func isFlaggedInSettings(in integration: Integration?) -> Bool {
         if reach.state == .connecting { return false }
         return reach.state == .signedOut || (reach.state == .down && !reach.reads)
             || integration?.needsSignIn == true
     }
 
-    /// Detail note under a WhatsApp card in Settings → Messaging: connection issues or holdings.
+    /// Detail note under a WhatsApp card in Settings’ Messaging networks: connection issues or holdings.
     public func settingsNote(in integration: Integration?) -> (text: String, isFlagged: Bool)? {
         guard source == "whatsapp" else { return nil }
         if reach.state == .down || reach.state == .signedOut {

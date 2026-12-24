@@ -13,6 +13,7 @@ import { SCOPES } from "./auth";
 import type { LifeServer } from "./mcp-tool";
 import { lifeServerOf, tool } from "./mcp-tool";
 import { AGENT_TOOLS } from "./tools/agent-tools";
+import { AI_ACCOUNT_TOOLS } from "./tools/ai-account-tools";
 import { APPOINTMENT_TOOLS } from "./tools/appointment-tools";
 import { DESIGN_TOOLS } from "./tools/design-tools";
 import { EVENT_TOOLS, registerEvents } from "./tools/event-tools";
@@ -58,6 +59,7 @@ export const CONNECTOR_TOOLS = [
   ...EVENT_TOOLS,
   ...PAIRING_TOOLS,
   ...HOST_TOOLS,
+  ...AI_ACCOUNT_TOOLS,
   ...SHARED_WRITES.map(connectorWriteOf),
 ];
 
@@ -94,7 +96,11 @@ export function buildServer(
       title: "Life",
       version: "1.0.0",
     },
-    { instructions: instructions() }
+    {
+      // Each request builds its own server: the list never changes under one, so no client is told to keep listening.
+      capabilities: { tools: { listChanged: false } },
+      instructions: instructions(),
+    }
   );
   const server = lifeServerOf(mode, mcp);
   for (const t of CONNECTOR_TOOLS) {

@@ -61,7 +61,11 @@ struct DictationMic: View {
             )
             .animation(Motion.thumbGrows, value: press.isHolding)
             .motion(Motion.armed, value: press.isArmed)
-            .frame(minWidth: isCard ? Metrics.Dictation.cardDiscMin : Metrics.tapTarget, minHeight: Metrics.tapTarget)
+            .frame(
+                minWidth: isCard ? Metrics.Dictation.cardDiscMin : Metrics.tapTarget,
+                maxWidth: isCard ? .infinity : nil,
+                minHeight: Metrics.tapTarget
+            )
             .contentShape(.rect)
             // UIKit's press, not a SwiftUI drag: on iOS 26 the run starting under the finger cancels a drag without
             // ending it, which read as taken away and dropped the run a tap had just started.
@@ -70,13 +74,14 @@ struct DictationMic: View {
                     down: pressed, moved: { press.move(up: $0) }, up: { act(press.release(at: Self.now)) },
                     takenAway: { act(press.takenAway()) })
             )
-            .sensoryFeedback(trigger: press.isArmed) { _, armed in
-                armed ? .impact(flexibility: .rigid) : .impact(flexibility: .soft, intensity: 0.5)
+            // Letting go disarms too, and is the send's own tap: only a slide back down is felt here.
+            .haptic(trigger: press.isArmed) { _, armed in
+                armed ? .impact(flexibility: .rigid) : press.isDown ? .impact(flexibility: .soft, intensity: 0.5) : nil
             }
             .accessibilityElement()
             .accessibilityLabel(isRunning ? "Stop dictating" : dictation.phase == .writing ? "Transcribing" : "Dictate")
             .accessibilityAddTraits(.isButton)
-            .accessibilityAction { dictation.phase == .rest ? start() : dictation.tap() }
+            .accessibilityAction { dictation.phase == .rest ? begin() : dictation.tap() }
             .accessibilityAction(named: GlanceCopy.send) { if press.canSend, isRunning { dictation.send() } }
     }
 
@@ -115,10 +120,16 @@ struct DictationMic: View {
         }
     }
 
+    /// Felt at once: the run is starting and opens the microphone after this. A refused one stays at rest.
+    private func begin() {
+        start()
+        if dictation.phase != .rest { Haptics.play(.medium) }
+    }
+
     private func act(_ act: DictationPress.Act?) {
         switch act {
-        case .start: start()
-        case .stop: dictation.pause()
+        case .start: begin()
+        case .stop: dictation.stop()
         case .cancel: dictation.cancel()
         case .send: fly()
         case nil: break

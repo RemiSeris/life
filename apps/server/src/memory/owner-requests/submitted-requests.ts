@@ -1,13 +1,13 @@
 import { clock } from "../../core/clock";
 import { readFileStamp } from "../../core/file-stamp";
 import { noLongerOpen, notDone } from "../../core/refused";
-import { sentDraftsOf } from "../communication-styles/style-samples";
 import { readMergedInto } from "../matters/matter-index-reads";
 import { CORRECTIONS, MATTER_LOG } from "../store/memory-paths";
 import {
   CONTEST_WAIT,
   contestOf,
   heldNowOf,
+  hisOpenCardsOf,
   isSameAsker,
   isSameChat,
 } from "./draft-contest";
@@ -20,6 +20,7 @@ import {
   readSubmittedRequestIdsForRefs,
   readUnsettledRequestIds,
 } from "./owner-request-store";
+import { sentDraftsOf } from "./sent-drafts";
 import type { SubmittedRequestForOwner } from "./submitted-request-events";
 import {
   isOwnerComposedMessage,
@@ -353,12 +354,14 @@ function contestedOf(
   }
   // A send running into its chat holds every card contesting there, however they chain.
   const isSending = own.some((x) => isSendingOf(x) && isSameChat(x, d));
+  const held = heldNowOf(byId(), d.contests);
   return contestOf(
     d,
-    heldNowOf(byId(), d.contests),
+    held,
     mergers.get(d.id),
     isSending,
-    now
+    now,
+    hisOpenCardsOf(own, d, held?.id, now).length > 0
   );
 }
 

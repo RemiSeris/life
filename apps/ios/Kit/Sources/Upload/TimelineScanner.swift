@@ -23,7 +23,7 @@ public struct TimelineSnapshot: Sendable {
     /// Recordings whose times overlap still have independent speech, labels and audio.
     func recording(at page: UInt64) -> Self {
         var copy = self
-        if scanner.deviceID == DeviceKind.omi.deviceID { copy.band = FlashLife.band(containing: page) }
+        if scanner.hasOverlappingRecordings { copy.band = FlashLife.band(containing: page) }
         return copy
     }
 
@@ -56,7 +56,17 @@ public struct TimelineSnapshot: Sendable {
 
     /// The audio in `range` uploads may carry (`SpeechPolicy.keptAudio`), quiet ranges left out.
     public func kept(in range: Range<CaptureInstant>) async throws -> [Range<CaptureInstant>] {
-        try await scanner.kept(in: range, frontier: frontier, band: band)
+        try await scanner.uploadAnalysis(in: range, frontier: frontier, band: band).kept
+    }
+
+    /// The fragment needs the same labels as the kept-audio policy, but only through its last whole page.
+    func uploadAnalysis(in range: Range<CaptureInstant>, wholeThrough end: CaptureInstant) async throws
+        -> (kept: [Range<CaptureInstant>], speech: [Range<CaptureInstant>])
+    {
+        guard !range.isEmpty else { return ([], []) }
+        let analysis = try await scanner.uploadAnalysis(in: range, frontier: frontier, band: band)
+        let whole = range.lowerBound..<end
+        return (analysis.kept, analysis.windows.filter { $0.interval.overlaps(whole) }.speech())
     }
 }
 
@@ -67,6 +77,10 @@ public struct TimelineSnapshot: Sendable {
 /// back to there (`factsFrom`).
 public actor TimelineScanner {
     nonisolated public let deviceID: String
+    /// Whether its recordings can cover the same time twice (`DeviceTraits.hasOverlappingRecordings`).
+    nonisolated var hasOverlappingRecordings: Bool {
+        DeviceKind(deviceID: deviceID)?.traits.hasOverlappingRecordings == true
+    }
     /// The kept-audio rule uploads follow (`SpeechPolicy.keptAudio`), the one fragments pad by.
     nonisolated public let policy: SpeechPolicy
     private let source: SourceStore
@@ -204,7 +218,7 @@ public actor TimelineScanner {
     /// A time watermark cannot pass an earlier recording that is later in page order.
     func pendingStart(from page: UInt64) throws -> CaptureInstant? {
         guard let run = try firstRun(from: page) else { return nil }
-        guard deviceID == DeviceKind.omi.deviceID,
+        guard hasOverlappingRecordings,
             let other = try store.earliestStart(deviceID: deviceID, above: run.page)
         else { return run.start }
         return min(run.start, other)
@@ -243,8 +257,8 @@ public actor TimelineScanner {
 
     /// `SpeechPolicy.keptAudio` of `range` alone. Speech is padded and short cuts are bridged, so it reads a margin
     /// around `range` wide enough that nothing outside can change what is kept inside.
-    func kept(in range: Range<CaptureInstant>, frontier: CaptureInstant?, band: Range<UInt64>? = nil) async throws
-        -> [Range<CaptureInstant>]
+    func uploadAnalysis(in range: Range<CaptureInstant>, frontier: CaptureInstant?, band: Range<UInt64>?) async throws
+        -> (kept: [Range<CaptureInstant>], windows: [ActivityWindow])
     {
         let margin = policy.minimumCutMillis + 2 * policy.paddingMillis
         let wide = range.lowerBound.advanced(by: -margin)..<range.upperBound.advanced(by: margin)
@@ -268,10 +282,12 @@ public actor TimelineScanner {
             model.errorBound(deviceMillis: $0.interval.lowerBound.millis, pageIndex: $0.pages.lowerBound)
         }
         let slack = bounds.compactMap { $0 }.max() ?? 0
-        // Omi never produces clock anchors. Use its timeline placement for quiet ranges below, or the first
-        // phone dictation silences every later recording. Keep withholding unanchored Limitless speech (#802).
+        // A device that anchors no clock never will (Omi). Use its timeline placement for quiet ranges below, or the
+        // first phone dictation silences every later recording. Keep withholding unanchored Limitless speech (#802).
         let placed: [CaptureSpan]
-        if deviceID != DeviceKind.omi.deviceID, bounds.contains(nil), try await library.hasPhoneDictation() {
+        if DeviceKind(deviceID: deviceID)?.traits.anchorsClock != false, bounds.contains(nil),
+            try await library.hasPhoneDictation()
+        {
             placed = zip(spans, bounds).compactMap { $1 == nil ? nil : $0 }
         } else {
             placed = spans
@@ -279,8 +295,9 @@ public actor TimelineScanner {
         let quiet = try await library.quietRanges(
             in: wide.lowerBound.advanced(by: -slack)..<wide.upperBound.advanced(by: slack))
         let widened = quiet.map { $0.lowerBound.advanced(by: -slack)..<$0.upperBound.advanced(by: slack) }
-        return policy.keptAudio(spans: placed, windows: windows, quietRanges: widened).map { $0.clamped(to: range) }
+        let kept = policy.keptAudio(spans: placed, windows: windows, quietRanges: widened).map { $0.clamped(to: range) }
             .filter { !$0.isEmpty }
+        return (kept, windows)
     }
 
     private func snapshot(cursor: UInt64? = nil) async throws -> TimelineSnapshot {
@@ -321,8 +338,7 @@ public actor TimelineScanner {
         var dirty = ([state.dirtyPage] + [gaps.subtracting(state.gaps).min()]).compactMap(\.self).min()
         let clock = try await readClock(rescanFrom: state.dirtyPage)
         if let moved = clock.moved { dirty = min(dirty ?? moved, moved) }
-        let omi = deviceID == DeviceKind.omi.deviceID
-        if omi, !checkedPlacement {
+        if hasOverlappingRecordings, !checkedPlacement {
             if let displaced = try store.displacedBand(deviceID: deviceID) {
                 dirty = min(dirty ?? displaced, displaced)
             } else {
@@ -336,11 +352,11 @@ public actor TimelineScanner {
         let cached = try store.pages(deviceID: deviceID, from: from)
         let spans = CaptureTimeline.spans(
             pages: cached.pages, clock: clock.model, knownGaps: gaps.union(cached.unreadable), after: seed,
-            independentBandWidth: omi ? FlashLife.width : nil)
+            independentBandWidth: hasOverlappingRecordings ? FlashLife.width : nil)
         state.gaps = gaps.sorted()
         state.dirtyPage = nil
         state.pull(seed?.interval.upperBound ?? CaptureInstant(millis: .min))
-        if omi { state.pull(spans.map(\.interval.lowerBound).min()) }
+        if hasOverlappingRecordings { state.pull(spans.map(\.interval.lowerBound).min()) }
         try store.replaceSpans(from: from, with: spans, clock: clock.changed, state: state, deviceID: deviceID)
         checkedPlacement = true
     }

@@ -1,3 +1,5 @@
+import LifeReadState
+import LifeThreadState
 import LifeUI
 import LifeWire
 import SwiftUI
@@ -9,8 +11,14 @@ import SwiftUI
 /// all in T3's and the agent's words. Read on the same poll as the pill.
 struct AgentWorkPage: View {
     @Environment(LifeStore.self) private var life
+    @Environment(ReadStore<AgentWorkNow>.self) private var agentWork
     @Environment(OutsideThreadDoor.self) private var door: OutsideThreadDoor?
     @State private var zoomScope = UUID()
+
+    /// Why its first read failed: stays through the poll's next tries, until one succeeds.
+    @State private var failure: String?
+
+    private var isWaiting: Bool { agentWork.value == nil }
 
     private enum Line: Identifiable, Equatable {
         case work(AgentWork)
@@ -27,14 +35,14 @@ struct AgentWorkPage: View {
     }
 
     private var lines: [Line] {
-        guard let now = life.agentWork.value else { return [] }
+        guard let now = agentWork.value else { return [] }
         if now.running.isEmpty && now.finished.isEmpty { return [.empty] }
         return now.running.map(Line.work) + (now.finished.isEmpty ? [] : [.finishedHeading])
             + now.finished.map(Line.work)
     }
 
     var body: some View {
-        PageShell {
+        PageShell(isLoading: isWaiting && failure == nil && !life.isOutOfReach) {
             VStack(alignment: .leading, spacing: Metrics.Spacing.zero) {
                 Text("Working on")
                     .font(.largeTitle)
@@ -42,19 +50,40 @@ struct AgentWorkPage: View {
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier(AID.agentWorkPage)
                     .padding(.bottom, Metrics.Spacing.m)
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    VStack(alignment: .leading, spacing: Metrics.Spacing.zero) {
-                        ForEach(lines) { line in
-                            row(line, at: context.date)
-                                .appears()
+                if !isWaiting {
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        VStack(alignment: .leading, spacing: Metrics.Spacing.zero) {
+                            ForEach(lines) { line in
+                                row(line, at: context.date)
+                                    .appears()
+                            }
                         }
                     }
+                    .arrivesAfterLoading(1)
+                } else if life.isOutOfReach {
+                    PageLoadNotice.unreachable { refresh() }
+                } else if let failure {
+                    PageLoadNotice.failed(failure) { refresh() }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .animation(Motion.toast, value: lines.map(\.id))
         }
         .task { await life.refreshAgentWork() }
+        .onChange(of: agentWork[""].phase, initial: true) { _, phase in
+            switch phase {
+            case .failed(let why): failure = why
+            case .unreachable, .notPaired: failure = GlanceCopy.canTReachYourComputer
+            case .loaded: failure = nil
+            case .idle, .loading: break
+            }
+        }
+    }
+
+    /// His "Try again": back under the spinner, unlike the poll's own tries.
+    private func refresh() {
+        failure = nil
+        Task { await life.refreshAgentWork() }
     }
 
     @ViewBuilder private func row(_ line: Line, at now: Date) -> some View {
@@ -80,6 +109,7 @@ private struct WorkRow: View {
     let now: Date
     let zoomScope: UUID
     @Environment(LifeStore.self) private var life
+    @Environment(ThreadRequests.self) private var cards
     @Environment(OutsideThreadDoor.self) private var door: OutsideThreadDoor?
 
     var body: some View {
@@ -135,7 +165,7 @@ private struct WorkRow: View {
             .matter(
                 MatterPresentation(
                     matterId: matter, title: work.title, origin: life.pairedOrigin?.absoluteString,
-                    client: life.pairedClientID, pairing: life.cards.pairing)),
+                    client: life.pairedClientID, pairing: cards.pairing)),
             zoomFrom: zoomID(zoomScope, "turn.\(work.turn)"))
     }
 }

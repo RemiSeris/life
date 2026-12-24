@@ -18,13 +18,13 @@ import { appendMatterEvent } from "../memory/matters/matter-writer";
 import { MATTER_LOG, OUT } from "../memory/store/memory-paths";
 import { encode } from "../memory/store/page-cursor";
 import { activeWaitsOfMatter } from "../records/matter-event";
-import { apply, Page } from "../sources/voice-server/voice-server-feed";
-import { openStore } from "../sources/voice-server/voice-store";
 import {
   conversation,
   pageFixture,
   turnFixture,
 } from "../test-data/store-fixtures";
+import { apply, Page } from "../voice-server/voice-server-feed";
+import { openStore } from "../voice-server/voice-store";
 import { tick } from "./agent-service-cycle";
 import {
   endAssignment,
@@ -116,6 +116,7 @@ const stubChatSource = (at: string, id: string): ListenedSource => ({
       text: "Confirmed for noon",
     },
   ],
+  onMap: false,
   silentAfter: 1,
 });
 
@@ -352,6 +353,7 @@ const stubTextSource = (
       text,
     },
   ],
+  onMap: false,
   silentAfter: 1,
 });
 
@@ -561,6 +563,7 @@ const makeOverPageSource = (baseMs: number): ListenedSource => {
     name: "whatsapp",
     read: (since: Date) =>
       events.filter((e) => Date.parse(e.at) >= since.getTime()),
+    onMap: false,
     silentAfter: 1,
   };
 };
@@ -714,7 +717,7 @@ describe("Matter transcript waits", () => {
         await t.end(worker);
         advance(TEN_MIN + MIN);
         const store = openStore(t.dir);
-        onTestFinished(() => store.db.close());
+        onTestFinished(() => store.close());
         const record = (closed: boolean) =>
           apply(
             store,

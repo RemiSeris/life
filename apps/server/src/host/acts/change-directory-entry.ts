@@ -38,14 +38,15 @@ import { INFERRED_PREFIX } from "../../records/inferred-person";
 import { OrganizationPerson } from "../../records/organizations";
 import {
   ABOUT,
-  GOAL_START,
   goalStartsOf,
+  goalWordsOf,
+  lineNamingOnly,
   ownerSection,
+  projectsIn,
 } from "../../records/owner-text";
 import { Bcp47, ME, PictureFrom } from "../../records/people-file";
 import { Project } from "../../records/project";
-import { recordOwnerChange } from "../settings/owner-changes";
-import { listRow } from "../setup/init";
+import { recordOwnerChange } from "../health/owner-changes";
 
 // Changes his directory (docs/glossary.md: his people, organizations, projects, areas and goals, in truth/) by his own
 // words, through the connector's `change_directory_entry`, his card's tap (`addDirectoryEntryByHisWord`,
@@ -61,6 +62,9 @@ import { listRow } from "../setup/init";
 // nothing in truth/ names it and no open matter is filed under it. Left out on purpose: deleting any other entry, and
 // editing a person's birthday, projects or chats (their YAML carries his comments).
 
+/** One row of a truth/ list: a JSON flow mapping, which is YAML. */
+export const listRow = (x: unknown) => `  - ${JSON.stringify(x)}`;
+
 const Strings = z.array(z.string().min(1)).optional();
 
 export const DirectoryEntryChange = z.object({
@@ -73,6 +77,8 @@ export const DirectoryEntryChange = z.object({
   domains: Strings,
   /** A one-off project's goal: his ask, word for word, so within `said`. */
   goal: z.string().min(1).optional(),
+  /** The words of the goals the change was made for, as he saw them: goal `number`'s, or for `reorder` every goal's by number. */
+  goalsShown: z.array(z.string()).optional(),
   handles: z
     .object({
       email: Strings,
@@ -114,6 +120,8 @@ type Change = DirectoryEntryChange;
 
 const NEWLINE = /[\r\n]/;
 const HEADING = /^#{1,2} /m;
+/** A goal's own number, at the start of its text. */
+const GOAL_NUMBER = /^\s*\d+\.\s/;
 const CONTINUES = /^(\s|-)/;
 const ME_HEADING = /^# Me\n+/;
 const BLANK_LINE = /\n\s*\n/;
@@ -234,11 +242,68 @@ function withFrontmatter(text: string, fields: Record<string, unknown>) {
   return text.replace(FRONT, () => `---\n${lines.join("\n")}\n---\n`);
 }
 
-/** me.md with a numbered goal added at the end of `## Goals`, or goal `number` replaced. */
-function withGoal(me: string, text: string, number?: number) {
+/** Refuses a change made for goals that moved or changed since he saw them (`goalsShown`): its number is another goal's now. */
+function checkGoalsShown(me: string, a: Change) {
+  if (a.goalsShown === undefined) {
+    return;
+  }
+  // The blocks the change is written to, and both sides cleaned alike: words read from me.md itself match too.
+  const wordsOf = (goal: string) => goalWordsOf(goal.replace(GOAL_NUMBER, ""));
+  const texts = goalBlocksOf(me).blocks.map((b) => wordsOf(b.join("\n")));
+  const now =
+    a.action === "reorder" ? texts : texts.filter((_, k) => k + 1 === a.number);
+  if (!isDeepStrictEqual(now, a.goalsShown.map(wordsOf))) {
+    refuse(
+      "his goals changed since they were read. Read them again, then make the change."
+    );
+  }
+}
+
+/** The ids a goal is given, bare: anything else would be written and read back as no project. */
+const goalProjectIdsOf = (projects?: string[]) =>
+  projects?.map((id) =>
+    slug.safeParse(id).success
+      ? id
+      : refuse(
+          `\`projects\` takes bare project ids, like shop; ${JSON.stringify(id)} is not one.`
+        )
+  );
+
+/**
+ * A goal's lines with `text` as its first, the ones under it (`under`) his notes. The projects the change names, in
+ * `text` or `projects`, are the ones it serves from now on; naming none keeps the ones its old lines (`was`) named: his
+ * app shows a goal without its ids.
+ */
+function goalLinesOf(text: string, projects?: string[], was: string[] = []) {
+  const [, ...under] = was;
+  const named = projectsIn(text);
+  const given =
+    projects !== undefined || named.length > 0
+      ? [...(projects ?? []), ...named]
+      : undefined;
+  const rest = given
+    ? under.flatMap((line) => {
+        const next = lineNamingOnly(line, given);
+        return next.trim() || !line.trim() ? [next] : [];
+      })
+    : under;
+  const written = projectsIn([text, ...rest].join("\n"));
+  const ids = [...new Set(given ?? projectsIn(was.join("\n")))].filter(
+    (id) => !written.includes(id)
+  );
+  const bracket = ids.map((id) => `\`${id}\``).join(", ");
+  return [bracket ? `${text.trimEnd()} (${bracket})` : text, ...rest];
+}
+
+/** me.md with a numbered goal added at the end of `## Goals`, or goal `number` reworded. */
+function withGoal(
+  me: string,
+  text: string,
+  { number, projects }: { number?: number; projects?: string[] }
+) {
   const lines = me.trimEnd().split("\n");
   const goals = ownerSection(lines, "Goals");
-  const body = text.replace(new RegExp(GOAL_START.source), "");
+  const body = text.replace(GOAL_NUMBER, "");
   if (NEWLINE.test(body)) {
     refuse("a goal is one line.");
   }
@@ -246,15 +311,22 @@ function withGoal(me: string, text: string, number?: number) {
   if (!goals) {
     return number
       ? refuse("me.md has no goals.")
-      : `${lines.join("\n")}\n\n## Goals\n1. ${body}\n`;
+      : `${lines.join("\n")}\n\n## Goals\n1. ${goalLinesOf(body, projects).join("\n")}\n`;
   }
   const starts = goalStartsOf(lines, goals);
-  if (number) {
-    const start = starts[number - 1] ?? refuse(`there is no goal ${number}.`);
-    lines.splice(start, 1, `${number}. ${body}`);
-  } else {
-    lines.splice(goals.end, 0, `${starts.length + 1}. ${body}`);
+  const start = number ? starts[number - 1] : goals.end;
+  if (start === undefined) {
+    return refuse(`there is no goal ${number}.`);
   }
+  const was =
+    number === undefined ? [] : lines.slice(start, starts[number] ?? goals.end);
+  const [first, ...under] = goalLinesOf(body, projects, was);
+  lines.splice(
+    start,
+    was.length,
+    `${number ?? starts.length + 1}. ${first}`,
+    ...under
+  );
   return `${lines.join("\n")}\n`;
 }
 
@@ -296,7 +368,7 @@ function withGoalsRewritten(
   const head = lines.slice(goals.at + 1, first);
   const body = order.flatMap((n, k) => {
     const [line = "", ...rest] = blocks[n - 1] ?? [];
-    return [line.replace(GOAL_START, `${k + 1}. `), ...rest];
+    return [line.replace(GOAL_NUMBER, `${k + 1}. `), ...rest];
   });
   lines.splice(goals.at + 1, goals.end - goals.at - 1, ...head, ...body);
   return `${lines.join("\n")}\n`;
@@ -524,6 +596,7 @@ function writeOf(a: Change, read: Read): readonly [string, string | null] {
     if (a.kind !== "goal") {
       refuse("only a goal or a project is removed; only goals are reordered.");
     }
+    checkGoalsShown(read("me.md"), a);
     return [
       "me.md",
       withGoalsRewritten(
@@ -538,10 +611,17 @@ function writeOf(a: Change, read: Read): readonly [string, string | null] {
     return meWrite(a, read);
   }
   if (a.kind === "goal") {
+    const me = read("me.md");
     const number = a.action === "add" ? undefined : need(a.number, "`number`");
+    if (number !== undefined) {
+      checkGoalsShown(me, a);
+    }
     return [
       "me.md",
-      withGoal(read("me.md"), need(a.text, "`text`"), number),
+      withGoal(me, need(a.text, "`text`"), {
+        number,
+        projects: goalProjectIdsOf(a.projects),
+      }),
     ] as const;
   }
   if (a.kind === "may_keep") {

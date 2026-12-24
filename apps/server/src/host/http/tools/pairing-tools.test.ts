@@ -27,7 +27,7 @@ import {
 } from "../../commands/grants-command";
 import { readOAuthState, readPairedApps } from "../../connector/oauth-store";
 import { designBasics } from "../../design/design-basics";
-import { OWNER_CHANGES } from "../../settings/owner-changes";
+import { OWNER_CHANGES } from "../../health/owner-changes";
 import { createIssuer, provePairing } from "../oauth";
 
 // Settings' writes outside the gate through the connector (his token only) and the terminal: a paired app revoked, a
@@ -383,8 +383,7 @@ describe("mint_pairing_code lifetime", () => {
 });
 
 test("revoking a phone clears its Live Activity tokens (clearAsks true only when last phone); revoking a non-phone app does not", async () => {
-  const pushMod =
-    await import("../../../sources/voice-server/voice-server-push");
+  const pushMod = await import("../../../phone-push/voice-server-push");
   const { spyOn } = await import("bun:test");
   const cleared: [string | undefined, { clearAsks?: boolean } | undefined][] =
     [];

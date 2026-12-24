@@ -11,7 +11,7 @@ import {
   omiRecord,
   pagesOf,
   pieces,
-  placeOmi,
+  placePages,
   runEnd,
   sileroSpeech,
   unheld,
@@ -33,11 +33,12 @@ const records = Array.from({ length: bin.length / 444 }, (_, i) => {
   }
   return record;
 });
-const spans = placeOmi(
+const spans = placePages(
   records.map((r, index) => ({
     index,
     packets: r.frames.length,
     stampMs: r.stampMs,
+    stepMs: 1000,
   }))
 );
 
@@ -175,8 +176,9 @@ test("placing records: back to back within a step, a short silence kept, a jump 
     index,
     packets,
     stampMs,
+    stepMs: 1000,
   });
-  const placed = placeOmi([
+  const placed = placePages([
     page(0, t),
     page(1, t), // same second: right after
     page(2, t + 1000), // 800 ms later by its stamp, within the step: back to back
@@ -199,7 +201,7 @@ test("placing records: back to back within a step, a short silence kept, a jump 
     t + 1800,
   ]);
   // Continuing from what was placed before.
-  expect(placeOmi([page(9, t + 600)], { end: t + 500, page: 8 })).toEqual([
+  expect(placePages([page(9, t + 600)], { end: t + 500, page: 8 })).toEqual([
     { breaks: [], runs: [{ packets: 5, page: 9, start: t + 500 }] },
   ]);
 });
@@ -210,6 +212,7 @@ test("placing records: audio that outran its stamps stays one span, a clock step
     index,
     packets: 5,
     stampMs,
+    stepMs: 1000,
   });
   // An Omi resuming: 27 records (2.7 s) under one second, then ten a second.
   const burst = [
@@ -219,7 +222,7 @@ test("placing records: audio that outran its stamps stays one span, a clock step
       page(28 + i, t + 1000 * (1 + Math.floor(i / 10)))
     ),
   ];
-  const placed = placeOmi(burst);
+  const placed = placePages(burst);
   expect(placed.map((s) => [s.breaks, s.runs.length])).toEqual([
     [[], 1],
     [["timeGap"], 57],
@@ -228,7 +231,7 @@ test("placing records: audio that outran its stamps stays one span, a clock step
     Array.from({ length: 57 }, (_, i) => t + 100 * i)
   );
   // A clock that stepped back: one new span, and the records after it continue it.
-  const back = placeOmi([
+  const back = placePages([
     page(0, t),
     page(1, t - 60_000),
     page(2, t - 60_000),
@@ -240,10 +243,9 @@ test("placing records: audio that outran its stamps stays one span, a clock step
   ]);
   // A batch that starts behind the audio before it knows no stamp before its first record.
   expect(
-    placeOmi([page(9, t), page(10, t)], { end: t + 5000, page: 8 }).map((s) => [
-      s.breaks,
-      s.runs.length,
-    ])
+    placePages([page(9, t), page(10, t)], { end: t + 5000, page: 8 }).map(
+      (s) => [s.breaks, s.runs.length]
+    )
   ).toEqual([[["overlap"], 2]]);
 });
 

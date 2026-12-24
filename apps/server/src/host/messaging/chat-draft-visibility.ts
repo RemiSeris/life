@@ -1,3 +1,4 @@
+import { readPaymentEvidenceProblem } from "../../memory/lookups/payment-evidence";
 import { readLaterUntil } from "../../memory/owner-requests/defer-owner-request";
 import {
   CONTEST_WAIT,
@@ -15,7 +16,6 @@ import {
   isSendingOf,
 } from "../../memory/owner-requests/submitted-request-state";
 import type { agentQuestionsNow } from "../../memory/owner-requests/submitted-requests";
-import { readPaymentEvidenceProblem } from "../../memory/reads/payment-evidence";
 import { chatRefOf } from "../../memory/refs/refs";
 
 const chatRefOfKey = (key: string): string => {
@@ -98,6 +98,8 @@ const cardsByRef = (
 
 const cardTransitionsOf = (c: Card): number[] => {
   const transitions = deliveryTransitionsOf(c);
+  // An agent's card waits behind one he asked for until that one's deadline.
+  transitions.push(Date.parse(c.deadline));
   if (c.contests && c.at) {
     transitions.push(Date.parse(c.at) + CONTEST_WAIT);
   }

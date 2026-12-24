@@ -21,8 +21,12 @@ import {
 } from "../../../memory/search/chat-search-index";
 import { decode, encode } from "../../../memory/store/page-cursor";
 import { idPartsOfSource } from "../../../memory/units/sources";
-import { readChatVoiceNoteWords } from "../../../sources/voice-server/voice-notes";
+import { readChatVoiceNoteWords } from "../../../voice-server/voice-notes";
 import { voiceNoteOf } from "../../../wire/chat-message";
+import {
+  PhoneNetworkReconnect,
+  reconnectMessagingNetwork,
+} from "../../bridges/network-sign-in";
 import { actInChatByHisWord, ChatAct } from "../../messaging/chat-acts";
 import type { ChatReadDeps } from "../../messaging/chat-fold";
 import { chatFoldReader, chatReadDepsNow } from "../../messaging/chat-fold";
@@ -31,6 +35,7 @@ import {
   chatListReader,
   chatPictureOf,
   chatSearchHeadsOf,
+  partyKindOf,
 } from "../../messaging/chat-list";
 import type { MessagingOf } from "../../messaging/chat-marks";
 import {
@@ -39,10 +44,6 @@ import {
   chatOf,
 } from "../../messaging/chat-marks";
 import { chatPageReader } from "../../messaging/chat-page";
-import {
-  PhoneNetworkReconnect,
-  reconnectMessagingNetwork,
-} from "../../messaging/network-sign-in";
 import type { TranslateDeps } from "../../messaging/translate-text";
 import {
   adaptMessageToChatLanguage,
@@ -192,7 +193,7 @@ export function messagingToolsOf(
       run: (a, { isHisPhone }) => readList(a, isHisPhone === true),
       says: [
         "His chats on every app but mail, as Messaging lists them.",
-        "His chats on every messaging app but mail, newest first (pinned first), as the Messaging tab lists them: each row's last message, unread, marks and open draft; `networkReach` per app; `filters`, what he wants kept out of the list in his own words, with how many each keeps out (`caught`) and has still to read (`toRead`); `filter`, an id, lists those, each with `why`. `merged`: one row per person. Paged by `earlier`. With no messaging source on: no chats.",
+        "His chats on every messaging app but mail, newest first (pinned first), as the Messaging tab lists them: each row's last message, unread, marks and open draft, and `reaction`, the newest someone put on a message of his since; `networkReach` per app; `filters`, what he wants kept out of the list in his own words, with how many each keeps out (`caught`) and has still to read (`toRead`); `filter`, an id, lists those, each with `why`. `merged`: one row per person. Paged by `earlier`. With no messaging source on: no chats.",
       ],
       surfaces: ["connector"],
     }),
@@ -212,8 +213,8 @@ export function messagingToolsOf(
       isHisOnly: true,
       isOffered,
       name: "read_messaging_chat_page",
-      run: async ({ watch, ...a }) => {
-        const page = await readPage(a);
+      run: async ({ watch, ...a }, { isHisPhone }) => {
+        const page = await readPage(a, isHisPhone === true);
         // The page is open on his phone: its lease drives what only an open chat gets (iMessage typing).
         if (watch && a.chat) {
           takeChatLease(a.chat);
@@ -267,7 +268,7 @@ export function messagingToolsOf(
       run: (a) => adaptMessageToChatLanguage(a, model.translate),
       says: [
         "His words in a chat's language, as he writes there.",
-        "On his tap of Better wording: his `text` written in `into` (a BCP 47 code) the way he writes in `chat`. His words, the target, the chat's last 10 messages and its style go to his provider (off: don't tap it). Answers `{text}`, with `withoutChatStyle: true` when the chat's style is still being made and only its messages guided the wording; nothing is stored.",
+        "On his tap of Send in a chat he writes to in another language, before anything goes: his `text` written in `into` (a BCP 47 code) the way he writes in `chat`. His words, the target, the chat's last 10 messages and its style go to his provider (off: don't tap it). Answers `{text, back}`: the translation and what it says back in his language, with `differs` when a reader would take something else from it, and `withoutChatStyle: true` when the chat's style is still being made and only its messages guided the wording; nothing is stored.",
       ],
       surfaces: ["connector"],
     }),
@@ -349,6 +350,7 @@ export function messagingToolsOf(
           const entry = fold.entries.get(ref);
           return {
             name: row?.name ?? name,
+            ...(entry ? partyKindOf(entry, fold.people) : {}),
             picture: entry ? chatPictureOf(entry, fold) : null,
             ref,
             source,
@@ -415,17 +417,16 @@ export function messagingToolsOf(
       ],
       surfaces: ["connector"],
     }),
-    // His phone's Life app only, on his tap: sign-in again for an added bridge, one non-secret step at a time. Never
-    // installs a bridge or takes app keys, browser cookies or passwords (`PhoneNetworkReconnect`).
+    // His phone's Life app only, on his tap: a network's sign-in, one step at a time, its bridge added first where it
+    // isn't yet. Never takes app keys (`PhoneNetworkReconnect`).
     connectorTool({
       access: "write",
       input: PhoneNetworkReconnect,
       isHisOnly: true,
-      isOffered,
       name: "reconnect_messaging_network",
       run: (a, caller) =>
         reconnect(a, { isHisPhone: caller.isHisPhone === true }, caller.report),
-      says: "Reconnects a bridge on his phone.",
+      says: "Connects a messaging app from his phone.",
       surfaces: ["connector"],
     }),
   ];

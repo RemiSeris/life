@@ -45,7 +45,7 @@ describe("check-scope 1", () => {
       [
         "apps/ios/Life/Sync/SyncStore.swift",
         "apps/ios/Kit/Sources/A.swift",
-        "apps/voice-quiet/A.swift",
+        "apps/mac/A.swift",
         "apps/server/src/core/clock.ts",
       ].map(isPhoneFile)
     ).toStrictEqual([true, true, false, false]);
@@ -82,7 +82,7 @@ const productionPaths: string[] = [
   "apps/ios/Kit/A.swift",
   "apps/web-relay/server.ts",
   "apps/server/src/core/agent-tool-wire.ts",
-  "prompts/memory-episodes.v11.md",
+  "prompts/memory-episodes.v12.md",
   "patches/a.patch",
   "assets/fonts/a.woff2",
   "assets/icon/app.png",
@@ -105,7 +105,7 @@ const nonProductionPaths = [
   ".fallowrc.json",
   ".github/ISSUE_TEMPLATE/help.md",
   ".claude/rules/agent-service.md",
-  ".claude/skills/life-design/SKILL.md",
+  ".claude/skills/life-ui-ux-design/SKILL.md",
   ".claude/agents/ios-builder.md",
   ".claude/workflows/life-architecture-audit.js",
   "tools/close-epic.sh",
@@ -180,7 +180,7 @@ test("non-production scopes stay empty; Swift, fixtures and global configs keep 
     "docs/glossary.md",
     ".github/ISSUE_TEMPLATE/help.md",
     ".claude/rules/agent-service.md",
-    ".claude/skills/life-design/SKILL.md",
+    ".claude/skills/life-ui-ux-design/SKILL.md",
     ".fallowrc.json",
   ]) {
     expect(scopeOf([f])).toStrictEqual({
@@ -300,7 +300,7 @@ describe("check-scope 4", () => {
     }
     expect(isSwiftRead("apps/server/src/records/wire.ts")).toBe(false);
     expect(targets["swift test"]("apps/ios/Main.swift")).toBe(true);
-    expect(targets["swift test mac"]("apps/ios/Main.swift")).toBe(false);
+    expect(targets["swift test life"]("apps/ios/Main.swift")).toBe(false);
   });
 });
 
@@ -442,9 +442,33 @@ test("non-production-diff-runs-gate-tests: gate code runs lint, types and its te
   // Vendored skills are upstream text; Life's own are scrubbed.
   expect(nonProduction([".claude/skills/hono/SKILL.md"]).scrub).toBeUndefined();
   expect(
-    nonProduction([".claude/skills/life-design/SKILL.md"]).scrub
-  ).toStrictEqual(["scrub", ".claude/skills/life-design/SKILL.md"]);
+    nonProduction([".claude/skills/life-ui-ux-design/SKILL.md"]).scrub
+  ).toStrictEqual(["scrub", ".claude/skills/life-ui-ux-design/SKILL.md"]);
   expect(isVendoredSkill(".claude/skills/score-borrowed/SKILL.md")).toBe(false);
+});
+
+test("baselines-run-on-fallow-zones: a change to fallow's zones alone runs the baselines check, as the door does", (): void => {
+  const scoped = (files: string[]) =>
+    scopedSteps(
+      NAMED_STEPS,
+      files,
+      { changed: false, extra: [], voice: false },
+      {
+        baseRef: "abc123",
+        live: ["baselines"],
+        testRoots: [],
+        testStep: (paths: string[]): string[] => paths,
+        voiceTestStep: (extraArgs: string[]): string[] => extraArgs,
+      }
+    ).baselines;
+  for (const stepOf of [
+    (files: string[]) => nonProduction(files).baselines,
+    scoped,
+  ]) {
+    expect(stepOf([".fallowrc.json"])).toStrictEqual(["baselines"]);
+    expect(stepOf(["scripts/gates/x.ts"])).toStrictEqual(["baselines"]);
+    expect(stepOf(["scripts/gen/fallowrc.ts"])).toBeUndefined();
+  }
 });
 
 describe("check-scope 7", () => {
@@ -516,21 +540,22 @@ describe("check-scope 8", () => {
 });
 
 describe("check-scope 10", () => {
-  test("the Kit enum tests' server-source reads are covered by Bun without selecting Swift", (): void => {
+  test("Kit reads the server's enums from their fixture, so only the fixture selects Swift", (): void => {
     const reads = readSwiftTestReads();
-    const { targets, isSwiftRead } = swiftTargetsOf();
-    for (const file of [
-      "core/request-for-owner-group.ts",
-      "core/agent-role.ts",
-      "core/agent-lifecycle.ts",
-      "memory/identity/party.ts",
-      "records/project.ts",
-      "records/closeness-line.ts",
-    ]) {
-      expect(reads).toContain(file);
-      expect(isSwiftRead(`apps/server/src/${file}`)).toBe(false);
-      expect(targets["swift test"](`apps/server/src/${file}`)).toBe(false);
-    }
+    const { targets } = swiftTargetsOf();
+    expect(reads).toContain("life/server_enums.json");
+    // Life.app's test pins two file names; nothing of Kit's names a server source.
+    expect(reads.filter((file) => file.endsWith(".ts"))).toStrictEqual([
+      "http/oauth.ts",
+      "setup/init.ts",
+    ]);
+    expect(targets["swift test"]("fixtures/wire/life/server_enums.json")).toBe(
+      true
+    );
+    expect(targets["swift test"]("apps/server/src/core/agent-role.ts")).toBe(
+      false
+    );
+    expect(WIRE_STATIC_TESTS).toContain("./scripts/gates/swift-enums.test.ts");
   });
 });
 

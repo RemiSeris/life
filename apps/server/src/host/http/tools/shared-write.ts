@@ -2,7 +2,7 @@ import type { z } from "zod";
 
 import { OWNER_ASKER } from "../../../core/life-names";
 import { notDone } from "../../../core/refused";
-import { submitOwnerRequest } from "../../../memory/owner-requests/submit-owner-request";
+import { submitOwnerRequest } from "../../../memory/needs-owner/submit-owner-request";
 import type { SubmittedRequestForOwner } from "../../../memory/owner-requests/submitted-request-events";
 import { askDeepLinkOf } from "../../../memory/refs/refs";
 import type { MainSessionAct } from "../../../wire/main-session-wire";
@@ -20,7 +20,7 @@ import { submitRequestAtConnector } from "./submit-request-for-owner";
 /**
  * Who calls a shared write, as what it may do (never which surface it came through; whose word it acts on is its
  * `can.word`): `hisWords`, his words `said` holds, as he said them (the connector takes them as given; the agent tool server finds them in his
- * current or recent asks, requiring a match for a literal save); `isSpoken`, whether they were spoken to Life; `acted`, the act kept
+ * current or recent asks, requiring a match for a literal save, and refusing as `consent` an answer he only tapped); `isSpoken`, whether they were spoken to Life; `acted`, the act kept
  * as the main session's answer (nothing elsewhere); `submitRequestForOwner`, a request submitted on behalf of this caller (`submit_request_for_owner`);
  * `askLifeRefOf`, the ask a change is recorded under (the main session's alone); `agentNameOf`, an agent as he reads it;
  * `needsTapConfirm`, a revoke waits on his
@@ -36,7 +36,12 @@ export interface WriteCaller extends Caller {
     detail: Record<string, unknown>
   ) => string | undefined;
   byOf: (said: string | undefined) => ChatMarksBy;
-  hisWords: (said: string | undefined, mode?: "act" | "quote") => string;
+  /** His thread entry whose own words `said` quotes: the main session's alone, none for a paraphrase or his tap. */
+  hisQuotedEntryOf: (said: string) => number | undefined;
+  hisWords: (
+    said: string | undefined,
+    mode?: "act" | "consent" | "quote"
+  ) => string;
   isSpoken: (said: string) => boolean;
   needsTapConfirm: boolean;
   ownsFaceIdRequest: (
@@ -120,21 +125,6 @@ export interface TurnRules {
   whileInactive?: true;
 }
 
-/** No turn rule: the main session's turn check alone. */
-export const ANY_TURN: TurnRules = {};
-/** Parks the turn (`set_assignment_wake_conditions`). */
-export const PARKS_TURN: TurnRules = { waitsForQuestion: true };
-/** Ends the work, an act on his words (`finish_assignment`). */
-export const ENDS_WORK: TurnRules = {
-  isActOf: () => true,
-  waitsForNews: true,
-  waitsForQuestion: true,
-};
-/** Gives the result of his ask, an act on his words (`report_work_result`): a correction of his is read first. */
-export const REPORTS_RESULT: TurnRules = {
-  isActOf: () => true,
-  waitsForQuestion: true,
-};
 /** Asks a card, an act on his words unless it withdraws or keeps one (`submit_request_for_owner`). */
 export const SUBMITS_OWNER_REQUEST: TurnRules = {
   isActOf: (args) => !(args.withdraw || args.keep),
@@ -142,10 +132,6 @@ export const SUBMITS_OWNER_REQUEST: TurnRules = {
 /** Asks a Face ID card, an act on his words unless resuming an existing `ref` (`request_owner_face_id`, `ask_owner_to_unlock_host`). */
 export const REQUESTS_FACE_ID: TurnRules = {
   isActOf: (args) => args.ref === undefined,
-};
-/** The agent's packet: read even while inactive (`read_agent_turn_context`). */
-export const READS_PACKET: TurnRules = {
-  whileInactive: true,
 };
 
 /** What one surface shows of a shared write's `input`: without the fields in `omit`, with `fields` as that surface declares them. */
@@ -217,6 +203,7 @@ export const connectorCallerOf = (call: Caller): WriteCaller => ({
   byOf: () => ({
     clientId: call.reader.kind === "app" ? call.reader.clientId : "",
   }),
+  hisQuotedEntryOf: () => undefined,
   hisWords: (said) => said ?? "",
   isSpoken: () => false,
   needsTapConfirm: true,

@@ -8,6 +8,7 @@ import { MIN } from "../../core/clock";
 import { linesFrom } from "../../core/line-stream";
 import { log } from "../../core/log";
 import { FLASH_MODEL } from "../../core/model-selection";
+import { readOpenRouterKey } from "../../core/secret";
 import type { OpenRouterSpeed } from "../../core/settings";
 import { OpenRouterSpeed as OpenRouterSpeedSchema } from "../../core/settings";
 import type { Answer, ModelCall, Tokens } from "../model-call";
@@ -16,7 +17,7 @@ import {
   extractJson,
   failureOf,
   imageBlock,
-  MODEL_TIMEOUT_MS,
+  leftMs,
   NONE,
 } from "../model-call";
 import { readOpenRouterHosts } from "./openrouter-catalog";
@@ -69,6 +70,17 @@ export const ROUTERS = {
   },
 };
 export type Router = keyof typeof ROUTERS;
+/** A router's key by its name, as it is now: OpenRouter's newest sign-in counts at once, without a restart. */
+export const readRouterKey = (
+  name: string,
+  env: Record<string, string | undefined> = process.env
+): string | undefined => {
+  if (name === ROUTERS.openrouter.key) {
+    return readOpenRouterKey(undefined, env);
+  }
+  const key = env[name]?.trim();
+  return key === "" ? undefined : key;
+};
 const isRouter = (r: string): r is Router => Object.hasOwn(ROUTERS, r);
 /**
  * The routing every OpenRouter request of Life's carries (the router's `provider` field): only `hosts`, in order, never
@@ -118,10 +130,10 @@ export function routesOf(spec: string, engine: string) {
 
 /**
  * One call through the engine's routes with his keys, at each route's effort, one host at a time, streamed, within
- * MODEL_TIMEOUT_MS. A host that may fail alone (a stall, a cut stream, a reply not JSON like a refusal, a 429, a 5xx, no
+ * the call's time (`leftMs`), finding its hosts included. A host that may fail alone (a stall, a cut stream, a reply not JSON like a refusal, a 429, a 5xx, no
  * answer) gives way to the next: a router's own fallback acts only before output begins (29 Oct 2026: refuseless died
  * mid-reply). Any other failure (no key, no credit, another host) skips that router's hosts. Every host's tokens, cost and
- * refusal are kept, its reply in the call's folder.
+ * refusal are kept, its reply in the call's folder when it has one.
  */
 const expandSingleRoute = async (route: Route): Promise<Route[]> => {
   if (
@@ -194,7 +206,7 @@ export async function askRoutes(call: ModelCall): Promise<Answer> {
     stream: true,
     stream_options: { include_usage: true },
   };
-  const deadline = AbortSignal.timeout(call.timeoutMs ?? MODEL_TIMEOUT_MS);
+  const deadline = AbortSignal.timeout(leftMs(call));
   const refusals: string[] = [];
   let tokens: Tokens | undefined;
   // What each router tried took, in the order tried: its hosts' dollars and tokens, and whether every try sent its cost
@@ -213,14 +225,17 @@ export async function askRoutes(call: ModelCall): Promise<Answer> {
         { ...body, reasoning_effort: effort },
         deadline
       );
-      await Bun.write(
-        join(call.dir, `${router}-${slug(host)}.json`),
-        JSON.stringify(reply)
-      );
+      if (call.dir !== undefined) {
+        await Bun.write(
+          join(call.dir, `${router}-${slug(host)}.json`),
+          JSON.stringify(reply)
+        );
+      }
       answer = answerOf(route, reply);
-      // A stream that ends unfinished, with an error, or not JSON: another host may do better.
+      // A stream that ends unfinished, with an error, without a word, or not JSON: another host may do better.
       isForAnother =
         [undefined, "error"].includes(reply.finish) ||
+        (answer.failure === "stopped" && reply.finish === "stop") ||
         answer.failure === "not_json";
     } catch (e) {
       answer = {
@@ -247,6 +262,11 @@ export async function askRoutes(call: ModelCall): Promise<Answer> {
       return answer;
     }
     refusals.push(`${host}: ${answer.refusal}`);
+    if (isForAnother && deadline.aborted) {
+      // Out of time: no other host is asked.
+      answer.failure = "timed_out";
+      break;
+    }
     if (!isForAnother) {
       break;
     }
@@ -308,7 +328,7 @@ async function askHost(
   deadline: AbortSignal
 ) {
   const { key, url } = ROUTERS[router];
-  const secret = process.env[key];
+  const secret = readRouterKey(key);
   if (!secret) {
     throw failureOf("no_key", `${router} needs ${key}`);
   }

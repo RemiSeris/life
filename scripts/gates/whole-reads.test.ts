@@ -10,6 +10,7 @@ import {
 } from "@life/server/src/test-data/architecture-gate";
 
 import { isExempt } from "./exemptions";
+import { isInstructionsFile } from "./gate-source.test";
 
 // `currentSummaries` has no ranged form: every call reads every summary.
 const WHOLE = new Set([
@@ -38,6 +39,7 @@ const REQUIRED_BOUND_MIN_ARGS: Record<string, number> = {
   readLedgerForTodoPrefix: 1,
   readLedgerNearDay: 1,
   readObservationById: 1,
+  readObservationIdsByWords: 2,
   readReachedObservationRows: 2,
   readObservationsAhead: 2,
   readObservationsForDays: 2,
@@ -165,7 +167,9 @@ const BASELINE: Record<string, Record<string, number>> = {
     "apps/server/src/host/owner-requests/owner-request-push.ts": 2,
     "apps/server/src/host/owner-requests/done-seen.ts": 4,
     "apps/server/src/host/owner-requests/draft-files.ts": 1,
-    "apps/server/src/host/owner-requests/life-thread.ts": 1,
+  },
+  "apps/server/src/host/life-thread:agentQuestionsNow": {
+    "apps/server/src/host/life-thread/life-thread.ts": 1,
   },
   "apps/server/src/host/matters:readLedger": {
     "apps/server/src/host/matters/correct-matter.ts": 1,
@@ -178,7 +182,7 @@ const BASELINE: Record<string, Record<string, number>> = {
     "apps/server/src/host/night/nightly.ts": 1,
   },
   "apps/server/src/host/settings:readLedger": {
-    "apps/server/src/host/settings/settings-gate.ts": 1,
+    "apps/server/src/host/settings/setting-values.ts": 1,
   },
   "apps/server/src/host/status:readLedger": {
     "apps/server/src/host/status/snapshot.ts": 1,
@@ -186,10 +190,12 @@ const BASELINE: Record<string, Record<string, number>> = {
   "apps/server/src/host/watcher:agentQuestionsNow": {
     "apps/server/src/host/watcher/style-refresh.ts": 1,
   },
+  "apps/server/src/memory/needs-owner:agentQuestionsNow": {
+    "apps/server/src/memory/needs-owner/answer-submitted-request.ts": 2,
+    "apps/server/src/memory/needs-owner/submit-owner-request.ts": 3,
+  },
   "apps/server/src/memory/owner-requests:agentQuestionsNow": {
     "apps/server/src/memory/owner-requests/submitted-requests.ts": 2,
-    "apps/server/src/memory/owner-requests/answer-submitted-request.ts": 2,
-    "apps/server/src/memory/owner-requests/submit-owner-request.ts": 3,
   },
   "apps/server/src/memory/episodes:readEpisodes": {
     "apps/server/src/memory/episodes/read-episodes.ts": 1,
@@ -199,7 +205,6 @@ const BASELINE: Record<string, Record<string, number>> = {
   },
   "apps/voice-server/src/store:voice-unfiltered-all": {
     "apps/voice-server/src/store/assignments.ts": 1,
-    "apps/voice-server/src/store/feed-rows.ts": 1,
     "apps/voice-server/src/store/people.ts": 2,
     "apps/voice-server/src/store/profiles.ts": 2,
     "apps/voice-server/src/store/push-tokens.ts": 1,
@@ -240,7 +245,6 @@ const EPOCH_BASELINE: Record<string, number> = {
   // A cold changed-periods cursor reads once from the epoch a source that names no earliest day: Messages, Mail read in place.
   "apps/server/src/memory/units/changed-periods.ts": 1,
   "apps/server/src/memory/units/historical-zones.ts": 1,
-  "apps/voice-server/src/mac/mac-connection.ts": 1,
 };
 
 test("architecture-whole-read-ratchet: no new caller or whole-history call per folder", () => {
@@ -251,7 +255,7 @@ test("architecture-whole-read-ratchet: no new caller or whole-history call per f
     "apps/server/src",
     "apps/voice-server/src",
   ])) {
-    if (isExempt("whole-reads", file)) {
+    if (isExempt("whole-reads", file) && !isInstructionsFile(file)) {
       continue;
     }
     const { calls, epoch } = wholeReadsOf(source, file);

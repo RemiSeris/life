@@ -33,7 +33,10 @@ import { copyGoogleClient } from "./google-client";
 import { buildResources, COMPILE_FLAGS } from "./helper";
 import { REPORTING_FLAGS } from "./reporting-flags";
 import { writeRollbackShape } from "./rollback-shape";
+import { copyTelegramApp } from "./telegram-app";
+import { stageWindowsBridges } from "./windows-bridges";
 import { windowsFeedWith } from "./windows-feed";
+import { stageWindowsSynapse } from "./windows-synapse";
 import { copyWindowsT3 } from "./windows-t3";
 import UV_WINDOWS from "./windows-uv.json" with { type: "json" };
 
@@ -330,6 +333,19 @@ export async function stageWhatsApp(app: string) {
   await rm(source, { force: true, recursive: true });
 }
 
+/** `life-screen.exe` and `life-listen.exe` beside `life.exe`, from their pinned toolchain and `Cargo.lock`
+ * (apps/windows-screen). They build on Windows alone: a package made elsewhere has neither, and Life says so. */
+async function stageScreen(app: string) {
+  const cwd = join(ROOT, "apps", "windows-screen");
+  await execOk(["cargo", "build", "--release", "--locked"], {
+    cwd,
+    timeout: 900_000,
+  });
+  for (const name of ["life-listen.exe", "life-screen.exe"]) {
+    await copyFile(join(cwd, "target", "release", name), join(app, name));
+  }
+}
+
 async function build(version: string) {
   // Bun skips foreign optional dependencies on a normal Mac install. A bundle
   // without the Windows binding would install but leave phone pairing unusable.
@@ -386,7 +402,7 @@ async function build(version: string) {
   );
   if (!isWindows) {
     console.log(
-      "windows: built off Windows, so this life.exe gets no icon or version metadata (Setup.exe's icon comes from vpk)"
+      "windows: built off Windows, so this life.exe gets no icon or version metadata (Setup.exe's icon comes from vpk), no life-screen.exe, no life-listen.exe and no messaging server: a phone can't see this computer's screen, no call is heard, and no messaging network can be added"
     );
   }
   if (!feed) {
@@ -400,8 +416,9 @@ async function build(version: string) {
   await buildResources(join(APP, "resources"));
   const shape = writeRollbackShape(join(APP, "resources"));
   await copyGoogleClient(join(APP, "resources"));
+  await copyTelegramApp(join(APP, "resources"));
   await copyFile(
-    join(ROOT, "scripts", "voice", "retrain-wake-model.py"),
+    join(ROOT, "apps", "voice-server", "scripts", "retrain-wake-model.py"),
     join(APP, "resources", "retrain-wake-model.py")
   );
   await copyFile(
@@ -413,6 +430,7 @@ async function build(version: string) {
     join(ROOT, "licenses", "Apache-2.0.txt"),
     join(APP, "licenses", "Apache-2.0.txt")
   );
+  await copyFile(join(ROOT, "NOTICE"), join(APP, "licenses", "NOTICE"));
   await copyWindowsT3(process.env.LIFE_WINDOWS_T3_BUNDLE, join(APP, "t3"));
   const resticDest = resticBinaryPath(APP, "win32");
   const bin = dirname(resticDest);
@@ -425,10 +443,16 @@ async function build(version: string) {
   await pruneAndVerifyBundledGit(gitDir);
   if (process.env.LIFE_WINDOWS_LOCAL_SPEECH === "1") {
     await stageLocalSpeech(APP);
-    const uv = await cachedDownload(UV_WINDOWS, CACHE);
-    await execOk([TAR, "-xf", uv, "-C", APP, "uv.exe"], { timeout: 300_000 });
   }
+  // It installs the messaging server, and local speech where that is packaged.
+  const uv = await cachedDownload(UV_WINDOWS, CACHE);
+  await execOk([TAR, "-xf", uv, "-C", APP, "uv.exe"], { timeout: 300_000 });
   await stageWhatsApp(APP);
+  if (isWindows) {
+    await stageScreen(APP);
+    await stageWindowsSynapse(APP, TAR);
+    await stageWindowsBridges(APP, join(OUT, "bridge-tools"), unpackArchive);
+  }
   await buildServer(join(APP, "resources", "voice-server"));
 
   if (!existsSync(VPK)) {

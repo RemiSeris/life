@@ -6,11 +6,11 @@ import { z } from "zod";
 import { HOUR, MIN } from "../../core/clock";
 import { appendJsonl } from "../../core/jsonl";
 import { openMemoryStore } from "../index/memory-store";
+import { submitOwnerRequest } from "../needs-owner/submit-owner-request";
 import {
   readRequestClosureEvents,
   readUnsettledRequestIds,
 } from "./owner-request-store";
-import { submitOwnerRequest } from "./submit-owner-request";
 import {
   OWNER_REQUESTS,
   OWNER_REQUESTS_VERSION,
@@ -41,7 +41,7 @@ const ask = (n: number) => ({
 
 beforeEach(() => rmSync(OWNER_REQUESTS, { force: true }));
 
-test("inbox-settled-one-definition: a failed send's card settles in the index as the fold settles it", async () => {
+test("settled-one-definition: a failed send's card settles in the index as the fold settles it", async () => {
   const { id } = await submitOwnerRequest("planner", ask(1), NOW);
   const line = {
     id,

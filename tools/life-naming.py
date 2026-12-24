@@ -18,7 +18,7 @@ import sys
 PLAN = "plan/2026-12-12-life-naming.md"
 CHECKS = {"tools/naming-evidence.json", "tools/life-naming.py", "tools/test_life_naming.py"}
 HISTORY = ("plan/", "docs/plans/", "docs/research/", "docs/handoff/", "openspec/changes/archive/")
-BINARY_EXTENSIONS = {".png", ".jpg", ".ogg", ".ttf", ".bin", ".m4a", ".ico", ".jar", ".wav", ".onnx", ".caf"}
+BINARY_EXTENSIONS = {".png", ".webp", ".jpg", ".ogg", ".ttf", ".bin", ".m4a", ".ico", ".jar", ".wav", ".onnx", ".caf"}
 BINARY_PATHS = {"apps/server/src/test-data/restic-empty/config"}
 REGISTRATION = re.compile(r'^\s*name: "([a-z0-9_]+)",', re.M)
 IDENTITY = re.compile(r'\b(?:askLifeRefOf|hisAskRefOf)\(')
@@ -106,7 +106,7 @@ SPENDING_LINE = re.compile(
     r'billedUsd|equivalentUsd|"currency"\s*:\s*"USD"|tokens.*reported|reported.*tokens|spending'
 )
 MESSAGING_REACH_PATH = re.compile(
-    r"ChatWire|ChatRowLines|ChatSendsTests|MessageActsTests|apps/server/src/host/messaging/|"
+    r"ChatWire|ChatRowLines|ChatSendsTests|MessageActsTests|apps/server/src/host/(?:messaging|bridges)/|"
     r"messaging-tools-test-harness|fixtures/wire/life/read_(?:chat_list|messaging_chat_page)"
 )
 MESSAGING_REACH_LINE = re.compile(
@@ -120,7 +120,7 @@ UNRELATED_OK_FILES = ("StateGlyph.swift", "StatusLine.swift", "RegisteredAgent.s
 DECISION_WIRE_PATH = re.compile(
     r"^fixtures/(?:wire/life|design)/|OwnerRequestNotification|NotificationRoute|RequestThreadItem|"
     r"MainSessionWire|LifeAPI\.kt|work-tools\.ts|agent-tool-(?:server|caller)|owner-request|"
-    r"AnswerWordsTests|AskAnswerTests|ComposerAndAskScreenTests|LifeActionsTests|OpeningScreenTests|"
+    r"AnswerWordsTests|AskAnswerTests|ComposerAndAskScreenTests|LifeActionsTests|"
     r"ChatStripTests|QuotedFileTests|ThreadRequestsTests|WakeLineTests|life-thread|"
     r"submit-owner-request|answer-submitted-request|submitted-request"
 )
@@ -701,20 +701,27 @@ def main():
     added_tools = {
         "answer_follow_up",
         "ask_owner_to_unlock_host",
-        "create_artifact_draft",
+        "change_ai_account",
+        "create_web_page_draft",
         "end_matter_steps",
+        "keep_picture",
         "mint_pairing_code",
+        "publish_web_page",
         "read_agent_work",
-        "read_artifact_context",
         "read_hey_life_readiness",
+        "read_hey_life_request_end",
+        "read_next_calendar_event",
         "read_signed_in_site",
+        "read_web_pages",
+        "change_reminder",
         "read_work_result",
         "reconnect_messaging_network",
         "report_work_result",
         "request_host_update",
         "request_owner_face_id",
         "sleep_host",
-        "update_artifact_preferences",
+        "take_down_web_page",
+        "update_web_page_preferences",
     }
     current = set(pairs.values()) - retired_tools
     switched = current <= definitions.keys()

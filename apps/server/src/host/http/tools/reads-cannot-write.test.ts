@@ -7,13 +7,13 @@ import { LOG_DIR } from "../../../core/log";
 import { LIFE_STATE_DIR, OWNER_DATA_DIR } from "../../../core/paths";
 import { WINDOWS } from "../../../core/platform";
 import { chatRefOf } from "../../../memory/refs/refs";
-import { VOICE_URL } from "../../../sources/voice-server/voice-server-call";
 import {
   ARGS,
   BEN,
   callTool,
   useMessagingToolsSetup,
 } from "../../../test-data/messaging-tools-test-harness";
+import { VOICE_URL } from "../../../voice-server/voice-server-call";
 import {
   VOICE_CHILDREN,
   voicePathsHere,
@@ -42,6 +42,7 @@ const EXAMPLES = new Map<string, Record<string, unknown>>([
   ["fetch", { id: "obs_000000000001" }],
   ["read_area_page_by_area_or_project", { name: "Health" }],
   ["read_day", { date: "2026-12-01" }],
+  ["read_hey_life_request_end", { lines: ["Hey Life, call Ana"] }],
   ["read_matter", { id: "mtr_madeup" }],
   ["read_events_since_cursor", { event: "requestForOwner.answered" }],
   ["read_observation", { id: "obs_000000000001" }],

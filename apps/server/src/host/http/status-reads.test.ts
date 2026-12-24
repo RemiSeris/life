@@ -1,10 +1,17 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { Worker } from "node:worker_threads";
 
 import { notDone } from "../../core/refused";
 import type { readEngineCheck } from "../../models/llm";
+import { seedMatterEvents } from "../../test-data/test-matters";
 import { LOCAL_PORT } from "../connector/connector-http";
 import { keyRefusal, localKey } from "../connector/local-key";
 import { integrationsNow } from "../integrations/integrations";
+import { readMatterRowsNow } from "../matters/matter-rows";
+import {
+  callOwnerSituation,
+  callRunningMatters,
+} from "../matters/running-matters-call";
 import { publicPortRoutes } from "./server";
 import { createStatusReads } from "./status-reads";
 
@@ -41,6 +48,37 @@ const req = (path: string, init: RequestInit & { host?: string } = {}) => {
     })
   );
 };
+
+test("host-update-local-gate: before an update's write boundary only its progress answers on the local port", async () => {
+  const gated = createStatusReads(
+    () => Promise.resolve(null),
+    LOCAL_PORT,
+    undefined,
+    readFastIntegrations,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => true
+  );
+  const ask = async (path: string, method = "GET") => {
+    const answer = await gated.request(
+      `http://127.0.0.1:${LOCAL_PORT}${path}`,
+      { headers: { host: `127.0.0.1:${LOCAL_PORT}` }, method }
+    );
+    return answer.status;
+  };
+  expect(await ask("/status/migration")).toBe(200);
+  for (const [path, method] of [
+    ["/status/integrations", "GET"],
+    ["/status/embedder", "POST"],
+    ["/network/sign-in", "POST"],
+    ["/web-address", "POST"],
+  ] as const) {
+    expect([path, await ask(path, method)]).toEqual([path, 503]);
+  }
+});
 
 test("the app's local routes open with the local key, loopback Host, and no Origin only", async () => {
   const key = localKey();
@@ -566,4 +604,128 @@ test("GET and POST /status/embedder require local key, loopback Host, no Origin,
   } finally {
     setSettings({ search: before ?? null });
   }
+});
+
+test("the activity routes open to the app on this computer alone, and refuse a bad ask in words", async () => {
+  const auth = { authorization: `Bearer ${localKey()}` };
+  const paths = [
+    "/status/activity?day=2026-10-16",
+    "/status/activity/events",
+    "/status/activity/content?id=unit_aaaaaaaaaaaa",
+  ];
+  const statusesOf = async (init: Parameters<typeof req>[1]) => {
+    const all = await Promise.all(paths.map(async (p) => await req(p, init)));
+    return all.map((r) => r.status);
+  };
+  expect(await statusesOf({ headers: auth })).toStrictEqual([200, 200, 200]);
+  expect(await statusesOf({})).toStrictEqual([401, 401, 401]);
+  // A paired app's or an agent's bearer is not the local key.
+  expect(
+    await statusesOf({ headers: { authorization: "Bearer trn_made_up" } })
+  ).toStrictEqual([401, 401, 401]);
+  expect(
+    await statusesOf({ headers: { ...auth, origin: "https://evil.example" } })
+  ).toStrictEqual([403, 403, 403]);
+  expect(
+    await statusesOf({ headers: auth, host: `evil.example:${LOCAL_PORT}` })
+  ).toStrictEqual([403, 403, 403]);
+  const pub = publicPortRoutes(undefined);
+  for (const p of paths) {
+    const res = await pub.request(
+      new Request(`http://127.0.0.1:46200${p}`, { headers: auth })
+    );
+    expect(res.status).toBe(404);
+  }
+  const bad = await Promise.all(
+    [
+      "/status/activity?day=yesterday",
+      "/status/activity/events?cursor=nonsense",
+      "/status/activity/events?layer=other",
+      "/status/activity/content?id=matter_a",
+      "/status/activity/content",
+    ].map(async (p) => await req(p, { headers: auth }))
+  );
+  expect(bad.map((r) => r.status)).toStrictEqual([400, 400, 400, 404, 400]);
+});
+
+test("agent-service-blocked-by-matter-rows: the agent service gets the running matters and his situation from the gateway's local route, by the local key alone", async () => {
+  expect((await req("/running-matters")).status).toBe(401);
+  expect((await req("/owner-situation")).status).toBe(401);
+  const gateway = Bun.serve({
+    fetch: (r) =>
+      req(new URL(r.url).pathname, {
+        headers: { authorization: r.headers.get("authorization") ?? "" },
+      }),
+    hostname: "127.0.0.1",
+    port: 0,
+  });
+  seedMatterEvents([
+    {
+      at: new Date().toISOString(),
+      goal: "Gran has her watch back",
+      id: "matter_aaaaaaaaaaaa",
+      matterKey: "matter_aaaaaaaaaaaa",
+      title: "Mend Gran's watch",
+    },
+  ]);
+  const posted = spyOn(Worker.prototype, "postMessage");
+  try {
+    const url = new URL("/running-matters", gateway.url).href;
+    const [{ matters }] = await Promise.all([
+      callRunningMatters(url),
+      callRunningMatters(url),
+    ]);
+    // gateway-frozen-by-matter-rows (23 Dec 2026): read on the gateway's own thread, his mic's first words waited 2 to 4 s.
+    // One worker read answers both asks.
+    expect(posted).toHaveBeenCalledTimes(1);
+    const rows = await readMatterRowsNow();
+    expect(matters.map((m) => m.id)).toEqual(["matter_aaaaaaaaaaaa"]);
+    expect(matters.map((m) => m.id)).toEqual(rows.matters.map((m) => m.id));
+    // No situation written yet: nothing to tell.
+    expect(
+      await callOwnerSituation(new URL("/owner-situation", gateway.url).href)
+    ).toEqual({ built: "", text: "" });
+  } finally {
+    posted.mockRestore();
+    await gateway.stop(true);
+  }
+});
+
+test("Life's window: its three reads open to the app on this computer alone, and refuse a bad ask", async () => {
+  const paths = [
+    "/status/overview",
+    "/status/overview/activity?layer=memory",
+    "/status/overview/words?id=unit_000000000000",
+  ];
+  const authorization = `Bearer ${localKey()}`;
+  for (const path of paths) {
+    // No key; a paired app's or an agent's token; a website; a rebound name.
+    const asks: Parameters<typeof req>[1][] = [
+      {},
+      { headers: { authorization: "Bearer trn_made_up" } },
+      { headers: { authorization, origin: "https://evil.example" } },
+      { headers: { authorization }, host: `evil.example:${LOCAL_PORT}` },
+    ];
+    const refused = await Promise.all(
+      asks.map(async (init) => (await req(path, init)).status)
+    );
+    expect(refused).toEqual([401, 401, 403, 403]);
+    // Nothing of it on the port the phone, paired apps and agents reach.
+    expect(
+      (
+        await publicPortRoutes(undefined).request(
+          `http://life.example${path}`,
+          {
+            headers: { authorization },
+          }
+        )
+      ).status
+    ).toBe(404);
+  }
+  const ask = async (path: string) =>
+    (await req(path, { headers: { authorization } })).status;
+  expect(await ask("/status/overview/activity?layer=all")).toBe(400);
+  expect(await ask("/status/overview/words")).toBe(400);
+  expect(await ask("/status/overview/words?id=matter_1")).toBe(404);
+  expect(await ask("/status/overview/activity?layer=full")).toBe(200);
 });

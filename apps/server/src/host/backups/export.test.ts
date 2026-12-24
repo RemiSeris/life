@@ -17,6 +17,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
 
+import { ASK_FILES_DIR } from "../../agent-service-reads/ask-files";
 import { CHAT_FILES } from "../../core/chat-file-token";
 import { sha256Of } from "../../core/hash";
 import {
@@ -25,6 +26,7 @@ import {
   CHAT_CHANGES_WRITTEN,
   CHAT_FILTER_READINGS,
   CHAT_LEASES,
+  EXPORT_UPLOADS_DIR,
   EMBEDDED_T3_BASE,
   IMESSAGE_CLI_DIR,
   LIFE_STATE_DIR,
@@ -41,11 +43,12 @@ import {
 import { isLocked, LOCK } from "../../memory/store/memory-lock";
 import { PASSAGES } from "../../memory/store/memory-paths";
 import { DESCRIPTIONS } from "../../sources/photos/photos-descriptions";
-import { storeFiles } from "../../sources/voice-server/voice-store";
 import { writePassages } from "../../test-data/write-passages";
+import { storeFiles } from "../../voice-server/voice-store";
+import { PORTAL_JOINS } from "../bridges/portal-joins";
 import { CHAT_MARKS, CHAT_READ_THROUGH } from "../messaging/chat-marks";
 import { openChatChanges } from "../messaging/chat-sync";
-import { PORTAL_JOINS } from "../messaging/portal-joins";
+import { DRAFT_FILES_DIR } from "../owner-requests/draft-files";
 import { filesUnder, rowsIn, stage, stateInDataOf } from "./export";
 import { restore } from "./restore";
 
@@ -107,6 +110,8 @@ test("an export holds everything with its checksum and counts, and never a secre
     openChatChanges(CHAT_CHANGES).close();
     writeFileSync(CHAT_CHANGES_WRITTEN, "");
     writeFileSync(CHAT_LEASES, "{}");
+    mkdirSync(EXPORT_UPLOADS_DIR, { recursive: true });
+    writeFileSync(join(EXPORT_UPLOADS_DIR, "export-made-up.zip"), "zip");
     writeFileSync(CHAT_FILTER_READINGS, "{}");
     mkdirSync(IMESSAGE_CLI_DIR, { recursive: true });
     writeFileSync(join(IMESSAGE_CLI_DIR, "imessage-cli"), "bin");
@@ -178,6 +183,7 @@ test("an export holds everything with its checksum and counts, and never a secre
     // chat-sync's changes and their stamp, his chat filters' readings, open-chat leases and imessage-cli are rebuilt: never exported.
     expect(paths.some((p) => p.startsWith("state/chat-changes."))).toBe(false);
     expect(paths).not.toContain("state/chat-leases.json");
+    expect(paths.some((p) => p.startsWith("state/export-uploads"))).toBe(false);
     expect(paths).not.toContain("state/chat-filter-readings.json");
     expect(paths.some((p) => p.startsWith("state/imessage-cli/"))).toBe(false);
     expect(paths).toEqual(
@@ -540,6 +546,37 @@ const opaqueSqliteFixture = async (): Promise<{
     walkDir,
   };
 };
+
+// Regression case: backup-attached-sqlite
+test("backup-attached-sqlite: a database the owner attached never stops a backup: whole, it is kept as it is; half uploaded, left out", async () => {
+  const bytes = makeOpaqueSqliteBytes();
+  const whole = join(ASK_FILES_DIR, "a".repeat(64));
+  const half = join(ASK_FILES_DIR, "made-up.part");
+  // A draft's file keeps the name he gave it, even one Life's own leftovers have.
+  const drafts = ["shop.db", "film.part", "notes.bak"].map((name) =>
+    join(DRAFT_FILES_DIR, "made-up", name)
+  );
+  await mkdir(ASK_FILES_DIR, { recursive: true });
+  await mkdir(join(DRAFT_FILES_DIR, "made-up"), { recursive: true });
+  try {
+    await Promise.all([whole, half, ...drafts].map((f) => writeFile(f, bytes)));
+    const [out, archive] = await Promise.all([
+      mkdtemp(join(tmpdir(), "life-export-")),
+      writeOpaqueArchive(bytes),
+    ]);
+    const m = await stage(join(out, "out"), archive);
+    const hashOf = (file: string) =>
+      m.files.find((f) => f.path.endsWith(`/${basename(file)}`))?.sha256;
+    expect(hashOf(whole)).toBe(await sha256Of(whole));
+    const hash = await sha256Of(whole);
+    expect(drafts.map(hashOf)).toEqual(drafts.map(() => hash));
+    expect(hashOf(half)).toBeUndefined();
+  } finally {
+    rmSync(whole, { force: true });
+    rmSync(half, { force: true });
+    rmSync(join(DRAFT_FILES_DIR, "made-up"), { force: true, recursive: true });
+  }
+});
 
 // Regression case: backup-inventory-non-store-sqlite
 describe("backup-inventory-non-store-sqlite", () => {

@@ -22,15 +22,15 @@ import {
   AGENT_SERVICE_PROMPT_SUGGESTION,
 } from "../../core/paths";
 import { setSettings } from "../../core/settings";
+import { ask } from "../../host/acts/asks";
 import { requested } from "../../host/acts/change-todo-item";
-import { ask } from "../../host/owner-requests/asks";
 import { readLedger } from "../../memory/ledger/read-ledger";
 import * as matters from "../../memory/matters/matters";
+import { submitOwnerRequest } from "../../memory/needs-owner/submit-owner-request";
 import {
   RECIPIENT_RULE,
   readAskPage,
 } from "../../memory/owner-requests/owner-request-pages";
-import { submitOwnerRequest } from "../../memory/owner-requests/submit-owner-request";
 import { agentQuestionsNow } from "../../memory/owner-requests/submitted-requests";
 import { LEDGER } from "../../memory/store/memory-paths";
 import { readToldLife } from "../../memory/units/told-life";
@@ -44,12 +44,12 @@ import {
 import { endLostTurns } from "../agent-turns/recover-agent-turns";
 import { readMainBrief, rulesOf } from "../assignments/agent-packet";
 import { openAssignment, register } from "../assignments/assignment-writes";
-import { readForwardedOwnerAsk } from "../assignments/forwarded-ask";
 import { standingPlaceOf } from "../assignments/role-agents";
 import { applyAgentChanges } from "../moves/agent-changes";
 import { SessionLive } from "../runtimes/contract";
 import { NO_AGENT_CHOICE } from "../runtimes/runtime-for";
 import { openAgentServiceStore } from "../store/agent-service-writes";
+import { readForwardedOwnerAsk } from "../store/forwarded-ask-reads";
 import { fakeRuntime } from "../test-support/fake-runtime";
 import type { TestAgentService } from "../test-support/test-agent-service";
 import {
@@ -81,7 +81,7 @@ afterAll(() => setSettings({ agentService: null }));
 
 const main = () => agentInRole(t.agentService.db, "main");
 
-test("fresh-install-no-choice: with nothing picked, his ask answers that he picks one in Settings › Agents, and no agent starts", async () => {
+test("fresh-install-no-choice: with nothing picked, his ask answers that he picks one in Settings › AI usage, and no agent starts", async () => {
   setSettings({ agentService: {} });
   expect(await keepMainSession(t.agentService)).toBe(NO_AGENT_CHOICE);
   expect(t.fake.interactiveChecks).toBe(0);
@@ -181,13 +181,16 @@ test("his next words go to the same session without its brief, with his screen's
   const lines: MainSessionLine[] = [];
   const next = askLife(
     t.agentService,
-    { screen: { open: "matter:mat_x", tab: "inbox" }, words: "And this one?" },
+    {
+      screen: { open: "matter:mat_x", tab: "messaging" },
+      words: "And this one?",
+    },
     (l) => lines.push(l)
   );
   await flush();
   expect(t.fake.said[1]).toEqual({
     message:
-      'His words, through Ask Life: "And this one?"\nOn his screen (refs; `fetch` opens one): {"open":"matter:mat_x","tab":"inbox"}\nHanded work takes about: booking 10 min, lookup 60 s, other 3 min, redraft 30 s, reply 60 s, research 5 min.',
+      'His words, through Ask Life: "And this one?"\nOn his screen (refs; `fetch` opens one): {"open":"matter:mat_x","tab":"messaging"}\nHanded work takes about: booking 10 min, lookup 60 s, other 3 min, redraft 30 s, reply 60 s, research 5 min.',
     ref: first.ref,
     rules: readMainBrief(),
   });
@@ -906,15 +909,19 @@ test("Ask Life has everything (his rulings of 22 Nov 2026): his to-do list, an a
   expect(results.apt).toContain('\\"result\\":\\"failed\\"');
   expect(results.told).toContain("Kept");
   expect(results.priorTurn).toContain("Kept");
-  const saved = readToldLife(since).map((e) => e.text);
-  expect(saved).toStrictEqual(["the test boiler is fixed", prior]);
+  const saved = readToldLife(since);
+  expect(saved.map((e) => e.text)).toStrictEqual([
+    "the test boiler is fixed",
+    prior,
+  ]);
   expect(
     answer.kind === "reply" &&
       answer.acts.filter((a) => a.kind === "done" && a.savedWords !== undefined)
   ).toStrictEqual(
-    saved.map((savedWords) => ({
+    saved.map((e) => ({
       kind: "done",
-      savedWords,
+      ref: `msg:told-life|${e.id}`,
+      savedWords: e.text,
       what: "Saved to memory",
     }))
   );

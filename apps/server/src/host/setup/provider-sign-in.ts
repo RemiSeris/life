@@ -15,13 +15,14 @@ import { sha256Hasher } from "../../core/hash";
 import { linesFrom } from "../../core/line-stream";
 import { log } from "../../core/log";
 import { errorOf } from "../../core/log-line";
-import { exec } from "../../core/proc";
-import { writeSignInKey } from "../../core/secret";
+import { exec, isAbortError, sleepAbortable } from "../../core/proc";
+import { readOpenRouterKey, writeSignInKey } from "../../core/secret";
 import { engineKeys } from "../../models/llm";
 import {
   claudeEnvOf,
   claudeInstalled,
   claudeProgram,
+  creditsNow,
   readClaudeAuthStatus,
   readClaudeLoginDir,
 } from "../../models/runtime-auth";
@@ -44,6 +45,8 @@ const PAGE = "Back to Life: you can close this tab.";
 const WAIT_STEP = 500;
 /** How often it asks Claude Code whether he is in. */
 const STATUS_STEP = 2000;
+/** How often it asks OpenRouter whether his credits are in. */
+const CREDITS_STEP = 3000;
 const AN_HTTPS_PAGE = /^https:\/\/\S+$/u;
 const A_LOCAL_CALLBACK = /^http:\/\/(?:localhost|127\.0\.0\.1):\d+\/callback$/u;
 
@@ -166,7 +169,10 @@ export async function signInOpenRouter(
     return { ok: false };
   }
   if (!code) {
-    return { error: "OpenRouter: no answer in 10 minutes.", ok: false };
+    return {
+      error: "OpenRouter didn’t confirm your sign-in in 10 minutes. Try again.",
+      ok: false,
+    };
   }
   const key = await exchangeSignInCode(code, verifier, signal);
   if (isAborted(signal)) {
@@ -179,13 +185,37 @@ export async function signInOpenRouter(
   return { ok: true };
 }
 
+/** Waits until his OpenRouter account holds credits, before Life saves OpenRouter as its AI: the key alone goes there. */
+export async function waitForOpenRouterCredits(
+  signal: AbortSignal,
+  {
+    everyMs = CREDITS_STEP,
+    read = () => creditsNow(readOpenRouterKey()),
+    tries = WAIT / CREDITS_STEP,
+  } = {}
+): Promise<SignInResult> {
+  for (let asked = 0; asked < tries && !signal.aborted; asked += 1) {
+    if (((await read()) ?? 0) > 0) {
+      return { ok: !signal.aborted };
+    }
+    try {
+      await sleepAbortable(everyMs, signal);
+    } catch (error) {
+      if (!isAbortError(error)) {
+        throw error;
+      }
+    }
+  }
+  return { ok: false };
+}
+
 /** An npm shim or a desktop app alias cannot complete Claude Code’s browser login. */
 async function hasClaudeCode() {
   const program = claudeProgram();
   if (!claudeInstalled(program)) {
     return false;
   }
-  if (!hostPlatform.windows) {
+  if (!hostPlatform.claudeSignIn.checksProgram) {
     return true;
   }
   const status = await exec([program, "auth", "status", "--json"], {
@@ -212,12 +242,12 @@ export async function installClaude(
     return { ok: true };
   }
   installing();
-  const installed = await exec(hostPlatform.installClaudeArgs, {
+  const installed = await exec(hostPlatform.claudeSignIn.installArgs, {
     env: cliEnv(),
     timeout: WAIT,
   });
   return installed.code === 0 &&
-    (!hostPlatform.windows || (await hasClaudeCode()))
+    (!hostPlatform.claudeSignIn.checksProgram || (await hasClaudeCode()))
     ? { ok: true }
     : {
         error: "Claude Code's installer failed.",
@@ -252,35 +282,6 @@ const pageCatcherOf = (folder: string) => {
   return { browser, page };
 };
 
-/** Only return known explanations. Raw login output may contain a private link or code. */
-export function claudeLoginProblemOf(line: string) {
-  if (/git.bash/i.test(line)) {
-    return "Claude couldn’t start Git Bash on this PC. Reinstall Life or install Git for Windows, then try again.";
-  }
-  if (
-    /timed? ?out|network|ENOTFOUND|ECONN|certificate|fetch failed/i.test(line)
-  ) {
-    return "Claude couldn’t reach Anthropic. Check your connection and try again.";
-  }
-  if (/permission denied|access is denied|EACCES|EPERM/i.test(line)) {
-    return "Windows blocked Claude’s login. Check that you can run Claude Code on this PC.";
-  }
-  return undefined;
-}
-
-/** Windows Claude Code also prints a single-use fallback URL. No other CLI output goes to setup. */
-export function windowsClaudePageOf(line: string) {
-  const page = line.trim();
-  if (
-    !/^https:\/\/claude\.ai\/oauth\/authorize\?[A-Za-z0-9_-]{32,160}$/u.test(
-      page
-    )
-  ) {
-    return;
-  }
-  return page;
-}
-
 /** Claude Code's sign-in in his browser: its own login runs, the page it opens is handed on (Life opens it, and again
  * on his tap), and its status says when he is in. */
 export async function signInClaude(
@@ -295,13 +296,14 @@ export async function signInClaude(
       error: "Life couldn’t find Claude Code. Reopen Life and try again.",
     };
   }
-  const loginDir = hostPlatform.windows ? readClaudeLoginDir() : undefined;
+  const host = hostPlatform.claudeSignIn;
+  const loginDir = host.isLoginDirNamed ? readClaudeLoginDir() : undefined;
   if ((await readClaudeAuthStatus(program, loginDir)).loggedIn) {
     onReused?.();
     return { ok: true };
   }
   const folder =
-    open && hostPlatform.isClaudePageCaught
+    open && host.isPageCaught
       ? mkdtempSync(join(tmpdir(), "life-claude-sign-in-"))
       : undefined;
   const catcher = folder ? pageCatcherOf(folder) : undefined;
@@ -316,31 +318,24 @@ export async function signInClaude(
       open(page);
     }
   };
-  const args = [program, "auth", "login"];
-  if (hostPlatform.windows) {
-    args.push("--claudeai");
-  }
-  const login = Bun.spawn(args, {
+  const login = Bun.spawn([program, "auth", "login", ...host.loginArgs], {
     env: catcher
       ? { ...cliEnv(), BROWSER: catcher.browser }
       : claudeEnvOf(loginDir),
     stderr: "pipe",
-    stdin: hostPlatform.windows ? "pipe" : "ignore",
+    stdin: host.stdin,
     stdout: "pipe",
     windowsHide: true,
   });
   let problem: string | undefined;
   const consume = async (stream: ReadableStream<Uint8Array>) => {
     for await (const line of linesFrom(stream)) {
-      if (hostPlatform.windows) {
-        problem ??= claudeLoginProblemOf(line);
-      }
-      if (hostPlatform.windows && open && !isHandedOn && !signal.aborted) {
-        const page = windowsClaudePageOf(line);
-        if (page) {
-          isHandedOn = true;
-          open(page);
-        }
+      const said = host.readLine?.(line);
+      problem ??= said?.problem;
+      const page = said?.page;
+      if (page !== undefined && open && !isHandedOn && !signal.aborted) {
+        isHandedOn = true;
+        open(page);
       }
     }
   };
@@ -387,7 +382,10 @@ export async function signInClaude(
         };
       }
     }
-    return { error: "Claude: no sign-in in 10 minutes.", ok: false };
+    return {
+      error: "Claude didn’t confirm your sign-in in 10 minutes. Try again.",
+      ok: false,
+    };
   } finally {
     isClosing = true;
     login.kill();

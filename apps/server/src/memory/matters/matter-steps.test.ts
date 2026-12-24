@@ -4,19 +4,20 @@ import type { Episode } from "../../records/episode";
 import type { Observation } from "../../records/observation";
 import { outdatedBy } from "../corrections/status-folds";
 import { OWNER } from "../identity/read-truth";
-import { openItems } from "../reads/open-items";
-import { dayLines } from "../reads/read-day";
+import { openItems } from "../lookups/open-items";
 import {
   doneOf,
   doneOnOf,
   matterItems,
   rankedMattersOf,
-} from "../reads/read-open-items";
+} from "../lookups/read-open-items";
+import { dayLines } from "../reads/read-day";
 import { isMailerHandle } from "../units/units";
 import type { MatterRecords, MatterStepNow } from "./matter-steps";
 import {
   isEnded,
   matterReadingsOf,
+  openStepsOf,
   ownerStepsOf,
   statusOf,
 } from "./matter-steps";
@@ -132,6 +133,13 @@ const records = (over: Partial<MatterRecords> = {}): MatterRecords => ({
   retired: new Map(),
   todoItems: [],
   ...over,
+});
+/** A to-do item of his list, made from observation `ref` when given. */
+const todo = (n: number, over: object, ref?: string) => ({
+  at: "2026-10-18T12:00:00.000Z",
+  fields: { title: `Item ${n}`, ...over },
+  key: `entry_${pad(n)}`,
+  ref,
 });
 /** Observations said outdated on 19 Oct: retired for sure. */
 const gone = (...ids: string[]) =>
@@ -274,12 +282,6 @@ test("a matter's status: done when every open step is ended, stuck when the next
 });
 
 test("an open observation he owes or a to-do item no matter holds is an owner step, read as one; a to-do item made from it joins it", () => {
-  const todo = (n: number, over: object, ref?: string) => ({
-    at: "2026-10-18T12:00:00.000Z",
-    fields: { title: `Item ${n}`, ...over },
-    key: `entry_${pad(n)}`,
-    ref,
-  });
   const lone = [
     obs(21, "2026-10-18", { text: "Send Ana the plans" }),
     obs(22, "2026-10-18", { speaker: GRAN, text: "Gran wants a lift" }),
@@ -317,6 +319,26 @@ test("an open observation he owes or a to-do item no matter holds is an owner st
   expect(dayLines({ due: ranked.map((i) => i.line) })[0]).toStartWith(
     "Due (open items"
   );
+});
+
+test("lost-item-of-a-promise: a promise whose auto-added to-do item his list lost stays the one open step, and his Done on it ends it", () => {
+  const promise = obs(27, "2026-10-18", { type: "promise" });
+  const all = (over: Partial<MatterRecords> = {}) =>
+    readingsOf(
+      [],
+      records({
+        observations: [promise],
+        todoItems: [todo(4, { lost: true }, promise.id)],
+        ...over,
+      }),
+      "2026-10-19"
+    );
+  const [v, ...others] = all();
+  expect(others).toEqual([]);
+  expect(v?.newestOpenStep?.ref).toBe(promise.id);
+  // What his Done closes: the promise alone, never the item his list no longer has.
+  expect(v && openStepsOf(v).map((s) => s.ref)).toEqual([promise.id]);
+  expect(all({ retired: gone(promise.id) })).toEqual([]);
 });
 
 test("an episode and an observation of one day order by instant, in his zone", () => {
@@ -358,7 +380,7 @@ test("an episode and an observation of one day order by instant, in his zone", (
 });
 
 // audit-1-apple-open-loop: a plan he said aloud to no one (call the shop before buying the train) had no owner, so no
-// one nudged him. `read_day` lists it as due on its day, as a matter of one; never someone else's to-do, a sender's or
+// one nudged him. `read_day` lists it as due on its day, as an owner step; never someone else's to-do, a sender's or
 // one already ended. Up to a week late it is still listed, labelled (a missed daily review), and what he waits on, on
 // its day (#99).
 

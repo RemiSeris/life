@@ -17,6 +17,7 @@ import {
   phoneTestSimulator,
   recordVideo,
   setAppearance,
+  showSoftwareKeyboard,
   shutdown,
   sourceStamp,
 } from "./simulator";
@@ -35,7 +36,7 @@ const flowClass = (id: string) =>
   new RegExp(`class (${id}(?:[A-Z]\\w*)?Tests)\\b`).exec(
     readFileSync(join(IOS, "LifeE2E/Flows.swift"), "utf8")
   )?.[1] ?? id;
-// --watch <flow> (O7, or a class name): one visible simulator, animations on, a pause per step, recorded to
+// --watch <flow> (O7, or a class name): animations on, a pause per step, recorded to
 // docs/research/2026-11-26-ios-e2e/<flow>.mp4 (not committed).
 const parsed = parseScriptArgs({
   allowPositionals: true,
@@ -119,15 +120,15 @@ try {
   await bootStatus(visible);
   await grantAllPrivacy(visible);
   await setAppearance(visible, "dark");
+  await showSoftwareKeyboard(visible);
   // Keep parallel testing off and clear only this runner's leftover xcodebuild clones.
   await cleanTestingClones(PHONE_TEST_NAME);
   lap("simulators ready");
 
   if (flow) {
-    await execOk(["open", "-a", "Simulator"]);
     const video = join(
       IOS,
-      "../../../../docs/research/2026-11-26-ios-e2e",
+      "../../docs/research/2026-11-26-ios-e2e",
       `${flow}.mp4`
     );
     recording = recordVideo(visible, video);

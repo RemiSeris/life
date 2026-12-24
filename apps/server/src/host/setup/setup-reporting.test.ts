@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -13,6 +13,10 @@ import {
 
 // Setup's progress report (`reporting.setup`): fixed words and numbers alone, only while setup is unfinished and the switch
 // is on, a stall said once at 2 minutes of silence and then every 10.
+
+afterEach((): void => {
+  jest.useRealTimers();
+});
 
 interface Sent {
   event: string;
@@ -136,13 +140,14 @@ describe("setup reporting", () => {
 
   test("the supervisor's stages and failures leave as fixed words, each once per start, and only while setup is unfinished", () => {
     const { reporter, sent, state } = fakeReporter({});
+    reporter.step("computer");
+    sent.length = 0;
     reporter.supervisor("supervisor_stage", "started");
     reporter.supervisor("supervisor_stage", "started");
     reporter.supervisor("supervisor_error", "minute");
     reporter.supervisor("supervisor_error", "minute");
     reporter.supervisor("supervisor_stage", "gateway_started");
     expect(sent.map((s) => [s.event, s.properties.stage])).toEqual([
-      ["setup_started", undefined],
       ["supervisor_stage", "started"],
       ["supervisor_error", "minute"],
       ["supervisor_stage", "gateway_started"],
@@ -168,7 +173,26 @@ describe("setup reporting", () => {
     ).toBeUndefined();
     state.finished = true;
     reporter.supervisor("supervisor_stage", "menu_told");
-    expect(sent).toHaveLength(4);
+    expect(sent).toHaveLength(3);
+  });
+
+  test("nothing leaves and no ID is drawn before Start; a step that still fails after it is said", () => {
+    const { reporter, sent, state } = fakeReporter({});
+    reporter.supervisor("supervisor_stage", "started");
+    reporter.supervisor("supervisor_error", "minute");
+    reporter.step("you");
+    reporter
+      .command(["computer"])
+      .end({ code: 1, isAborted: false, isReadOnly: true });
+    expect(sent).toEqual([]);
+    expect(state.stored).toBeUndefined();
+    reporter.step("computer");
+    reporter.supervisor("supervisor_error", "minute");
+    expect(sent.map((s) => s.event)).toEqual([
+      "setup_started",
+      "setup_step",
+      "supervisor_error",
+    ]);
   });
 
   test("command names are their fixed first words, never an argument", () => {
@@ -207,7 +231,7 @@ describe("setup reporting", () => {
     expect(done.state.stored).toBe(false);
   });
 
-  test("the first event draws the ID once; the finish reports its seconds and turns the switch off", () => {
+  test("Start draws the ID once; the finish reports its seconds and turns the switch off", () => {
     const { reporter, sent, state } = fakeReporter({});
     reporter.step("computer");
     reporter.step("you");
@@ -231,6 +255,8 @@ describe("setup reporting", () => {
 
   test("a read-only command that succeeds is not reported; one cancelled is", () => {
     const { reporter, sent } = fakeReporter({});
+    reporter.step("computer");
+    sent.length = 0;
     reporter
       .command(["computer"])
       .end({ code: 0, isAborted: false, isReadOnly: true });
@@ -248,30 +274,32 @@ describe("setup reporting", () => {
     expect(STALL_MS).toEqual({ every: 600_000, first: 120_000 });
   });
 
-  test("a silent command stalls once at the first mark, then at each later one; a line or its end resets it", async () => {
+  test("a silent command stalls once at the first mark, then at each later one; a line or its end resets it", () => {
+    jest.useFakeTimers();
     const { reporter, sent } = fakeReporter({
       everyStallMs: 60,
       firstStallMs: 20,
     });
+    reporter.step("computer");
     const run = reporter.command(["install-speech", "ultra"]);
-    await Bun.sleep(35);
+    jest.advanceTimersByTime(35);
     const stalls = () => sent.filter((s) => s.event === "setup_stalled");
     expect(stalls()).toHaveLength(1);
     expect(stalls()[0]?.properties).toMatchObject({
       command: "install-speech",
     });
-    await Bun.sleep(30);
+    jest.advanceTimersByTime(30);
     // Not again before the later mark.
     expect(stalls()).toHaveLength(1);
-    await Bun.sleep(50);
+    jest.advanceTimersByTime(50);
     expect(stalls()).toHaveLength(2);
     run.end({ code: 0, isAborted: false, isReadOnly: false });
-    await Bun.sleep(80);
+    jest.advanceTimersByTime(80);
     expect(stalls()).toHaveLength(2);
 
     const talking = reporter.command(["voice", "start"]);
     for (let i = 0; i < 4; i += 1) {
-      await Bun.sleep(10);
+      jest.advanceTimersByTime(10);
       talking.line();
     }
     talking.end({ code: 0, isAborted: false, isReadOnly: false });
@@ -289,7 +317,7 @@ describe("setup reporting", () => {
         sent.push(payload);
       },
     });
-    reporter.step("you");
+    reporter.step("computer");
     expect(sent).toStrictEqual([]);
     expect(readSettings().reporting?.setup).toBe(false);
     setSettings((now) => {

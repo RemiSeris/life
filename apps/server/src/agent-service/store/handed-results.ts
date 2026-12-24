@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 
+import type { AssignmentRow } from "../../agent-service-reads/agent-service-read";
 import {
   agentOf,
   assignmentOf,
-  readCursor,
 } from "../../agent-service-reads/agent-service-read";
 import type {
   HandedRecord,
@@ -11,7 +11,11 @@ import type {
 } from "../../agent-service-reads/handed-work-reads";
 import {
   awaitedResultsName,
+  CARD_RESULTS_CURSOR,
+  cardResultsOf,
+  handedAsksOf,
   handedRecordName,
+  hasMovedSince,
   hasUnreadResult,
   owedWorkOf,
   readAwaitedResults,
@@ -20,6 +24,8 @@ import {
 import { currentSubjectOf } from "../../agent-service-reads/requested-work";
 import { clock } from "../../core/clock";
 import { WORK_REPORTED } from "../../events/events";
+import { isPending } from "../../memory/owner-requests/draft-contest";
+import { readOpenSubmittedRequestsWithClosure } from "../../memory/owner-requests/submitted-requests";
 import { queue, runWrite, saveCursor } from "./agent-service-writes";
 import { oweThreadPush } from "./thread-push-queue";
 import { insertLateReplyEntry } from "./thread-writes";
@@ -29,11 +35,9 @@ import { insertLateReplyEntry } from "./thread-writes";
 
 const saveRecord = (
   db: Database,
-  entry: number,
-  assignment: string,
-  record: HandedRecord
+  { entry, record }: Pick<HandedRow, "entry" | "record">
 ): void => {
-  saveCursor(db, handedRecordName(entry, assignment), JSON.stringify(record));
+  saveCursor(db, handedRecordName(entry, record.ask), JSON.stringify(record));
 };
 
 /** Whether assignment `id` can still take a result: open, its agent active. */
@@ -42,74 +46,151 @@ const isTaking = (db: Database, id: string): boolean => {
   return s?.closed_at === null && agentOf(db, s.agent_id)?.status === "active";
 };
 
-const owedNow = (db: Database, assignment: string): HandedRow[] =>
+/** The asks `assignment` was given and still owes a result, on the subject it has now. */
+export const owedNow = (db: Database, assignment: string): HandedRow[] =>
   owedWorkOf(db, assignment, currentSubjectOf(db, assignment)?.handed);
 
-/** Opens the record of his ask `ask` of entry `entry` handed to `assignment`, once. */
-export const openHandedRecord = (
-  db: Database,
-  entry: number,
+/**
+ * What becomes of an assignment's open cards as a result of it is delivered: `stay`, one of them can bring it to him;
+ * `ignored`, none does (they are withdrawn with the work, or the result is told in words whatever they hold).
+ */
+export type OpenCards = "ignored" | "stay";
+
+/** `OpenCards` when assignment `s` ends: a matter's stay open, a direct task's are withdrawn (`clearEndedAssignmentWork`). */
+export const openCardsAtEndOf = (
+  s: Pick<AssignmentRow, "matter_id">
+): OpenCards => (s.matter_id === null ? "ignored" : "stay");
+
+/**
+ * Which open card of `assignment` tells him the result of `row`: one the work itself asked since his ask, that names it,
+ * else, for a result it reached, that names none (a card that names no ask never says the work stopped). Never one that
+ * can't notify (`none`, or delivered silently).
+ */
+const cardOfResult = (
   assignment: string,
-  record: Pick<HandedRecord, "ask" | "reportsTo">
+  { at, record }: HandedRow,
+  isFailure: boolean
+): string | undefined => {
+  const own = readOpenSubmittedRequestsWithClosure().all.filter(
+    (d) =>
+      isPending(d) &&
+      d.assignment === assignment &&
+      d.push !== "none" &&
+      d.delivered?.silent !== true &&
+      Date.parse(d.at) >= Date.parse(at)
+  );
+  return (
+    own.find((d) => d.answersAsk === record.ask) ??
+    (isFailure ? undefined : own.find((d) => d.answersAsk === undefined))
+  )?.id;
+};
+
+/** Keeps the list of ended work whose card is still to tell him, `added` to it, those settled or deleted left out. */
+export const saveCardResults = (db: Database, added?: string): void => {
+  const left = new Set(cardResultsOf(db).map((r) => r.assignment));
+  if (added !== undefined) {
+    left.add(added);
+  }
+  saveCursor(
+    db,
+    CARD_RESULTS_CURSOR,
+    left.size === 0 ? null : JSON.stringify([...left])
+  );
+};
+
+/** His card told him these results of `rows`: owed no more. */
+export const markToldByCard = (
+  db: Database,
+  rows: readonly HandedRow[]
 ): void => {
-  if (readCursor(db, handedRecordName(entry, assignment)) === null) {
-    saveRecord(db, entry, assignment, record);
+  const deliveredAt = clock().toISOString();
+  for (const { entry, record } of rows) {
+    saveRecord(db, { entry, record: { ...record, deliveredAt } });
   }
 };
 
-/** Where a result went: the assignments that answer for the whole, the reply in his conversation, or both. */
+/** Where a result went: the assignments that answer for the whole, the cards left to bring it, the reply in his conversation. */
 export interface DeliveredTo {
   assignments: string[];
+  cards: string[];
   reply?: number;
 }
 
 /**
- * Delivers `result` for every handed ask `assignment` still owes, once to each place it is owed: to every assignment
+ * Delivers `text` for every handed ask `assignment` still owes (of `asks` alone, when named), once to each place it is owed: to every assignment
  * one reports to while that one can take it, and for the rest as one reply following the first of them, with a
- * notification owed. `isCardStanding`, a card of its own already tells him, so nothing is added to his thread.
+ * notification owed. `openCards`, said by every caller: when they `stay`, the result one of them brings (`cardOfResult`) stays
+ * owed, with that card and the words kept, so exactly one of the two notifies him (`settleCardResults`).
  * Undefined when nothing was owed or written.
  */
 export function deliverHandedWork(
   db: Database,
   assignment: string,
   {
+    asks,
     isFailure,
+    openCards,
     refs,
     text,
-  }: { isFailure: boolean; refs: readonly string[]; text: string },
-  isCardStanding = false
+  }: {
+    asks?: readonly string[] | undefined;
+    isFailure: boolean;
+    openCards: OpenCards;
+    refs: readonly string[];
+    text: string;
+  }
 ): DeliveredTo | undefined {
   const at = clock().toISOString();
+  const cards = new Set<string>();
   const toHim: HandedRow[] = [];
   const toAssignments = new Map<string, HandedRow[]>();
-  for (const row of owedNow(db, assignment)) {
+  const owed = owedNow(db, assignment).filter(
+    (r) => asks?.includes(r.record.ask) ?? true
+  );
+  for (const row of owed) {
     const to = row.record.reportsTo;
     if (to !== undefined && isTaking(db, to)) {
       toAssignments.set(to, [...(toAssignments.get(to) ?? []), row]);
-    } else {
+      continue;
+    }
+    const id =
+      openCards === "stay"
+        ? cardOfResult(assignment, row, isFailure)
+        : undefined;
+    if (id === undefined) {
       toHim.push(row);
+    } else {
+      const card = {
+        id,
+        refs,
+        text,
+        ...(isFailure && { isFailure: true as const }),
+      };
+      cards.add(id);
+      saveRecord(db, { ...row, record: { ...row.record, card } });
+      saveCardResults(db, assignment);
     }
   }
   for (const [to, rows] of toAssignments) {
     for (const { entry, record } of rows) {
-      saveRecord(db, entry, assignment, {
-        ...record,
-        deliveredAt: at,
-        result: { at, isFailure, readAt: null, text },
+      const result = { at, isFailure, readAt: null, text };
+      saveRecord(db, {
+        entry,
+        record: { ...record, deliveredAt: at, result },
       });
     }
-    const entry = rows.at(-1)?.entry;
+    const last = rows.at(-1);
     queue(db, WORK_REPORTED, [
       {
         assignment: to,
-        eventId: `result:${entry}:${assignment}`,
-        payload: { at, entry, from: assignment },
+        eventId: `result:${last?.record.ask}:${assignment}`,
+        payload: { at, entry: last?.entry, from: assignment },
       },
     ]);
   }
   const [first] = toHim;
   const reply =
-    first === undefined || isCardStanding
+    first === undefined
       ? null
       : insertLateReplyEntry(db, {
           answer: text,
@@ -120,7 +201,7 @@ export function deliverHandedWork(
         });
   if (reply !== null) {
     for (const { entry, record } of toHim) {
-      saveRecord(db, entry, assignment, { ...record, deliveredAt: at });
+      saveRecord(db, { entry, record: { ...record, deliveredAt: at } });
     }
     oweThreadPush(
       db,
@@ -130,9 +211,63 @@ export function deliverHandedWork(
     );
   }
   const assignments = [...toAssignments.keys()];
-  return assignments.length === 0 && reply === null
+  return assignments.length === 0 && cards.size === 0 && reply === null
     ? undefined
-    : { assignments, ...(reply !== null && { reply }) };
+    : { assignments, cards: [...cards], ...(reply !== null && { reply }) };
+}
+
+/**
+ * Tells him `text` in his thread, with its push: `assignment` keeps failing and stays open. News, not its result: every
+ * ask of his stays owed, so its cards and its later result still reach him. Each ask keeps when he was told
+ * (`failureToldAt`), so one unbroken failure is told once: again only for an ask of his not told of it yet (even one no
+ * turn was given), or once the work moved since (`hasMovedSince`). An ask that reports to an assignment ends there with
+ * `stopped` instead, once a turn was given it: a result is given there once, and that one goes on from it.
+ */
+export function tellStillFailing(
+  db: Database,
+  assignment: string,
+  { stopped, text }: { stopped: string; text: string }
+): void {
+  const { reported = [], his = [] } = Object.groupBy(
+    handedAsksOf(
+      db,
+      assignment,
+      currentSubjectOf(db, assignment)?.handed
+    ).filter((r) => r.record.deliveredAt === undefined),
+    ({ record: { reportsTo } }) =>
+      reportsTo !== undefined && isTaking(db, reportsTo) ? "reported" : "his"
+  );
+  if (reported.length > 0) {
+    deliverHandedWork(db, assignment, {
+      asks: reported.map((r) => r.record.ask),
+      isFailure: true,
+      openCards: "ignored",
+      refs: [],
+      text: stopped,
+    });
+  }
+  const at = clock().toISOString();
+  const news = his.find(
+    ({ record: { failureToldAt } }) =>
+      failureToldAt === undefined ||
+      hasMovedSince(db, assignment, failureToldAt)
+  );
+  const reply =
+    news === undefined
+      ? null
+      : insertLateReplyEntry(db, {
+          answer: text,
+          assignmentId: assignment,
+          at,
+          follows: news.entry,
+          refs: [],
+        });
+  if (reply !== null) {
+    for (const { entry, record } of his) {
+      saveRecord(db, { entry, record: { ...record, failureToldAt: at } });
+    }
+    oweThreadPush(db, "thread.failed", reply, clock());
+  }
 }
 
 /** A result as the assignment it reports to reads it. */
@@ -157,7 +292,10 @@ export function takeHandedResults(
   const unread = came.filter((r) => r.result.readAt === null);
   const readAt = clock().toISOString();
   for (const { entry, record, result } of unread) {
-    saveRecord(db, entry, from, { ...record, result: { ...result, readAt } });
+    saveRecord(db, {
+      entry,
+      record: { ...record, result: { ...result, readAt } },
+    });
   }
   const taken = new Map<string, TakenResult>();
   const given = unread.length > 0 ? unread : came.slice(-1);
@@ -188,35 +326,34 @@ export function awaitResults(
   return from.filter((f) => hasUnreadResult(db, f, id));
 }
 
-/** Moves his ask of entry `entry` from `from`, which closed without reading it, to `to`: the result is owed there now. */
-export function moveHandedWork(
-  db: Database,
-  entry: number,
-  from: string,
-  to: string
-): void {
-  const raw = readCursor(db, handedRecordName(entry, from));
-  if (raw === null || from === to) {
+/** Moves told ask `ask`, which the assignment it was handed to closed without reading, to `to`: its result is owed there now. */
+export function moveHandedWork(db: Database, ask: string, to: string): void {
+  const row = db
+    .query<{ from: string; record: string }, [string]>(
+      `select h.assignment_id as [from], c.value as record from handed_work h
+        join cursor c on c.name = 'work:' || h.entry_id || ':' || h.ask where h.ask = ?`
+    )
+    .get(ask);
+  if (row === null || row.from === to) {
     return;
   }
-  const record = JSON.parse(raw) as HandedRecord;
-  runWrite(
-    db,
-    "update or ignore handed_work set assignment_id = ? where entry_id = ? and assignment_id = ?",
-    [to, entry, from]
-  );
-  saveCursor(db, handedRecordName(entry, from), null);
-  openHandedRecord(db, entry, to, record);
-  const waiter = record.reportsTo;
+  const { from } = row;
+  runWrite(db, "update handed_work set assignment_id = ? where ask = ?", [
+    to,
+    ask,
+  ]);
+  const { reportsTo } = JSON.parse(row.record) as HandedRecord;
   const awaited =
-    waiter === undefined ? undefined : readAwaitedResults(db, waiter);
-  if (waiter !== undefined && awaited !== undefined) {
+    reportsTo === undefined ? undefined : readAwaitedResults(db, reportsTo);
+  if (reportsTo !== undefined && awaited !== undefined) {
+    // Another ask's result it left unread is still waited for.
+    const now = hasUnreadResult(db, from, reportsTo) ? [from, to] : [to];
     saveCursor(
       db,
-      awaitedResultsName(waiter),
+      awaitedResultsName(reportsTo),
       JSON.stringify({
         ...awaited,
-        results: awaited.results.map((r) => (r === from ? to : r)),
+        results: awaited.results.flatMap((r) => (r === from ? now : [r])),
       })
     );
   }

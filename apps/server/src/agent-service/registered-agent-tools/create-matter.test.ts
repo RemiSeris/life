@@ -7,7 +7,7 @@ import { clock, MIN } from "../../core/clock";
 import { AGENT_SERVICE_ID } from "../../core/life-names";
 import { OWNER_DATA_DIR } from "../../core/paths";
 import { ASK_TOLD } from "../../events/events";
-import { ask } from "../../host/owner-requests/asks";
+import { ask } from "../../host/acts/asks";
 import { LEDGER, MATTER_LOG } from "../../memory/store/memory-paths";
 import {
   projectMatterLog,
@@ -107,6 +107,13 @@ test("c1-open-matter-no-truth: main session create_matter opens a matter from ve
     said: words,
   });
   expect(again).toEqual({ id, state: "already_open" });
+  // One ask, several matters: each name is its own.
+  expect(
+    await createMatter(agentService, s, turn, {
+      name: "Notary fees",
+      said: words,
+    })
+  ).toMatchObject({ state: "opened" });
 
   // Stored in the matter log with owner's verbatim goal, no truth/projects/ written, no new agent registered.
   const stored = projectMatterLog().matters.find((m) => m.id === id);
@@ -205,13 +212,13 @@ test("readAssignmentOriginConversation returns the handed entry and prior same-d
   const e3 = openEntry(agentService.db, { words: "Please handle it" });
   setSystemTime(new Date(T0 + 3 * MIN));
   const eOther = openEntry(agentService.db, { words: "Unrelated entry" });
-  recordHandedWork(
-    agentService.db,
-    e3,
-    s.id,
-    "other",
-    new Date(T0 + 2 * MIN).toISOString()
-  );
+  recordHandedWork(agentService.db, {
+    ask: "ask_1",
+    assignment: s.id,
+    at: new Date(T0 + 2 * MIN).toISOString(),
+    entry: e3,
+    kind: "other",
+  });
 
   const conv = readAssignmentOriginConversation(agentService, s, e3);
   expect("entries" in conv ? conv.entries?.map((x) => x.id) : []).toEqual([
@@ -239,13 +246,13 @@ test("a handed conversation carries the chats Life's answer cited", () => {
   });
   setSystemTime(new Date(T0 + MIN));
   const e2 = openEntry(agentService.db, { words: "Send it to the lawyer" });
-  recordHandedWork(
-    agentService.db,
-    e2,
-    s.id,
-    "other",
-    new Date(T0 + MIN).toISOString()
-  );
+  recordHandedWork(agentService.db, {
+    ask: "ask_1",
+    assignment: s.id,
+    at: new Date(T0 + MIN).toISOString(),
+    entry: e2,
+    kind: "other",
+  });
   const conv = readAssignmentOriginConversation(agentService, s, e2);
   expect("entries" in conv ? conv.entries?.map((x) => x.refs) : []).toEqual([
     ["msg:whatsapp|chat-a|m1"],

@@ -24,6 +24,7 @@ import {
   createClaudeLines,
   createStepsUI,
   runFlowSteps,
+  speechScopeOf,
   stepAnswerOf,
 } from "./setup/setup-steps.js";
 
@@ -62,6 +63,29 @@ test("Windows explains speech availability without grading the PC", () => {
   );
   expect(page.langs()).toContain("If you choose it");
   expect(page.langs()).toContain("Skip for now");
+});
+
+test("only local speech's install changes the model on the page; recognition's leaves its pending check", () => {
+  const code = readFileSync(
+    new URL("setup/setup.js", import.meta.url),
+    "utf-8"
+  );
+  const takeApp = /function takeApp\(app\) \{.*?\n\}/su.exec(code)?.[0];
+  const after = (model: string) => {
+    const page = { computer: { speech: { model: null, recheck: "ultra" } } };
+    runInNewContext(
+      `${takeApp}; takeApp({ speechJob: { state: "installed", model } })`,
+      setupVmSandbox({
+        model,
+        S: page,
+        syncContact: () => undefined,
+        watchPhone: () => undefined,
+      })
+    );
+    return page.computer.speech;
+  };
+  expect(after("recognition")).toEqual({ model: null, recheck: "ultra" });
+  expect(after("ultra")).toMatchObject({ model: "ultra", recheck: undefined });
 });
 
 test("A saved Windows model needs an explicit check after a speech update", () => {
@@ -147,7 +171,13 @@ const sourceOf = (start: string, fn: string) => {
 test("a change on the agents page alone redraws it (its state is in the snapshot)", () => {
   const snapshot = vmValueOf(
     `(function () { ${sourceOf("function snapshot() {", "function snapshot")} return snapshot; })()`,
-    { AGENTS, S, whatsapp: { view: {} } },
+    {
+      AGENTS,
+      messaging: { view: {} },
+      S,
+      voice: { view: {} },
+      whatsapp: { view: {} },
+    },
     (v): v is () => string => typeof v === "function"
   );
   const now = snapshot();
@@ -213,7 +243,7 @@ type StartVoiceFn = (
 const isStartVoiceFn = (v: unknown): v is StartVoiceFn =>
   typeof v === "function";
 
-const startVoice: StartVoiceFn = (() => {
+const startVoiceBody = (() => {
   const source = readFileSync(
     new URL("setup/setup.js", import.meta.url),
     "utf-8"
@@ -224,13 +254,14 @@ const startVoice: StartVoiceFn = (() => {
   if (body === undefined) {
     throw new Error("startVoice body missing from setup.js");
   }
-  return vmValueOf(
-    `async function startVoice(S, command, draw, writeSetting, go) { ${body} }
-    startVoice;`,
-    {},
-    isStartVoiceFn
-  );
+  return body;
 })();
+const startVoice: StartVoiceFn = vmValueOf(
+  `async function startVoice(S, command, draw, writeSetting, go) { ${startVoiceBody} }
+  startVoice;`,
+  { AbortSignal, speechScopeOf },
+  isStartVoiceFn
+);
 
 test("windows-setup-languages-errors: Other is offered and a refused language save shows its reason", async () => {
   expect(LANGS.at(-1)).toBe("Other");
@@ -259,6 +290,38 @@ test("windows-setup-languages-errors: Other is offered and a refused language sa
   expect(advanced).toBe(false);
 });
 
+test("windows-setup-languages-limit: a language save that hangs gives the page back and says so", async () => {
+  S.langs = { English: true };
+  let limitMs = 0;
+  const limited = vmValueOf(
+    `async function startVoice(S, command, draw, writeSetting, go) { ${startVoiceBody} }
+    startVoice;`,
+    {
+      AbortSignal: {
+        timeout: (ms: number) => {
+          limitMs = ms;
+          return AbortSignal.abort();
+        },
+      },
+      speechScopeOf,
+    },
+    isStartVoiceFn
+  );
+  await limited(
+    S,
+    () => ({ code: -1, error: "Cancelled." }),
+    () => undefined,
+    () => {
+      throw new Error("must not write after a hang");
+    },
+    () => {
+      throw new Error("must not advance after a hang");
+    }
+  );
+  expect(S.saveWhy).toBe("Life took too long to save that.");
+  expect(limitMs).toBe(120_000);
+});
+
 test("windows-voice-sources-failure: a refused sources save redraws without advancing", async () => {
   S.settings = { sources: [] };
   let drawn = 0;
@@ -282,6 +345,25 @@ test("windows-voice-sources-failure: a refused sources save redraws without adva
 });
 
 describe("windows-setup-mai-disclosure", () => {
+  it("names the languages this PC's own transcription doesn't cover, and never says they are fine", () => {
+    S.computer = {
+      capable: true,
+      line: "Sample PC",
+      localLanguages: ["English", "French"],
+      speech: { model: "ultra", models: ["ultra", "v3"] },
+    };
+    const savedLangs = S.langs;
+    S.langs = { English: true, Thai: true };
+    S.speechChoice = "ultra";
+    const html = createStepsUI({ LANGS: ["English", "Thai"], S }).langs();
+    expect(html).toContain("Life transcribes English and French on this PC.");
+    expect(html).toContain("Thai and other languages aren’t supported here");
+    expect(html).toContain("may come out wrong or missing");
+    expect(html).toContain("No audio leaves this PC.");
+    S.langs = savedLangs;
+    S.speechChoice = "";
+  });
+
   it("discloses whole-audio cloud transcription on Microsoft Azure via OpenRouter and reuses or connects OpenRouter", () => {
     const ui = createStepsUI({ LANGS, S });
     S.computer = { capable: false, line: "PC · x64 · 16 GB · 100 GB free" };
@@ -394,24 +476,34 @@ const claudeFlow = (
 };
 
 describe("windows-setup-claude", (): void => {
-  it("uses the chosen memory account and offers no unverified agent route", () => {
+  it("uses the chosen memory account, with Claude and DeepSeek under More options", () => {
     S.app = { started: true };
     S.settings = { engine: "claude" };
     const ui = createStepsUI(claudeContext);
     const html = ui.ai();
-    expect(html).toContain('data-ai="claude" aria-checked="true"');
+    // Saved but not known to work: a tap sets it up, and nothing claims it is in use.
+    expect(html).toContain('data-ai="claude"');
+    expect(html).not.toContain("In use");
+    expect(html).not.toContain('role="radio"');
     expect(html).toContain("Claude Pro or Max");
     expect(html).toContain("ChatGPT");
     expect(html).toContain("DeepSeek Flash");
     expect(html).toContain("Recommended for low-cost memory");
-    expect(html).toContain('data-ai="openrouter" aria-checked="false"');
-    expect(html).not.toContain("More options");
-    expect(html).not.toContain('data-ai="both"');
+    expect(html).toContain('data-ai="openrouter"');
+    expect(html.indexOf("More options")).toBeGreaterThan(
+      html.indexOf('data-ai="openrouter"')
+    );
+    expect(html.indexOf('data-ai="both"')).toBeGreaterThan(
+      html.indexOf("More options")
+    );
     expect(html).toContain("agents send work and context");
     expect(html).toContain("DeepSeek alone is for memory only");
     S.ai = "codex";
     expect(aiCommand()).toStrictEqual(["ai", "codex"]);
-    expect(ui.ai()).toContain('data-ai="codex" aria-checked="true"');
+    expect(ui.ai()).toContain('data-ai="codex"');
+    S.ai = "both";
+    expect(aiCommand()).toStrictEqual(["ai", "both"]);
+    expect(ui.ai()).toContain("OpenRouter keeps no copy");
   });
 
   it("cancels the live Claude login and retries only that line on a fresh signal", async () => {
@@ -455,24 +547,31 @@ describe("windows-setup-claude", (): void => {
     expect(stepAnswerOf("ai", claudeContext)).toBe("Continue");
   });
 
-  it("stops a silent login and offers a choice without switching accounts", async () => {
+  it("a failed login shows Life's own words and offers a choice without switching accounts", async () => {
     const { flow, render, run } = claudeFlow({
-      command: (args, _input, _onLine, signal): Promise<{ code: number }> =>
-        args.at(-1) === "install"
-          ? Promise.resolve({ code: 0 })
-          : awaitFakeAbort(() => undefined, signal),
+      command: (args): Promise<{ code: number; error?: string }> =>
+        Promise.resolve(
+          args.at(-1) === "install"
+            ? { code: 0 }
+            : {
+                code: 1,
+                error:
+                  "Claude didn’t confirm your sign-in in 10 minutes. Try again.",
+              }
+        ),
       draw: () => undefined,
-      timeoutMs: 1,
     });
     expect(await run()).toBe(false);
-    expect(flow.why).toContain("took too long");
+    expect(flow.why).toBe(
+      "Claude didn’t confirm your sign-in in 10 minutes. Try again."
+    );
     S.app = { started: true };
     S.needsAI = false;
     expect(render()).toContain("Set up Claude later");
     S.needsAI = true;
     expect(render()).not.toContain("Set up Claude later");
     S.needsAI = false;
-    expect(render()).toContain("choose another account");
+    expect(render()).toContain("Change account");
     expect(S.ai).toBe("claude");
     expect(stepAnswerOf("ai", claudeContext)).toBeNull();
   });
@@ -616,20 +715,22 @@ const prepareCodexInstallFlow = (
 };
 
 describe("windows-setup-codex-install", (): void => {
-  it("streams install progress, supports cancel and retry, and loads compatible models", async (): Promise<void> => {
-    const { codex, hasAborted, setFailSignIn, ui } = makeCodexHarness();
+  it("streams install progress, supports cancel and retry, and loads models only when asked", async (): Promise<void> => {
+    const { calls, codex, hasAborted, setFailSignIn, ui } = makeCodexHarness();
     const { aiFlow, line } = prepareCodexInstallFlow(codex);
     expect(ui.ai()).toContain('data-cancel="ai"');
     const cancelledRun = line.run();
     expect(line.wait).toBe("Installing Codex…");
     codex.cancelAiFlow();
     expect([await cancelledRun, hasAborted()]).toStrictEqual([
-      { ok: false, why: "Cancelled." },
+      { ok: false, why: "Cancelled. Try again, or press Change account." },
       true,
     ]);
     setFailSignIn(false);
     const retried = await line.run();
     Object.assign(aiFlow, { done: true, running: false });
+    expect(calls).not.toContainEqual(["sign-in", "codex", "models"]);
+    await codex.loadModels();
     expect([
       retried,
       line.wait,
@@ -689,7 +790,7 @@ describe("windows-setup-codex-management", (): void => {
   });
 });
 
-test("windows-answered-page: first-run ends at pair, deferred sources chains inline far only when enabled and unpicked, and outside steps stay directly openable", () => {
+test("windows-answered-page: first-run ends at pair, deferred sources chains messaging, then inline far only when enabled and unpicked, and outside steps stay directly openable", () => {
   S.app = { started: true };
   S.ai = "codex";
   S.current = "ai";
@@ -701,9 +802,13 @@ test("windows-answered-page: first-run ends at pair, deferred sources chains inl
   S.current = "pair";
   expect(nextStep()).toBeNull();
 
-  // Deferred sources -> inline far when a source is enabled and no range has been picked yet.
+  // Deferred sources -> messaging, as on the Mac.
   S.explicitStep = "sources";
   S.current = "sources";
+  expect(nextStep()).toBe("messaging");
+  // Messaging -> inline far when a source is enabled and no range has been picked yet.
+  S.explicitStep = "messaging";
+  S.current = "messaging";
   S.ints = [{ group: "sources", id: "google", state: "working" }];
   expect(nextStep()).toBe("far");
   S.ints = [
@@ -833,6 +938,75 @@ test("choosing local stops cloud first and stays local if activation fails", asy
   state.speechChoice = "mai";
   await start(false);
   expect(calls.at(-1)).toEqual(["setup-languages", '["English"]', "mai"]);
+});
+
+describe("languages this PC doesn't cover", () => {
+  const covered = ["English", "French"];
+  const over = (o: Record<string, unknown>) =>
+    Object.assign(S, {
+      computer: { localLanguages: covered, speech: { model: "ultra" } },
+      isCloudForOthers: false,
+      langs: { English: true, Other: false, Thai: true },
+      settings: { sources: ["voice"] },
+      speechChoice: "ultra",
+      voiceKeySet: false,
+      ...o,
+    });
+  const ui = createStepsUI({ LANGS, S });
+  const askedOf = async () => {
+    const calls: string[][] = [];
+    await startVoice(
+      S,
+      (args) => {
+        calls.push(args);
+        return { code: 0 };
+      },
+      () => undefined,
+      () => {
+        throw new Error("unexpected write");
+      },
+      () => undefined
+    );
+    return calls;
+  };
+
+  test("windows-local-never-cloud: On this PC stays local with a language it doesn't cover, key or not", async () => {
+    over({ voiceKeySet: true });
+    expect(speechScopeOf(S)).toBe("local");
+    expect(ui.langs()).toMatch(/data-only-here aria-pressed="true"/u);
+    expect(ui.langs()).not.toContain("use cloud transcription");
+    expect(await askedOf()).toEqual([
+      ["setup-languages", '["English","Thai"]', "local"],
+      ["install-speech", "ultra"],
+    ]);
+  });
+
+  test("the mixed choice names what leaves, waits for OpenRouter, then installs local speech too", async () => {
+    over({ isCloudForOthers: true });
+    const page = ui.langs();
+    expect(page).toContain(
+      "<b>Thai and other unsupported languages</b> use cloud transcription, even if not selected. <b>English and French</b> stay on this PC."
+    );
+    expect(page).toContain("Microsoft Azure via OpenRouter");
+    expect(page).toContain("data-voice-openrouter");
+    expect(stepAnswerOf("langs", { S })).toBeNull();
+    S.voiceKeySet = true;
+    expect(stepAnswerOf("langs", { S })).toBe(
+      "Use local and cloud transcription"
+    );
+    expect(await askedOf()).toEqual([
+      ["setup-languages", '["English","Thai"]', "hybrid"],
+      ["install-speech", "ultra"],
+    ]);
+    S.langs = { Other: true };
+    expect(ui.langs()).toContain("<b>Unsupported languages</b> use cloud");
+  });
+
+  test("with every ticked language covered, there is no mixed choice and a saved one is local", () => {
+    over({ isCloudForOthers: true, langs: { English: true } });
+    expect(speechScopeOf(S)).toBe("local");
+    expect(ui.langs()).not.toContain('data-speech="hybrid"');
+  });
 });
 
 describe("windows-ai-accounts-limits-and-backup", () => {
@@ -1107,9 +1281,11 @@ describe("D4 independent AI readiness follows effective agent selection", () => 
               askLife: {
                 configured: "Chosen by you",
                 effective: "Codex",
+                instanceId: "codex",
                 source: "custom",
               },
               at: "2026-12-21T22:30:00Z",
+              choicesAt: "2026-12-21T22:29:00Z",
               memory: { provider: "Claude" },
             },
             started: true,
@@ -1166,4 +1342,111 @@ describe("D4 independent AI readiness follows effective agent selection", () => 
       AGENTS.rows = savedRows;
     }
   });
+
+  test.each(["inherited_setup", "inherited_agents", "custom", "hand_over"])(
+    "%s: an account nobody has read yet is being checked, never ready",
+    (source) => {
+      const savedRows = AGENTS.rows;
+      const savedWhy = AGENTS.why;
+      const readinessOf = (
+        choicesAt?: string,
+        isClosing = false,
+        engine = "claude"
+      ) =>
+        aiReadinessOf(
+          {
+            // A reload keeps no pick: only the saved engine.
+            ai: null,
+            app: {
+              aiOverview: {
+                agents: { configured: "c", effective: "Claude" },
+                askLife: {
+                  configured: "c",
+                  effective: "Claude",
+                  instanceId: "claudeAgent",
+                  source,
+                },
+                at: "2026-12-21T22:30:00Z",
+                ...(choicesAt === undefined ? {} : { choicesAt }),
+                memory: { provider: "Claude" },
+              },
+              started: true,
+            },
+            flows: {
+              ai: {
+                done: false,
+                running: false,
+                why: "Cancelled. Try again, or press Change account.",
+              },
+            },
+            settings: { engine },
+          },
+          { state: "waiting_on_user", why: "Add credits on OpenRouter." },
+          isClosing
+        );
+      const row = {
+        canAddAccount: false,
+        canInstall: false,
+        canRemove: false,
+        canSignIn: true,
+        canSignOut: false,
+        canUpdate: false,
+        enabled: true,
+        instanceId: "claudeAgent",
+        label: "Claude",
+        ready: false,
+        signedIn: false,
+      };
+      const readAt = "2026-12-21T22:29:00Z";
+      try {
+        AGENTS.rows = undefined;
+        expect(readinessOf()?.agents).toEqual({
+          kind: "checking",
+          label: "Checking agent account…",
+        });
+        expect(readinessOf(readAt)?.agents).toEqual({
+          kind: "ready",
+          label: "✓ Claude",
+        });
+
+        // A catalog saved before T3 stopped answering says nothing of now.
+        const staleAt = "2026-12-21T22:20:00Z";
+        expect(readinessOf(staleAt)?.agents.kind).toBe("checking");
+        AGENTS.why = "Life could not reach your agents.";
+        expect(readinessOf(staleAt)?.agents).toEqual({
+          detail: "Life could not reach your agents.",
+          kind: "not_ready",
+          label: "Not ready",
+        });
+        expect(readinessOf(readAt)?.agents.kind).toBe("ready");
+        AGENTS.why = savedWhy;
+
+        // "Claude and DeepSeek": memory runs on OpenRouter, agents on Claude.
+        expect(readinessOf(readAt, false, "openrouter")?.agents.kind).toBe(
+          "ready"
+        );
+
+        // T3's own row, signed out, wins over an older catalog that still lists it.
+        AGENTS.rows = [row];
+        for (const at of [undefined, readAt]) {
+          expect(readinessOf(at)?.agents).toEqual({
+            detail: "Sign in to Claude in AI accounts so Ask Life can run.",
+            kind: "not_ready",
+            label: "Not ready",
+          });
+        }
+        AGENTS.rows = [{ ...row, ready: true, signedIn: true }];
+        expect(readinessOf()?.agents.kind).toBe("ready");
+
+        // The buttons it names are on the AI page alone.
+        expect(readinessOf()?.memory.detail).toContain("Change account");
+        expect(readinessOf(readAt, true)?.memory.detail).toBe(
+          "Add credits on OpenRouter."
+        );
+      } finally {
+        AGENTS.rows = savedRows;
+        AGENTS.why = savedWhy;
+      }
+    }
+  );
 });

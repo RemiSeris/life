@@ -18,6 +18,7 @@ import {
   storeVersionOf,
 } from "../../agent-service-reads/agent-service-shape";
 import { openWritable } from "../../core/sqlite";
+import { lifeRefsOf } from "../../memory/refs/refs";
 import {
   checkpointToRollbackJournal,
   openAgentServiceStore,
@@ -231,8 +232,65 @@ describe("the old shape", () => {
     }
   });
 
+  it("thread-entry-kind gives a v22 store's thread entries a null kind, keeping their rows and an open turn, at schema parity", () => {
+    const { dir, path } = freshAt(22);
+    const db = openWritable(path, WAIT_MS, { strict: true });
+    db.run(
+      "insert into turn (id, agent_id, assignment_id, cause, started_at) values (1, 'agt_a', 'asg_a', 'ask', '2026-12-22T00:00:00Z')"
+    );
+    db.run(
+      "insert into thread_entry (id, asked_at, words, answer, refs, turn_id) values (1, '2026-12-22T00:00:00Z', 'made-up words', null, '[]', 1), (2, '2026-12-22T00:01:00Z', null, 'made-up notice', '[\"msg:whatsapp|m1\",\"matter_0000000000a1\"]', null)"
+    );
+    db.run("drop index thread_entry_by_kind");
+    db.run("alter table thread_entry drop column kind");
+    db.close();
+    expect(isRefused(path)).toBe(true);
+
+    runStoreSteps(path, dir, STORE_STEPS);
+    runStoreSteps(path, dir, STORE_STEPS);
+
+    const upgraded = openWritable(path, WAIT_MS, { strict: true });
+    const clean = openAgentServiceStore(join(dir, "clean.sqlite"));
+    try {
+      expect(storeVersionOf(upgraded)).toBe(STORE_VERSION);
+      expect(
+        upgraded
+          .query("select id, words, answer, turn_id, kind from thread_entry")
+          .all()
+      ).toEqual([
+        { answer: null, id: 1, kind: null, turn_id: 1, words: "made-up words" },
+        {
+          answer: "made-up notice",
+          id: 2,
+          kind: null,
+          turn_id: null,
+          words: null,
+        },
+      ]);
+      expect(upgraded.query("select ended_at from turn").all()).toEqual([
+        { ended_at: null },
+      ]);
+      expect(columnsOf(upgraded)).toEqual(columnsOf(clean));
+      expect(
+        upgraded
+          .query(
+            "select sql from sqlite_master where name = 'thread_entry_by_kind'"
+          )
+          .get()
+      ).not.toBeNull();
+      expect(
+        readdirSync(dir).filter((f) =>
+          f.startsWith("agent-service-before-thread-entry-kind-")
+        )
+      ).toHaveLength(1);
+    } finally {
+      upgraded.close();
+      clean.close();
+    }
+  });
+
   it("turn-delegated-usd gives a v16 store's turns a null delegated_usd, keeping every turn, at schema parity", () => {
-    const { dir, path } = freshAt(STORE_VERSION - 5);
+    const { dir, path } = freshAt(16);
     const db = openWritable(path, WAIT_MS, { strict: true });
     db.run(
       "insert into turn (id, agent_id, assignment_id, cause, started_at, tokens_in) values (1, 'agt_a', 'asg_a', 'tick', '2026-12-01T00:00:00Z', 10)"
@@ -258,7 +316,7 @@ describe("the old shape", () => {
   });
 
   it("drop-native-session drops the runtimes' own session ids, keeping every turn", () => {
-    const { dir, path } = freshAt(STORE_VERSION - 6);
+    const { dir, path } = freshAt(15);
     const db = openWritable(path, WAIT_MS, { strict: true });
     db.run(
       "create table native_session (native_id text primary key, session text not null, seen_at text not null)"
@@ -286,7 +344,7 @@ describe("the old shape", () => {
   });
 
   it("drop-retired-runtimes drops the Claude and pi runtime blocks and turn.search_usd, keeping every turn, the open one untouched", () => {
-    const { dir, path } = freshAt(STORE_VERSION - 10);
+    const { dir, path } = freshAt(11);
     const db = openWritable(path, WAIT_MS, { strict: true });
     db.run("alter table turn add column search_usd real");
     db.run(
@@ -330,7 +388,7 @@ describe("the old shape", () => {
   // Regression case t3-cached-input-counted-twice: turns T3 ran on Codex before the fix stored their cache reads in
   // `tokens_in` too. Made-up agents, sessions and counts.
   it("t3-cache-counted-once takes the cache reads out of the input of T3 Codex turns before the fix, and of no other turn", () => {
-    const { dir, path } = freshAt(STORE_VERSION - 8);
+    const { dir, path } = freshAt(13);
     const db = openWritable(path, WAIT_MS, { strict: true });
     db.run(
       `insert into session (agent_id, runtime, ref, link, started_at) values
@@ -395,7 +453,7 @@ describe("the old shape", () => {
   // Regression case shared-instructions-identity: sessions opened while every agent's brief shared one provider file
   // never resume. Made-up agents and sessions.
   it("end-shared-instruction-sessions ends every open session and clears each agent's, once, behind its own copy", () => {
-    const { dir, path } = freshAt(STORE_VERSION - 7);
+    const { dir, path } = freshAt(14);
     const db = openWritable(path, WAIT_MS, { strict: true });
     db.run(
       `insert into agent (id, brief, runtime, folder, session, link, status, created_at) values
@@ -454,7 +512,7 @@ describe("the old shape", () => {
   // Regression case selection-not-runtime: a v16 store's runtime names become T3 instance ids, an effort that
   // instance's option, and the fallback's table goes. Made-up agents; the open turn gets only its own row's rename.
   it("selections-from-runtimes maps runtime names to T3 instances and efforts to options, sends the fallback's agents home, and drops the fallback", () => {
-    const { dir, path } = freshAt(STORE_VERSION - 4);
+    const { dir, path } = freshAt(17);
     const db = openWritable(path, WAIT_MS, { strict: true });
     db.run("alter table agent drop column options");
     db.run("alter table agent add column effort text");
@@ -647,7 +705,7 @@ describe("the old shape", () => {
 
   // The phone's overview of agents' work (21 Dec 2026): a store before it gets its `turn_plan` table, nothing else.
   it("turn-plan adds the running turns' task list table to a v19 store, keeping every turn", () => {
-    const { dir, path } = freshAt(STORE_VERSION - 2);
+    const { dir, path } = freshAt(19);
     const seed = openWritable(path, WAIT_MS, { strict: true });
     seed.run("drop table turn_plan");
     seed.run(
@@ -671,7 +729,7 @@ describe("the old shape", () => {
 
   // The owner's ruling of 19 Dec 2026: Siri's asks are the main session's; the `siri` role and its agent retire.
   it("retire-siri ends the Siri session's agent, its assignment and session, and leaves the main session and his thread as they are", () => {
-    const { dir, path } = freshAt(STORE_VERSION - 3);
+    const { dir, path } = freshAt(18);
     const seed = openWritable(path, WAIT_MS, { strict: true });
     seed.run(
       "insert into agent (id, brief, runtime, folder, session, link, status, role, created_at) values ('agt_siri', 'b', 'codex', '/tmp', 'thr_s', 't3-thread:thr_s', 'active', 'siri', '2026-12-17T00:00:00Z'), ('agt_main', 'b', 'codex', '/tmp', null, null, 'active', 'main', '2026-12-17T00:00:00Z')"
@@ -722,7 +780,7 @@ describe("the old shape", () => {
 
 // His tap on a "Hey Life" bubble's Send (21 Dec 2026): entries get the wake they sent, older ones none.
 it("thread-entry-wake-start gives a v20 store's thread entries an empty wake, keeping their rows, at schema parity", () => {
-  const { dir, path } = freshAt(STORE_VERSION - 1);
+  const { dir, path } = freshAt(20);
   const seed = openWritable(path, WAIT_MS, { strict: true });
   seed.run("drop index thread_entry_by_wake");
   seed.run("alter table thread_entry drop column wake_start");
@@ -850,6 +908,277 @@ it("checkpointToRollbackJournal switches a WAL store to delete mode, restores qu
 
     expect(db.query("pragma journal_mode").values()[0]?.[0]).toBe("delete");
     expect(db.query("pragma query_only").values()[0]?.[0]).toBe(1);
+  } finally {
+    db.close();
+  }
+});
+
+it("handed-work-per-ask keeps every row, rowid and record, by its told ask, exactly as a fresh store is shaped", () => {
+  const { dir, path } = freshAt(21);
+  const db = openWritable(path, WAIT_MS, { strict: true });
+  db.run("drop table handed_work");
+  db.run(
+    "create table handed_work (entry_id integer not null, assignment_id text not null, kind text not null, handed_at text not null, ended_at text, primary key (entry_id, assignment_id))"
+  );
+  const at = "2026-12-20T10:00:00.000Z";
+  const row = (id: number, entry: number, asg: string, record?: object) => {
+    db.run(
+      "insert into handed_work (rowid, entry_id, assignment_id, kind, handed_at) values (?, ?, ?, 'other', ?)",
+      [id, entry, asg, at]
+    );
+    if (record) {
+      db.run("insert into cursor (name, value) values (?, ?)", [
+        `work:${entry}:${asg}`,
+        JSON.stringify(record),
+      ]);
+    }
+  };
+  const result = { at, isFailure: false, readAt: null, text: "Made up." };
+  row(3, 1, "asg_a", { ask: "ask_owed", reportsTo: "asg_b" });
+  row(5, 1, "asg_b", { ask: "ask_done", deliveredAt: at });
+  row(8, 2, "asg_a", { ask: "ask_unread", deliveredAt: at, result });
+  row(9, 3, "asg_a");
+  row(11, 4, "asg_a", { ask: "ask_twice" });
+  row(13, 4, "asg_b", { ask: "ask_twice" });
+  db.run("insert into cursor (name, value) values ('workday', 'kept')");
+  // SQLite's own default, whatever this build's: the rebuild may not lean on a rename.
+  db.run("pragma legacy_alter_table = 0");
+  db.close();
+
+  runStoreSteps(path, dir);
+  runStoreSteps(path, dir);
+
+  const shapeOf = (store: ReturnType<typeof openWritable>) => ({
+    columns: store.query("pragma table_info(handed_work)").all(),
+    indexes: store
+      .query<{ name: string }, []>(
+        "select name from pragma_index_list('handed_work') order by name"
+      )
+      .all()
+      .map((i) => [
+        i.name,
+        store.query(`pragma index_info(${i.name})`).values(),
+      ]),
+    triggers: store
+      .query(
+        "select name, sql from sqlite_master where type = 'trigger' order by name"
+      )
+      .values(),
+  });
+  const now = openAgentServiceStore(path);
+  const clean = openAgentServiceStore(join(dir, "clean.sqlite"));
+  try {
+    expect(shapeOf(now)).toEqual(shapeOf(clean));
+    expect(
+      now
+        .query(
+          "select rowid, ask, entry_id, assignment_id from handed_work order by rowid"
+        )
+        .values()
+    ).toEqual([
+      [3, "ask_owed", 1, "asg_a"],
+      [5, "ask_done", 1, "asg_b"],
+      [8, "ask_unread", 2, "asg_a"],
+      [9, "before:3:asg_a", 3, "asg_a"],
+      [11, "before:4:asg_a", 4, "asg_a"],
+      [13, "ask_twice", 4, "asg_b"],
+    ]);
+    expect(
+      now
+        .query<{ name: string; value: string }, []>(
+          "select name, value from cursor where name glob 'work*' order by name"
+        )
+        .all()
+        .map((c) => [c.name, c.value])
+    ).toEqual([
+      ["work:1:ask_done", JSON.stringify({ ask: "ask_done", deliveredAt: at })],
+      [
+        "work:1:ask_owed",
+        JSON.stringify({ ask: "ask_owed", reportsTo: "asg_b" }),
+      ],
+      [
+        "work:2:ask_unread",
+        JSON.stringify({ ask: "ask_unread", deliveredAt: at, result }),
+      ],
+      ["work:4:ask_twice", JSON.stringify({ ask: "ask_twice" })],
+      ["workday", "kept"],
+    ]);
+    // The triggers still write the rebuilt table.
+    writing(now, () => {
+      now.run(
+        "insert into turn (agent_id, assignment_id, cause, started_at) values ('agt_a', 'asg_a', 'start', ?)",
+        [at]
+      );
+      now.run("update turn set ended_at = ?", [at]);
+    });
+    expect(
+      now
+        .query("select count(*) from handed_work where ended_at is not null")
+        .values()
+    ).toEqual([[4]]);
+  } finally {
+    now.close();
+    clean.close();
+  }
+});
+
+describe("retired-answer-blocks", () => {
+  const fenced = (kind: string, body: unknown) =>
+    `\`\`\`life:${kind}\n${JSON.stringify(body)}\n\`\`\``;
+  const ref = "life:msg:whatsapp|m(1";
+  const table = fenced("table", {
+    columns: ["Bead", "Colour", "Bags"],
+    from: "life:payments-days:2026-11-01/2026-11-30",
+    rows: [
+      ["Tila | half", "red_ish", 19],
+      ["Round", "[blue]", 14.5],
+    ],
+    total: 33.5,
+  });
+  const timeline = fenced("timeline", {
+    items: [
+      { ref, state: "failure", title: "Bounced", when: "2026-11-05T14:30" },
+      {
+        detail: "2 * 90 THB",
+        state: "waiting",
+        stretch: "expected",
+        title: "Refund",
+        when: "2026-11-12",
+      },
+      { stretch: "unclear", title: "1. Asked", when: "2026-11-05" },
+      { state: "success", title: "Paid", when: "2026-11-02" },
+      { state: "cancelled", title: "- Visit", when: "2026-11-20" },
+      { state: "done", title: "Packed", when: "2026-11-21" },
+    ],
+  });
+  const paper = fenced("document", {
+    from: "life:msg:whatsapp|1",
+    kind: "receipt",
+    lines: ["2 coffees", 90],
+    title: "Cafe",
+    total: 90,
+  });
+  const items = fenced("items", ["life:matter_aaaaaaaaaaaa"]);
+  const kept = [
+    "  Plain words, | a | b |\n",
+    `Two:\n${items}`,
+    "How to write ```life:table in words",
+    null,
+  ];
+
+  it("turns each into Markdown that says the same, once, behind one copy, leaving every other row and column as it was", () => {
+    const { dir, path } = freshAt(24);
+    const seed = openWritable(path, WAIT_MS, { strict: true });
+    for (const answer of [
+      `So far:\n${table}\nThat is all.`,
+      `${timeline}\n${items}`,
+      paper,
+      fenced("table", { columns: ["Only"], from: ref, rows: [[1]], total: 1 }),
+      "Odd:\n```life:timeline\n{not json\n```",
+      ...kept,
+    ]) {
+      seed.run(
+        "insert into thread_entry (asked_at, words, answer, refs) values ('2026-12-01T00:00:00Z', 'Made up?', ?, '[\"msg:whatsapp|1\"]')",
+        [answer]
+      );
+    }
+    const others = "select * from thread_entry order by id";
+    const before = seed.query<{ answer: string | null }, []>(others).all();
+    seed.close();
+
+    runStoreSteps(path, dir);
+    runStoreSteps(path, dir);
+
+    const db = openAgentServiceStore(path);
+    try {
+      const after = db.query<{ answer: string | null }, []>(others).all();
+      const answers = after.map((row) => row.answer);
+      expect(answers).toEqual([
+        `So far:
+
+| Bead | Colour | Bags |
+| --- | --- | ---: |
+| Tila \\| half | red\\_ish | 19 |
+| Round | \\[blue\\] | 14.5 |
+| **Total** |  | **33.5** |
+
+[Source](life:payments-days%3A2026-11-01%2F2026-11-30)
+
+That is all.`,
+        `- **2026-11-02** Paid (succeeded)
+- **2026-11-05** 1\\. Asked (what happened before it is unclear)
+- **2026-11-05 14:30** [Bounced](life:msg%3Awhatsapp%7Cm%281) (failed)
+- **2026-11-12** Refund (waiting; not happened yet): 2 \\* 90 THB
+- **2026-11-20** \\- Visit (cancelled)
+- **2026-11-21** Packed (done)
+
+${items}`,
+        `**Cafe** (receipt)
+
+- 2 coffees
+- 90
+
+**Total: 90**
+
+[Source](life:msg%3Awhatsapp%7C1)`,
+        `| Only |
+| ---: |
+| 1 |
+| **Total 1** |
+
+[Source](life:msg%3Awhatsapp%7Cm%281)`,
+        "Odd:\n```\n{not json\n```",
+        ...kept,
+      ]);
+      expect(lifeRefsOf(answers[1] ?? "")).toEqual(["msg:whatsapp|m(1"]);
+      expect(after.map((row) => ({ ...row, answer: null }))).toEqual(
+        before.map((row) => ({ ...row, answer: null }))
+      );
+      expect(storeVersionOf(db)).toBe(STORE_VERSION);
+    } finally {
+      db.close();
+    }
+    expect(
+      readdirSync(dir).filter((f) => f.startsWith("agent-service-before-"))
+    ).toHaveLength(1);
+  });
+});
+
+it("a store already at 25 gets the reminder table", () => {
+  const { dir, path } = freshAt(25);
+  const seed = openWritable(path, WAIT_MS, { strict: true });
+  seed.run("drop table reminder");
+  seed.close();
+  runStoreSteps(path, dir);
+  const db = openAgentServiceStore(path);
+  try {
+    expect(storeVersionOf(db)).toBe(STORE_VERSION);
+    expect(db.query("select count(*) as n from reminder").get()).toEqual({
+      n: 0,
+    });
+  } finally {
+    db.close();
+  }
+});
+
+it("a store already at 26 keeps its reminders and gets what Undo needs", () => {
+  const { dir, path } = freshAt(26);
+  const seed = openWritable(path, WAIT_MS, { strict: true });
+  seed.run("alter table reminder drop column before");
+  seed.run("alter table reminder drop column answered_at");
+  seed.run(
+    "insert into reminder (id, said, title, schedule, state, revision, last, created_at) values ('rem_a1', 'x', 'Take your vitamins', '{}', 'open', 1, 'x', 'x')"
+  );
+  seed.close();
+  runStoreSteps(path, dir);
+  const db = openAgentServiceStore(path);
+  try {
+    expect(storeVersionOf(db)).toBe(STORE_VERSION);
+    expect(
+      db.query("select title, answered_at, before from reminder").all()
+    ).toEqual([
+      { answered_at: null, before: null, title: "Take your vitamins" },
+    ]);
   } finally {
     db.close();
   }

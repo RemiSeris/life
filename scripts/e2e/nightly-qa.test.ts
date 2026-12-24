@@ -10,10 +10,12 @@ import {
   lastPassedDemoSha,
   nightlyArgs,
   perfBudgetWarningsOf,
+  RELEASE_CHECK_SUITE_TIMEOUT_MS,
   RELEASE_CHECK_TEST,
   RELEASE_CHECK_TIMEOUT_MS,
   readNightlyLog,
   releaseCheckArgs,
+  runReleaseChecks,
   runCmd,
   shouldRunDemo,
 } from "./nightly-qa";
@@ -23,7 +25,7 @@ describe("nightly-qa 1", () => {
     expect(shouldRunDemo(null, [])).toBe(true);
     expect(
       shouldRunDemo("abc123", [
-        "apps/server/src/memory/reads/words.ts",
+        "apps/server/src/memory/lookups/words.ts",
         "docs/operations.md",
       ])
     ).toBe(false);
@@ -215,5 +217,17 @@ describe("nightly-qa release check", () => {
       [...command, "./apps/server/src/host/watcher/watch.test.ts"],
     ]);
     expect(RELEASE_CHECK_TIMEOUT_MS).toBeGreaterThanOrEqual(30_000);
+  });
+  it("release-check-suite-outlives-a-minute: a whole suite is never ended at exec's one-minute default", async () => {
+    // regression case: release-check-suite-outlives-a-minute (a passing suite was killed partway at load 400+)
+    const timeouts: (number | undefined)[] = [];
+    await runReleaseChecks("/repo", (_cmd, o) => {
+      timeouts.push(o?.timeout);
+      return Promise.resolve("");
+    });
+    expect(timeouts).toEqual(
+      releaseCheckArgs.map(() => RELEASE_CHECK_SUITE_TIMEOUT_MS)
+    );
+    expect(RELEASE_CHECK_SUITE_TIMEOUT_MS).toBeGreaterThanOrEqual(5 * 60_000);
   });
 });

@@ -14,7 +14,6 @@ import {
   dictationRoutes,
   healthRoutes,
   latestTurnRoutes,
-  MAC_SOCKET_PATH,
   ownerVoiceRoutes,
   pageRoutes,
   placeRoutes,
@@ -74,10 +73,8 @@ export const DEVICE = [
   "POST /apple-health",
   "POST /diagnostics",
   "POST /dictation/composer",
-  "POST /dictation/composer/remote",
   "POST /dictation/hey-life",
   "POST /dictation/hey-life/verified",
-  "POST /dictation/transcript",
   "POST /events",
   "POST /health/heartbeat",
   "POST /location-history",
@@ -132,19 +129,26 @@ const MAP = [
   "GET /transcripts/{jobId}/audio",
   "POST /naming-queue/answer",
 ];
-// What Life's own token opens: its reads and explicit writes, never phone uploads, heartbeats, dictation or backups.
+// What Life's own token opens: its reads, explicit writes and its computer's calls, never the phone's uploads, heartbeats, dictation or backups.
 export const LIFE = [
   ...CORRECTIONS,
   "DELETE /notifications/live-activity-tokens",
   "GET /apple-health",
   "GET /naming-queue",
+  // Teaching the owner's voice from the computer: one offered clip, never a whole block's audio.
+  "GET /owner-voice",
+  "GET /owner-voice/clip",
   "GET /switches",
   "GET /turns/clip",
   "GET /vocabulary",
   "POST /naming-queue/answer",
   "POST /notifications",
-  "POST /notifications/hey-life",
+  "POST /notifications/live-activity",
+  "POST /owner-voice/candidates",
+  "POST /owner-voice/confirm",
   "PUT /notifications/live-activity-token",
+  // A computer's calls: a `computer:` source alone (routes/pages.ts).
+  "PUT /sources/{sourceId}/pages/{firstPage}",
   "PUT /switches",
   "PUT /vocabulary",
 ];
@@ -163,15 +167,13 @@ const UNSEARCHED = new Set([
   "/health/heartbeat",
   "/events",
   "/diagnostics",
-  "/notifications/hey-life",
+  "/notifications/live-activity",
   "/notifications/live-activity-token",
   "/notifications/live-activity-tokens",
   // Nothing of it is kept.
   "/dictation/composer",
-  "/dictation/composer/remote",
   "/dictation/hey-life",
   "/dictation/hey-life/verified",
-  "/dictation/transcript",
   // It sweeps itself when AI comes back on.
   "/switches",
 ]);
@@ -218,7 +220,7 @@ export function createApp(s: Services) {
   app.use(
     "*",
     except(
-      [...PUBLIC_PATHS, MAC_SOCKET_PATH],
+      PUBLIC_PATHS,
       bearerAuth({
         verifyToken: (token, c) => {
           const hash = Buffer.from(sha256Hex(token), "hex");
@@ -232,6 +234,10 @@ export function createApp(s: Services) {
             });
           }
           c.set(
+            "isLifeToken",
+            found !== undefined && found[0] === config.LIFE_TOKEN_HASH
+          );
+          c.set(
             "isMapToken",
             found !== undefined && found[0] === config.MAP_TOKEN_HASH
           );
@@ -240,16 +246,6 @@ export function createApp(s: Services) {
       })
     )
   );
-  // The Mac's token opens its socket and nothing else; the device token doesn't open it.
-  const macHash = config.MAC_TOKEN_HASH
-    ? Buffer.from(config.MAC_TOKEN_HASH, "hex")
-    : null;
-  const macAuth = bearerAuth({
-    verifyToken: (token) =>
-      macHash !== null &&
-      sameSecret(Buffer.from(sha256Hex(token), "hex"), macHash),
-  });
-  app.use(MAC_SOCKET_PATH, macAuth);
   // Whatever a write changed (a transcript, the time map, a speaker, a person's name),
   // the search index catches up in the background. A sweep reads only what is stale.
   app.use("*", async (c, next) => {

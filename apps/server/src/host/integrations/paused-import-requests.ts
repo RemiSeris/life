@@ -7,13 +7,13 @@ import { log } from "../../core/log";
 import { errorOf } from "../../core/log-line";
 import { LIFE_STATE_DIR } from "../../core/paths";
 import { writePrivate } from "../../core/secret";
+import { submitOwnerRequest } from "../../memory/needs-owner/submit-owner-request";
 import { resolveDraft } from "../../memory/owner-requests/draft-ask";
-import { submitOwnerRequest } from "../../memory/owner-requests/submit-owner-request";
 import { enabledSources } from "../../memory/units/sources";
 import type { PausedImport } from "./paused-imports";
 import { pausedImportsNow } from "./paused-imports";
 
-// Deterministic inbox card for export copies Life cannot read yet (`pausedImportsNow`): offers the zero-PII shape report
+// Deterministic card for export copies Life cannot read yet (`pausedImportsNow`): offers the zero-PII shape report
 // as a mail draft to `DEVELOPER_CONTACT` once per report digest, with no agent or model call. Sent only on his Send.
 
 const offeredFilePath = () =>

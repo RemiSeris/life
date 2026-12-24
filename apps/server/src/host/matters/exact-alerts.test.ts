@@ -15,13 +15,13 @@ import { readJson } from "../../core/files";
 import { pushIdOf } from "../../core/push-id";
 import { SEEN_FOR } from "../../events/event-channels";
 import type { ListenedSource } from "../../events/events";
-import { appendOwnerInstruction } from "../../memory/ledger/apply-instruction";
+import { appendOwnerInstruction } from "../../memory/matters/apply-instruction";
 import {
   ExactAlertSpec,
   INSTRUCTIONS,
   InstructionRequest,
   standingInstructionsFor,
-} from "../../memory/ledger/instructions";
+} from "../../memory/matters/instructions";
 import type { People } from "../../memory/people/read-people";
 import type { SourceEvent } from "../../records/source";
 import { runExactAlertsJob, WATCH_JOBS } from "../watcher/watch-jobs";
@@ -81,6 +81,7 @@ const fakeSource = (events: readonly SourceEvent[]): ListenedSource => ({
         Date.parse(e.at) >= since.getTime() &&
         (before === undefined || Date.parse(e.at) < before.getTime())
     ),
+  onMap: false,
   silentAfter: 3600,
 });
 
@@ -336,8 +337,7 @@ describe("exact local alerts & personal guide", () => {
 
   it("delivers ID-only phone pushes through the production watch-jobs entry point", async () => {
     const dir = await mkdtemp(join(tmpdir(), "life-exact-alerts-watch-"));
-    const voiceServerPush =
-      await import("../../sources/voice-server/voice-server-push");
+    const voiceServerPush = await import("../../phone-push/voice-server-push");
     const spy = spyOn(voiceServerPush, "notifyPhone").mockResolvedValue(true);
     try {
       expect(WATCH_JOBS.some((job) => job.name === "watch.exact-alerts")).toBe(

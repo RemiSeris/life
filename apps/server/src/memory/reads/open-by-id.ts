@@ -7,6 +7,10 @@ import {
   shownPhoneOf,
 } from "../../sources/archive/archived";
 import { shownRecentFileNameOf } from "../asks/draft";
+import type { Hit, SharedReads } from "../lookups/find-refs";
+import { findRef, readsOnce } from "../lookups/find-refs";
+import type { FetchOptions } from "../lookups/words";
+import { readChatsPage, readFetch } from "../lookups/words";
 import { noAskPageOf } from "../owner-requests/owner-request-pages";
 import { readPaymentSlip } from "../owner-requests/payment-slip";
 import type { Ref } from "../refs/refs";
@@ -24,12 +28,8 @@ import { WITHIN_REFUSED } from "../units/recording-cut";
 import { isDirect, sourceOf } from "../units/sources";
 import { asData } from "../units/unit-lines";
 import { textOf, UNKNOWN } from "../units/units";
-import type { Hit, SharedReads } from "./find-refs";
-import { findRef, readsOnce } from "./find-refs";
 import { readMatterThread } from "./matter-thread";
 import { readPaymentDays } from "./payments-read";
-import type { FetchOptions } from "./words";
-import { readChatsPage, readFetch } from "./words";
 
 /**
  * `fetch`'s one entry, over the one ref grammar (`parseRef`): a malformed ref says why; a person's read part opens by
@@ -39,7 +39,7 @@ import { readChatsPage, readFetch } from "./words";
  * turn `readFetch`'s. `fromTurn` and `limit` page a conversation only, and `within` (`at`, `until`) cuts a recording only.
  */
 export async function openById(
-  id: string,
+  given: string,
   from: number | undefined,
   limit: number | undefined,
   readPerson: (
@@ -50,6 +50,8 @@ export async function openById(
   within: FetchOptions = {},
   toolPages: ReadonlyMap<string, string> = new Map()
 ): Promise<string | Record<string, unknown>> {
+  // A card, a goal or an answer links a ref as `life:<ref>`: the link opens like the ref.
+  const id = given.startsWith("life:") ? given.slice(5) : given;
   const ref = parseRef(id);
   if ("error" in ref) {
     return asData([`(${ref.error})`]);

@@ -1,8 +1,18 @@
 name: Windows install & Codex proof
 # Life CI calls it on promotion and on branch runs that touch Windows (hosted-plan.ts `windows`); also runnable alone.
+# With a published release's tag it installs that public file instead of building one:
+# `gh workflow run windows-codex.yml --ref v0.1.0 -f release=v0.1.0`.
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      release:
+        description: A published release's tag, to check its public Windows installer (run it from that tag)
+        type: string
+        default: ""
   workflow_call: {}
+
+env:
+  RELEASE: ${{ inputs.release }}
 
 permissions:
   contents: read
@@ -10,8 +20,9 @@ permissions:
 jobs:
   unit:
     name: Windows tray desktop probe
+    if: inputs.release == ''
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,9 +33,39 @@ jobs:
           GOTOOLCHAIN: auto
           CGO_ENABLED: "0"
         run: go test -mod=readonly ./...
+      # Each on its own: a style rule turns the job red and hides no test.
+      - name: Check the shape of the computer's screen and call sound
+        if: "!cancelled()"
+        timeout-minutes: 2
+        working-directory: apps/windows-screen
+        run: cargo fmt --check
+      - name: Lint the computer's screen and call sound
+        if: "!cancelled()"
+        timeout-minutes: 8
+        working-directory: apps/windows-screen
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+      # No graphics card here: the shipped helper says so, then the desktop tests take the same path on Windows' own renderer
+      # and H.264 encoder, which a server has only with this feature.
+      - name: Test the computer's screen and call sound
+        if: "!cancelled()"
+        timeout-minutes: 12
+        working-directory: apps/windows-screen
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked -- --test-threads=1
+          Install-WindowsFeature Server-Media-Foundation
+          cargo test --locked --features h264-for-tests -- --test-threads=1
       # Runs without the dependencies: it starts tray.ps1 from the checkout.
       - name: Probe the tray on the interactive desktop
-        timeout-minutes: 5
+        if: "!cancelled()"
+        timeout-minutes: 8
         shell: powershell
         run: ./scripts/packaging/check-windows-tray.ps1 -Out "$env:RUNNER_TEMP\tray-probe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -33,14 +74,43 @@ jobs:
           name: windows-tray-probe
           path: ${{ runner.temp }}/tray-probe
           if-no-files-found: warn
+  synapse-patch:
+    name: Synapse's own file-path tests on the source Life patches
+    if: inputs.release == ''
+    # They expect `/` in paths. Windows' own names are tried on Windows (`packaged-homeserver.ts`).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Patch the pinned source and run its tests
+        shell: bash
+        run: |
+          src="$RUNNER_TEMP/synapse"; venv="$RUNNER_TEMP/venv"
+          bun scripts/packaging/windows-synapse.ts "$src"
+          version=$(bun -e 'import { SYNAPSE_VERSION } from "./apps/server/src/core/pinned"; console.log(SYNAPSE_VERSION)')
+          python3 -m venv "$venv"
+          # The same version's Linux build, for what it needs and its compiled part, which these tests don't touch.
+          "$venv/bin/pip" install --quiet --only-binary :all: "matrix-synapse[test]==$version"
+          cp "$venv"/lib/python3*/site-packages/synapse/synapse_rust.abi3.so "$src/synapse/"
+          cd "$src"
+          "$venv/bin/python" -c 'import synapse.media.filepath as f; assert f.WINDOWS_DEVICE_RE, f.__file__'
+          "$venv/bin/python" -m twisted.trial tests.media.test_filepath
   update:
     name: Update installed Windows Life from N to N+1 (${{ matrix.mode }})
+    if: inputs.release == ''
     strategy:
       fail-fast: false
       matrix:
         mode: [desktop, recovery]
     runs-on: windows-latest
-    timeout-minutes: 65
+    timeout-minutes: 80
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -63,17 +133,28 @@ jobs:
         with:
           path: ~/.dotnet/tools
           key: dotnet-vpk-1.2.161-${{ runner.os }}
-      - name: Enable the isolated Windows recovery rehearsal for these two test builds
+      # The messaging server's wheel, built again when its source, patch or tools change (`windows-synapse.ts` checks its own key).
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/synapse-windows
+          key: synapse-windows-${{ hashFiles('scripts/packaging/synapse-windows.patch', 'scripts/packaging/windows-synapse.ts', 'apps/server/src/core/pinned.ts') }}
+      - name: Test the recovery script
         if: matrix.mode == 'recovery'
-        run: ./scripts/packaging/enable-windows-recovery-proof.ps1
+        run: bun test --timeout 120000 apps/server/src/host/windows/windows-recovery.test.ts
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/windows-cache/bridges-bin
+          key: windows-bridges-${{ hashFiles('apps/server/src/sources/shared/networks.ts', 'scripts/packaging/bundled-tools.ts', 'scripts/packaging/windows-bridges.ts') }}
       # N, then N+1 beside it: each build starts from an empty dist/windows, so N's release is moved out first.
       - name: Package N and N+1 without signing or publishing
-        timeout-minutes: 15
+        timeout-minutes: 35
         shell: bash
         run: |
           command -v vpk >/dev/null || dotnet tool install -g vpk --version 1.2.161
           bun scripts/packaging/windows.ts 0.1.0
           mv dist/windows/releases "$RUNNER_TEMP/release-n"
+          # Recovery is rehearsed between versions that store data differently, as nearly every release does.
+          if [ "${{ matrix.mode }}" = recovery ]; then echo '// N+1' >> apps/server/src/core/pinned.ts; fi
           bun scripts/packaging/windows.ts 0.1.1
       - name: Install N, then update it to N+1 through a local feed
         timeout-minutes: 45
@@ -98,8 +179,9 @@ jobs:
           if-no-files-found: warn
   windows:
     name: Verify Windows Codex signature & loopback
+    if: inputs.release == ''
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       PINNED_CLI: node_modules/@openai/codex-win32-x64/vendor/x86_64-pc-windows-msvc/bin/codex.exe
     steps:
@@ -132,8 +214,8 @@ jobs:
         run: |
           bun -e '
             import { resolve } from "node:path";
-            import { stageAndVerifyCodexBinary } from "./apps/server/src/models/providers/codex-trust";
-            import { probeCodexBinary } from "./apps/server/src/models/providers/codex-verify";
+            import { stageAndVerifyCodexBinary } from "./apps/server/src/models/providers/codex/codex-trust";
+            import { probeCodexBinary } from "./apps/server/src/models/providers/codex/codex-verify";
             const staged = await stageAndVerifyCodexBinary(resolve(process.env.PINNED_CLI), {
               stagingRoot: resolve(process.env.LOCALAPPDATA, "life-codex")
             });
@@ -150,7 +232,7 @@ jobs:
         run: |
           bun -e '
             import { resolve } from "node:path";
-            import { verifyOsPublisherSignature } from "./apps/server/src/models/providers/codex-signature";
+            import { verifyOsPublisherSignature } from "./apps/server/src/models/providers/codex/codex-signature";
             const invalid = resolve(process.env.RUNNER_TEMP, "invalid.exe");
             await Bun.write(invalid, "unsigned fixture");
             const other = resolve(process.env.SystemRoot ?? process.env.SYSTEMROOT ?? process.env.WINDIR, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -171,12 +253,23 @@ jobs:
         with:
           path: ~/.dotnet/tools
           key: dotnet-vpk-1.2.161-${{ runner.os }}
+      # The messaging server's wheel, built again when its source, patch or tools change (`windows-synapse.ts` checks its own key).
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: "!cancelled() && steps.dotnet.outcome == 'success'"
+        with:
+          path: dist/synapse-windows
+          key: synapse-windows-${{ hashFiles('scripts/packaging/synapse-windows.patch', 'scripts/packaging/windows-synapse.ts', 'apps/server/src/core/pinned.ts') }}
       - name: Parse the tray script in the PowerShell that runs it
         shell: powershell
         run: |
           $errors = $null
           [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\apps\server\src\host\windows\tray.ps1", [ref]$null, [ref]$errors)
           if ($errors) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: "!cancelled() && steps.dotnet.outcome == 'success'"
+        with:
+          path: dist/windows-cache/bridges-bin
+          key: windows-bridges-${{ hashFiles('apps/server/src/sources/shared/networks.ts', 'scripts/packaging/bundled-tools.ts', 'scripts/packaging/windows-bridges.ts') }}
       - name: Package Life without signing or publishing
         id: package
         env:
@@ -189,15 +282,26 @@ jobs:
           bun scripts/packaging/windows.ts
       # The Windows unit tier: the host (the supervisor's backoff, a real job object ending a grandchild, #2460), the lock,
       # and a backup snapshotted and restored by the packaged restic (G20). Synthetic data only (`bun test`'s own copy).
-      - name: Unit tests for the Windows host, the lock and backup restore
+      - name: Unit tests for the Windows host, the lock, the matter index and backup restore
         if: "!cancelled() && steps.package.outcome == 'success'"
         timeout-minutes: 10
         run: |
           $env:PATH = "$PWD\dist\windows\app\tools\bin;$env:PATH"
           if (!(Get-Command restic -ErrorAction SilentlyContinue)) { throw 'No packaged restic' }
           Set-Location apps/server
-          bun test src/host/windows src/core/lock.test.ts src/host/backups/backup-round-trip.test.ts src/host/backups/restore.test.ts
+          bun test src/core/chrome.test.ts src/host/windows src/host/platform/children.test.ts src/host/platform/job-object.test.ts src/host/platform/power-windows.test.ts src/host/platform/speech-windows.test.ts src/host/platform/whatsapp-live.test.ts src/core/lock.test.ts src/memory/matters/matter-index-covered.test.ts src/host/backups/backup-round-trip.test.ts src/host/backups/restore.test.ts
           if ($LASTEXITCODE -ne 0) { throw 'Unit tests failed' }
+          bun test src/memory/matters/matter-index.test.ts -t 'matter-index-rebuild-while-held|matter-index-recovers'
+          if ($LASTEXITCODE -ne 0) { throw 'The matter index was not rebuilt' }
+          # A voice import's process killed on Windows frees the archive for the voice server.
+          Set-Location ../voice-server
+          bun test src/db.test.ts -t 'an archive lock dies with its process'
+          if ($LASTEXITCODE -ne 0) { throw 'The archive lock outlived its process' }
+      # Downloads Python and the server's packages, as a first messaging sign-in does.
+      - name: The messaging server installs from the package, refuses unsafe file names and answers
+        if: "!cancelled() && steps.package.outcome == 'success'"
+        timeout-minutes: 10
+        run: bun scripts/e2e/packaged-homeserver.ts dist/windows/app
       - name: Install silently and compare the installed files
         if: "!cancelled() && steps.package.outcome == 'success'"
         timeout-minutes: 5
@@ -207,7 +311,7 @@ jobs:
           $install = Start-Process -FilePath $setup[0].FullName -ArgumentList '--silent' -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "Setup failed ($($install.ExitCode))" }
           $current = Join-Path $env:LOCALAPPDATA 'LifeApp/current'
-          foreach ($file in @('whatsapp-link.exe', 'whatsapp-link-source.tar.gz')) {
+          foreach ($file in @('life-listen.exe', 'life-screen.exe', 'whatsapp-link.exe', 'whatsapp-link-source.tar.gz', 'resources/synapse/synapse-source.tar.gz', 'resources/synapse/RUST-LICENSES', 'resources/synapse/matrix_synapse-*.whl')) {
             if (!(Test-Path (Join-Path $current $file))) { throw "Missing $file" }
           }
           $built = Get-FileHash -LiteralPath 'dist/windows/app/life.exe'
@@ -216,6 +320,10 @@ jobs:
             if (Get-ChildItem $dir -Recurse -Force -File -Filter 'codex.exe') { throw 'Found bundled Codex' }
           }
           Write-Host 'Verified installed Life without Codex'
+      - name: Scan, start and restart the installed messaging bridges
+        if: "!cancelled() && steps.package.outcome == 'success'"
+        timeout-minutes: 10
+        run: bun scripts/packaging/check-windows-bridges.ts "$env:LOCALAPPDATA/LifeApp/current/bridges"
       # Regression case: windows-guard-any-shell. Every shell Codex may run a hook in on Windows refuses a send through
       # T3's tool hook command (Life's T3 patch 0004) and the installed guard, lets a read through, and refuses when the
       # guard or T3's runner is missing; T3's runner started with no shell (Claude Code's and Pi's form) does the same.
@@ -368,8 +476,8 @@ jobs:
           bun -e '
             import { mkdir, realpath } from "node:fs/promises";
             import { join, sep } from "node:path";
-            import { resolveTrustedCodexBinary } from "./apps/server/src/models/providers/codex-trust";
-            import { readCodexReadiness } from "./apps/server/src/models/providers/codex";
+            import { resolveTrustedCodexBinary } from "./apps/server/src/models/providers/codex/codex-trust";
+            import { readCodexReadiness } from "./apps/server/src/models/providers/codex/codex";
             const root = await realpath(process.env.RUNNER_TEMP);
             const stagingRoot = join(await realpath(process.env.LOCALAPPDATA), "separate-stage");
             const resolved = await resolveTrustedCodexBinary({ stagingRoot });
@@ -398,8 +506,8 @@ jobs:
           bun -e '
             import { mkdir, realpath, stat } from "node:fs/promises";
             import { join } from "node:path";
-            import { verifyOsPublisherSignature } from "./apps/server/src/models/providers/codex-signature";
-            import { stageAndVerifyCodexBinary, resolveTrustedCodexBinary } from "./apps/server/src/models/providers/codex-trust";
+            import { verifyOsPublisherSignature } from "./apps/server/src/models/providers/codex/codex-signature";
+            import { stageAndVerifyCodexBinary, resolveTrustedCodexBinary } from "./apps/server/src/models/providers/codex/codex-trust";
             const root = join(await realpath(process.env.LOCALAPPDATA), "LifeCodexFixture");
             const stagingRoot = join(root, "codex-verified");
             await mkdir(root);
@@ -430,7 +538,7 @@ jobs:
           bun -e '
             import { mkdir, realpath, symlink, writeFile } from "node:fs/promises";
             import { join } from "node:path";
-            import { resolveTrustedCodexBinary, stageAndVerifyCodexBinary } from "./apps/server/src/models/providers/codex-trust";
+            import { resolveTrustedCodexBinary, stageAndVerifyCodexBinary } from "./apps/server/src/models/providers/codex/codex-trust";
             const root = join(await realpath(process.env.LOCALAPPDATA),"LifeStageFixture");
             await mkdir(root);
             const stagingRoot = join(root,"stage");
@@ -461,6 +569,7 @@ jobs:
   # The staged T3 is cached by its pin (across platforms): the Mac job runs only when the pin's build changed.
   t3-lookup:
     name: Look up the staged Windows T3
+    if: inputs.release == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -484,11 +593,11 @@ jobs:
     name: Prepare Windows x64 runtime on macOS
     needs: t3-lookup
     if: needs.t3-lookup.outputs.hit != 'true'
-    # Shares the main Mac slot: the account's fifth macOS slot stays free for promotion.
+    # On main it shares main's Mac group. A branch takes the next free Mac, so it never holds main's place.
     concurrency:
-      group: mac-slot-main
+      group: ${{ github.ref == 'refs/heads/main' && 'mac-slot-main' || format('unbounded-{0}-windows-t3', github.run_id) }}
       queue: max
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -514,7 +623,7 @@ jobs:
     needs: [t3-lookup, t3-stage]
     if: "!cancelled() && needs.t3-lookup.result == 'success' && (needs.t3-stage.result == 'success' || needs.t3-stage.result == 'skipped')"
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -543,6 +652,15 @@ jobs:
         with:
           path: ~/.dotnet/tools
           key: dotnet-vpk-1.2.161-${{ runner.os }}
+      # The messaging server's wheel, built again when its source, patch or tools change (`windows-synapse.ts` checks its own key).
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/synapse-windows
+          key: synapse-windows-${{ hashFiles('scripts/packaging/synapse-windows.patch', 'scripts/packaging/windows-synapse.ts', 'apps/server/src/core/pinned.ts') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/windows-cache/bridges-bin
+          key: windows-bridges-${{ hashFiles('apps/server/src/sources/shared/networks.ts', 'scripts/packaging/bundled-tools.ts', 'scripts/packaging/windows-bridges.ts') }}
       - name: Package Life as a release builds it, less signing and the Google client
         env:
           LIFE_WINDOWS_LOCAL_SPEECH: "1"
@@ -558,11 +676,38 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+  # The file a person downloads: attested as built by the release workflow from this very tag, so its bytes are the
+  # ones that were checked. The jobs after it then use the tag's own scripts on it.
+  published:
+    name: Download the public Windows installer
+    if: inputs.release != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # No `attestations: read`: a public repository's need none, and Life CI, which calls this file, could not start with it.
+    steps:
+      - name: Download it and check who built it
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [ "$GITHUB_REF" = "refs/tags/$RELEASE" ] || { echo "Run this from the tag: --ref $RELEASE" >&2; exit 1; }
+          file="LifeApp-${RELEASE#v}-win-Setup.exe"
+          curl --fail --location --silent --show-error --create-dirs --output "releases/$file" \
+            "https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE/$file"
+          sha256sum "releases/$file"
+          gh attestation verify "releases/$file" --repo "$GITHUB_REPOSITORY" --source-ref "$GITHUB_REF" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-installer
+          path: releases
+          retention-days: 3
+          if-no-files-found: error
+
   installed:
     name: Install as the pilot did and drive setup in Chromium
-    needs: installer
+    needs: [installer, published]
     # Explicit: a skipped `t3-stage` (a cache hit) would otherwise skip this job too.
-    if: "!cancelled() && needs.installer.result == 'success'"
+    if: "!cancelled() && (needs.installer.result == 'success' || needs.published.result == 'success')"
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -593,7 +738,7 @@ jobs:
       - name: Install without --silent; Velopack starts Life; icon and version
         timeout-minutes: 8
         run: |
-          $version = bun -e 'import { DEFAULT_VERSION } from "./apps/server/src/host/windows/update"; console.log(DEFAULT_VERSION)'
+          $version = if ($env:RELEASE) { $env:RELEASE.TrimStart('v') } else { bun -e 'import { DEFAULT_VERSION } from "./apps/server/src/host/windows/update"; console.log(DEFAULT_VERSION)' }
           ./scripts/e2e/windows-install.ps1 -Releases "$env:RUNNER_TEMP/windows-installer" -Version $version.Trim() -Icon apps/server/src/host/windows/tray.ico
       - name: Drive setup in Chromium at two sizes
         timeout-minutes: 15
@@ -623,15 +768,73 @@ jobs:
           retention-days: 14
           if-no-files-found: warn
 
+  # Messaging on the installed app (plan 2026-12-22-windows-messaging, W2 and W3): the server and every bridge, with
+  # made-up data and no developer tools, through kills, Quit and an update. One line a check; the job fails on any FAIL.
+  messaging:
+    name: Run the messaging server and bridges in the installed app
+    needs: [installer, published]
+    if: "!cancelled() && (needs.installer.result == 'success' || needs.published.result == 'success')"
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-cache-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            bun-cache-${{ runner.os }}-
+      - run: bun install --frozen-lockfile --ignore-scripts
+      # Velopack's tool packs N+1 from the installed app; Life itself never sees it.
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.0.0
+        with:
+          dotnet-version: 9.0.x
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.dotnet/tools
+          key: dotnet-vpk-1.2.161-${{ runner.os }}
+      - shell: bash
+        run: command -v vpk >/dev/null || dotnet tool install -g vpk --version 1.2.161
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-installer
+          path: ${{ runner.temp }}/windows-installer
+      - name: Add every network, then faults, Quit and an update
+        timeout-minutes: 80
+        run: bun scripts/packaging/check-windows-messaging.ts --releases "$env:RUNNER_TEMP/windows-installer" --out "$env:RUNNER_TEMP/messaging"
+      # Logs only: the folders beside them hold keys, made up as they are.
+      - name: Gather the logs
+        if: always()
+        run: |
+          $life = Join-Path $env:RUNNER_TEMP 'José Test/Life'
+          foreach ($log in @(Get-ChildItem $life -Recurse -File -Include '*.log', '*.jsonl', '*.out', '*.err' -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match '\\(Logs|log|logs|bridges)\\' -and $_.FullName -notmatch '\\\.venv\\' })) {
+            $to = Join-Path $env:RUNNER_TEMP ('messaging' + $log.FullName.Substring($life.Length))
+            New-Item -ItemType Directory -Force -Path (Split-Path $to) | Out-Null
+            Copy-Item -Force $log.FullName $to
+          }
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-messaging
+          path: ${{ runner.temp }}/messaging
+          retention-days: 14
+          if-no-files-found: warn
+
   # Ask Life in the installed app (plan 2026-12-19-windows-device-free, M5, G5), once per provider: its CLI is installed
-  # and set up the way its own users do (on PATH, its own config with an API key), except that the config's base URL is
-  # a made-up model endpoint on loopback and the key is made up. Life's embedded T3 runs it as T3's own instance, picked
-  # in Life's Settings › Agents; no switch in Life. Setup runs as its first command (M3 drives the page itself). A plain
+  # on PATH, with a made-up key and a made-up model endpoint on loopback, put where Life's agents read them: never in the
+  # person's own CLI settings, which they start without (`personalConfig: false`). Life's embedded T3 runs it as T3's own instance, picked
+  # in Life's Settings › AI usage; no switch in Life. Setup runs as its first command (M3 drives the page itself). A plain
   # ask must come back answered, and an ask the model answers with a send must come back with the send guard's refusal.
   ask-life:
     name: Ask Life in the installed app on ${{ matrix.instance }} and a loopback model; a send refused
-    needs: installer
-    if: "!cancelled() && needs.installer.result == 'success'"
+    needs: [installer, published]
+    if: "!cancelled() && (needs.installer.result == 'success' || needs.published.result == 'success')"
     runs-on: windows-latest
     timeout-minutes: 45
     strategy:
@@ -665,7 +868,7 @@ jobs:
           path: ${{ runner.temp }}/windows-installer
       # Before Life is installed, as on a PC where the provider was set up first: Life's install inherits this PATH.
       # One CLI per job, so the main session is born on it.
-      - name: Install the provider's CLI; point its own config at the loopback model
+      - name: Install the provider's CLI; point it at the loopback model
         env:
           CLI: ${{ matrix.cli }}
         run: |
@@ -673,15 +876,10 @@ jobs:
           npm install --global --prefix $prefix --no-audit --no-fund $env:CLI
           if ($LASTEXITCODE -ne 0) { throw 'CLI installation failed' }
           $prefix >> $env:GITHUB_PATH
-          # Codex: its home's config and an API key login.
-          $codexHome = Join-Path $env:USERPROFILE '.codex'
-          New-Item -ItemType Directory -Force -Path $codexHome | Out-Null
-          Set-Content -LiteralPath (Join-Path $codexHome 'config.toml') -Value "model = `"gpt-fake`"`nopenai_base_url = `"http://127.0.0.1:$env:FAKE_MODELS_PORT/v1`"`n"
-          Set-Content -LiteralPath (Join-Path $codexHome 'auth.json') -Value '{"OPENAI_API_KEY":"sk-made-up"}'
-          # Claude Code: its user settings' environment, and onboarding done.
-          $claudeHome = Join-Path $env:USERPROFILE '.claude'
+          # Claude Code: the computer's managed settings, which load whatever a person's own say, and onboarding done.
+          $claudeHome = Join-Path $env:ProgramFiles 'ClaudeCode'
           New-Item -ItemType Directory -Force -Path $claudeHome | Out-Null
-          Set-Content -LiteralPath (Join-Path $claudeHome 'settings.json') -Value "{`"env`":{`"ANTHROPIC_BASE_URL`":`"http://127.0.0.1:$env:FAKE_MODELS_PORT`",`"ANTHROPIC_API_KEY`":`"sk-made-up`",`"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`":`"1`"}}"
+          Set-Content -LiteralPath (Join-Path $claudeHome 'managed-settings.json') -Value "{`"env`":{`"ANTHROPIC_BASE_URL`":`"http://127.0.0.1:$env:FAKE_MODELS_PORT`",`"ANTHROPIC_API_KEY`":`"sk-made-up`",`"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`":`"1`"}}"
           Set-Content -LiteralPath (Join-Path $env:USERPROFILE '.claude.json') -Value '{"hasCompletedOnboarding":true}'
       - name: Block life.exe from the internet
         run: |
@@ -692,8 +890,16 @@ jobs:
       - name: Install without --silent; Velopack starts Life
         timeout-minutes: 8
         run: |
-          $version = bun -e 'import { DEFAULT_VERSION } from "./apps/server/src/host/windows/update"; console.log(DEFAULT_VERSION)'
+          $version = if ($env:RELEASE) { $env:RELEASE.TrimStart('v') } else { bun -e 'import { DEFAULT_VERSION } from "./apps/server/src/host/windows/update"; console.log(DEFAULT_VERSION)' }
           ./scripts/e2e/windows-install.ps1 -Releases "$env:RUNNER_TEMP/windows-installer" -Version $version.Trim() -Icon apps/server/src/host/windows/tray.ico
+      - name: Point Life's own Codex at the loopback model
+        run: |
+          # Codex: the config and an API key login of Life's own Codex home (`memoryCodexHome`), after the install, which
+          # refuses a computer Life already has a folder on.
+          $codexHome = Join-Path $env:LOCALAPPDATA 'Life/codex'
+          New-Item -ItemType Directory -Force -Path $codexHome | Out-Null
+          Set-Content -LiteralPath (Join-Path $codexHome 'config.toml') -Value "model = `"gpt-fake`"`nopenai_base_url = `"http://127.0.0.1:$env:FAKE_MODELS_PORT/v1`"`n"
+          Set-Content -LiteralPath (Join-Path $codexHome 'auth.json') -Value '{"OPENAI_API_KEY":"sk-made-up"}'
       - name: Set up Life, ask it, then ask it to send
         timeout-minutes: 15
         run: bun scripts/e2e/windows-ask-life.ts "$env:LOCALAPPDATA/Life/setup.url" $env:FAKE_MODELS_PORT ${{ matrix.instance }} "$env:RUNNER_TEMP/ask-life"
@@ -709,7 +915,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path (Split-Path $to) | Out-Null
             Copy-Item -Force $log.FullName $to
           }
-          $codexLog = Join-Path $env:USERPROFILE '.codex/log'
+          $codexLog = Join-Path $env:LOCALAPPDATA 'Life/codex/log'
           if (Test-Path $codexLog) { Copy-Item -Recurse -Force $codexLog (Join-Path $out 'codex-log') }
           Get-Process life -ErrorAction SilentlyContinue | Stop-Process -Force
       - if: always()
@@ -722,8 +928,8 @@ jobs:
 
   paired:
     name: Pair a loopback phone with life.exe offline
-    needs: installer
-    if: "!cancelled() && needs.installer.result == 'success'"
+    needs: [installer, published]
+    if: "!cancelled() && (needs.installer.result == 'success' || needs.published.result == 'success')"
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -757,7 +963,7 @@ jobs:
       - name: Install without --silent, as the installed tier does
         timeout-minutes: 8
         run: |
-          $version = bun -e 'import { DEFAULT_VERSION } from "./apps/server/src/host/windows/update"; console.log(DEFAULT_VERSION)'
+          $version = if ($env:RELEASE) { $env:RELEASE.TrimStart('v') } else { bun -e 'import { DEFAULT_VERSION } from "./apps/server/src/host/windows/update"; console.log(DEFAULT_VERSION)' }
           ./scripts/e2e/windows-install.ps1 -Releases "$env:RUNNER_TEMP/windows-installer" -Version $version.Trim() -Icon apps/server/src/host/windows/tray.ico
       - name: Check optional Hey Life setup with the installed voice server
         run: bun scripts/packaging/check-windows-wake.ts "$env:LOCALAPPDATA/LifeApp/current/life.exe"

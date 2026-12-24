@@ -1,13 +1,27 @@
+import { existsSync } from "node:fs";
+
 import { digest } from "../../core/hash";
 import { isOn } from "../../core/outputs";
 import { readOpenRouterKey } from "../../core/secret";
 import { settings } from "../../core/settings";
-import { readOwner } from "../../memory/identity/read-truth";
+import { readOwner, readOwnerEntry } from "../../memory/identity/read-truth";
 import { SETUP_CATALOG } from "../../wire/settings/mac-step-catalog";
-import { connectorOrigin, LOCAL_PORT } from "../connector/connector-http";
+import { isBackupKeyUnsaved } from "../backups/backup";
+import { HOMESERVER_YAML } from "../bridges/bridges";
+import {
+  connectorAddressOf,
+  connectorOrigin,
+  LOCAL_PORT,
+} from "../connector/connector-http";
 import { localKey } from "../connector/local-key";
 import { hasPairedPhone } from "../connector/oauth-store";
-import { hostPlatform, hostPlatformFor } from "../platform/host-platform";
+import { isUpdateChecksAllowed } from "../health/update-checks-policy";
+import { runningImport } from "../integrations/unfinished-imports";
+import { setupLanguageNamesOf } from "../platform/computer";
+import { speechModeOf } from "../platform/computer-facts";
+import { hostPlatform } from "../platform/host-platform";
+import { readFullDiskAccessBootstrap } from "../platform/mac-access";
+import { wantsCallSound } from "../processes/call-sound";
 import {
   GATEWAY_COMMAND,
   NIGHTLY_COMMAND,
@@ -17,35 +31,49 @@ import {
 } from "../processes/supervised";
 import { canRunVoiceServerOf, voicePathsHere } from "../processes/voice";
 import { readAIAccountsOverview } from "../settings/ai-accounts-overview";
-import { connectorAddressOf } from "../settings/settings-gate";
 import { isSetUp } from "../setup/init";
-import { readFullDiskAccessBootstrap } from "../setup/mac-access";
 import { transcriptionStepStatus } from "../setup/mac-steps";
-import { isUpdateChecksAllowed } from "./update-checks-policy";
 
 // `life app`'s answer, one object: the Mac app reads it as the helper's JSON, the Windows host calls it in process.
 // Neither keeps a copy of what a host keeps running or how often it runs the nightly.
 
-/** Windows supervises the same server that the launch table permits. */
-const canRunVoiceServer = () => {
+/** Windows supervises what the launch table permits: the voice server, and what the speech service runs beside it. */
+export const readSupervisedVoice = () => {
   try {
-    const current = settings();
-    return canRunVoiceServerOf({
+    const { voice } = settings();
+    const capable = hostPlatform.isCapableHere();
+    const canRunVoiceServer = canRunVoiceServerOf({
       at: voicePathsHere(),
-      capable: hostPlatform.isCapableHere(),
+      capable,
       openRouterKey: readOpenRouterKey(),
-      phoneDictation: current.phone?.dictation,
-      transcriber: current.voice?.transcriber,
+      transcriber: voice?.transcriber,
     });
+    return {
+      canRunVoiceServer,
+      speechMode: canRunVoiceServer
+        ? speechModeOf({
+            capable,
+            recognizes: hostPlatform.canRecognizeHere(),
+            speakers: voice?.speakers !== false,
+            transcriber: voice?.transcriber,
+            hearsDictation: hostPlatform.hearsDictation,
+          })
+        : undefined,
+    };
   } catch {
-    return false;
+    return { canRunVoiceServer: false };
   }
 };
 
-/** The owner's stored name, email and phone from truth/people.yaml; null when unset or unreadable. */
+/** The owner's stored name, email, phone and languages (as setup names them) from truth/people.yaml; null when unset or
+ * unreadable. */
 const ownerInfo = () => {
   try {
-    return readOwner() ?? null;
+    const owner = readOwner();
+    const languages = setupLanguageNamesOf(readOwnerEntry()?.languages ?? []);
+    return owner
+      ? { ...owner, ...(languages.length > 0 && { languages }) }
+      : null;
   } catch {
     return null;
   }
@@ -54,7 +82,7 @@ const ownerInfo = () => {
 /**
  * What `life app` answers: whether Life is set up, whether a phone is paired, the status page the gateway serves on this
  * Mac with the key that opens it (`localKey`), and the helper commands a host keeps running with how often it runs the
- * nightly and restarts a stopped command (`supervisedOf`), whether Life.app opens at login (`openAtLogin`) and whether its
+ * nightly and restarts a stopped command (`supervisedOf`), whether an export is being imported (`importRunning`: an update waits), whether Life.app opens at login (`openAtLogin`) and whether its
  * Sparkle looks for updates (`updateChecks`), both applied as they change, the setup catalog its setup window draws
  * (`SETUP_CATALOG`), and where an assistant adds Life (`connectorAddress`, the phone's own rule, `connectorAddressOf`:
  * the connector's `<origin>/mcp`, null while it is off or only this Mac reaches it), shown on `Pair an app…`.
@@ -64,8 +92,10 @@ export function appAnswer() {
   const agentService = isOn("agentService");
   return {
     aiOverview: readAIAccountsOverview({
-      words: hostPlatformFor(hostPlatform.windows).words,
+      words: hostPlatform.words,
     }),
+    // Whether, never the key: setup alone fetches it (`backup unsaved-key`).
+    backupKeyUnsaved: isBackupKeyUnsaved(),
     connectorAddress:
       connectorAddressOf(connectorOrigin()).connectorAddress ?? null,
     fullDiskAccess: readFullDiskAccessBootstrap(),
@@ -75,6 +105,7 @@ export function appAnswer() {
       JSON.stringify(current.connector ?? {}),
       64
     ),
+    importRunning: runningImport() !== null,
     nightlyCommand: [...NIGHTLY_COMMAND],
     nightlyEveryMinutes: NIGHTLY_EVERY_MINUTES,
     openAtLogin: current.openAtLogin !== false,
@@ -87,8 +118,9 @@ export function appAnswer() {
     status: { key: localKey(), url: `http://127.0.0.1:${LOCAL_PORT}/` },
     supervised: supervisedOf({
       agentService,
-      canRunVoiceServer: canRunVoiceServer(),
-      useLocalSpeech: current.voice?.transcriber !== "mai",
+      callSound: wantsCallSound(),
+      hasHomeserver: existsSync(HOMESERVER_YAML),
+      ...readSupervisedVoice(),
       windows: hostPlatform.windows,
     }),
     transcriptionStatus: transcriptionStepStatus(current),

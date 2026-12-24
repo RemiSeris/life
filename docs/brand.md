@@ -13,7 +13,7 @@ that can't read CSS variables copy its values, and `scripts/gates/brand.test.ts`
 | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | The pairing page                                   | `TOKENS` (`apps/server/src/host/connector/connector-http.ts`) inlined in its styles (`oauth.ts`)                                                                                                                |
 | What the agent makes for the owner                 | `<origin>/docs/brand.md` and `<origin>/assets/brand/tokens.css`, served open (`apps/server/src/host/http/server.ts`)                                                                                            |
-| Every email (the nightly, the reports, the alerts) | `C`, `RADIUS` and `SANS` in `apps/server/src/memory/units/email.ts`, copied (mail takes no variables), light only                                                                                               |
+| Every email (the nightly, the reports, the alerts) | `C`, `RADIUS` and `SANS` in `apps/server/src/host/outputs/report-mail.ts`, copied (mail takes no variables), light only                                                                                               |
 | The Mac app (parked)                               | `Brand` and `Tone.color` in `apps/mac/Sources/LifeApp/Brand.swift`: its colours copied; its fonts are still the old ones                                                                                        |
 | The iPhone app, widgets and Watch                  | `Palette` in `apps/ios/Shared/Palette.swift`: the thirteen colours, dark and light, copied, `tint`, `glass`, `wash` and the face hues (`faceHues`); the app follows his Appearance setting: Auto, Dark or Light |
 
@@ -79,8 +79,7 @@ without the person answering slower or worse goes.
 - Life does not talk about itself: no "Life thinks", no label naming it. A name shows only when someone else asks
   (an agent).
 - The interface says "you": never the person's own name. Life may say "I" in its sentences ("I'm on it"); a button
-  never does (owner, 26 Nov 2026). One exception, his ruling of 26 Nov 2026: the opening screen's greeting, "Hi" and
-  the first name Life holds for him (`read_life_conversation`'s `owner`).
+  never does (owner, 26 Nov 2026).
 - A button is the answer, in three words at most, and one word has one meaning everywhere ("Yes", "No", "Someone
   else…", "Skip", "Undo"). Words go on an ask's and a question's answers, a confirm's two choices, draft quick-edit chips (Warmer, Shorter, In French),
   Later, Tell Life and permission Allow/Why?; keep destination words ("Maps", "Open app") where they clarify the action.
@@ -111,14 +110,10 @@ move, and a long task is a still ring, never a spinner (owner, 26 Nov 2026). It 
 - **Wordmark.** "Life" in Cormorant Garamond Bold, only the L italic, outlined as one drawing:
   [`assets/brand/life.svg`](../assets/brand/life.svg) (the guide's L and its Cormorant "ife", set as the guide sets
   them). No surface sets it as text, so Cormorant ships nowhere. Leave one x-height clear around it.
-- **The L.** One outline, [`assets/brand/life-l.svg`](../assets/brand/life-l.svg), drawn everywhere at `MARK_SCALE`
-  (0.9) of the size each place first drew it, about the same centre (owner, 16 Dec 2026: a bit smaller).
-  `bun scripts/gen/life-l.ts` writes every text copy from it (the icons, the iPhone tab, Android, the phone's
-  `Glyph(.life)` as `LifeLMark.swift`); its test fails on a stale one. `bun scripts/gen/tray-icons.ts` draws the
-  Windows tray from the same placements. The other pictures (the launch screen's `LaunchL`, `icon-512.png`, the install
-  page's `app-icon-*.png` from Icon Composer's `ictool`, the design app's PWA icons) are drawn again by hand when
-  `MARK_SCALE` changes. The Mac's menu bar PDF takes `MARK_SCALE` in `scripts/packaging/app.ts`; its setup marks
-  (`Brand.Size.markInset`) and the Windows setup page's `.mark svg` name it beside their own numbers.
+- **The L.** One outline, [`assets/brand/life-l.svg`](../assets/brand/life-l.svg), at one size, `--mark-scale` in
+  [`tokens.css`](../assets/brand/tokens.css): 0.78 of the size each place first drew it, about the same centre (owner,
+  23 Dec 2026): as an iPhone symbol it fills a capital letter's height exactly. Change either, run `bun scripts/gen/draw-life-l.ts`, and every platform's copy is redrawn; the test
+  beside it fails on a stale one. [`assets/brand/README.md`](../assets/brand/README.md) shows every place.
 - **Icon.** The white L on ink, a rounded square with 22% corners: [`assets/icon/icon.svg`](../assets/icon/icon.svg)
   (the README's and the connector's, `/icon.svg`, rendered to `icon-512.png`), and `app.svg`, the same on macOS's icon
   grid. `scripts/packaging/app.ts` renders `app.svg` into `Life.icns`, and `life-l.svg` (the L alone, the menu bar's

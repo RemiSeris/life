@@ -1,13 +1,15 @@
 import { describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { rmSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { basename, dirname } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import { HOUR, MIN, SECOND } from "../../core/clock";
 import * as fileTrigger from "../../core/file-trigger";
+import * as outputs from "../../core/outputs";
+import { LIFE_STATE_DIR } from "../../core/paths";
 import { setSettings, settings } from "../../core/settings";
 import { readTasks } from "../../memory/ledger/read-ledger";
-import * as answeredHimself from "../../memory/owner-requests/answered-himself";
+import * as answeredHimself from "../../memory/needs-owner/answered-himself";
 import * as who from "../../memory/people/read-people";
 import * as searchIndex from "../../memory/search/index-writer";
 import * as vectors from "../../memory/search/vectors";
@@ -19,24 +21,29 @@ import * as sources from "../../memory/units/sources";
 import * as unitWriter from "../../memory/units/unit-writer";
 import { MESSAGES_ARRIVED } from "../../sources/archive/archived";
 import {
-  apply,
-  markPressHandled,
-} from "../../sources/voice-server/voice-server-feed";
-import {
   conversation as conversationFixture,
   turnFixture as fed,
   pageFixture,
   voiceServer,
   voiceStore,
 } from "../../test-data/store-fixtures";
+import { voiceDbOf } from "../../test-data/voice-store-test-db";
+import * as todoList from "../../todo-list/backend";
+import { apply, markPressHandled } from "../../voice-server/voice-server-feed";
+import { readJobStatuses } from "../health/job-status";
+import type { WatcherHealth } from "../health/watcher-health";
+import { readWatcherHealth, WATCHER_HEALTH } from "../health/watcher-health";
 import * as report from "../outputs/report";
 import * as runningCode from "../processes/running-code";
 import { hearPress, recordTranscriptUnavailablePress } from "./hear-press";
 import { hear } from "./hear-wake-words";
 import type { Pending } from "./hearing-queue";
 import { hearings, holdFor, readHearingOutage, resumed } from "./hearing-queue";
+import * as todoListChanges from "./todo-list-changes";
+import { startTodoListRead } from "./todo-list-read";
 import {
   afterPoll,
+  beatQuiet,
   drainPendingPresses,
   fileDescriptions,
   hearPage,
@@ -45,7 +52,6 @@ import {
 } from "./watch";
 import { publishToday } from "./watch-index";
 import { mailStuckLock, syncMeasurements } from "./watch-jobs";
-import type { WatcherHealth } from "./watcher-health";
 
 const LOCK_KEY = /^lock\//u;
 const at = (m: number) => new Date(Date.UTC(2026, 9, 15, 10, m, 0));
@@ -68,6 +74,30 @@ test("a successful poll resets the errors and the lag; a failed one keeps the la
   expect(up.consecutiveErrors).toBe(0);
   expect(up.lagSec).toBe(0);
   expect(up.lastError).toBeNull();
+});
+
+test("quiet-watcher-beats: with no voice to poll, its record still says it runs, and keeps the voice server's cursor", async () => {
+  // Regression (#4994): a stopped watcher was never noticed without a voice source.
+  const was = readWatcherHealth();
+  try {
+    await Bun.write(
+      WATCHER_HEALTH,
+      JSON.stringify(afterPoll(null, at(0), ok("7"), at(0)))
+    );
+    setSystemTime(at(16));
+    beatQuiet();
+    expect(readWatcherHealth()).toMatchObject({
+      cursor: "7",
+      lastPollAt: at(16).toISOString(),
+    });
+  } finally {
+    setSystemTime();
+    if (was) {
+      await Bun.write(WATCHER_HEALTH, JSON.stringify(was));
+    } else {
+      rmSync(WATCHER_HEALTH, { force: true });
+    }
+  }
 });
 
 test("a watcher that never succeeded counts its lag from its start", (): void => {
@@ -163,7 +193,7 @@ test("the watcher recovers one wake after six failed fetches and a restart beyon
   } finally {
     setSystemTime();
     server.close();
-    store.db.close();
+    store.close();
     rmSync(LEDGER, { force: true });
   }
 });
@@ -213,7 +243,7 @@ test("each poll's hearing ends a marked wake whose words failed as one wordless 
     expect(asks[0]?.after.markedWakeEnd).toBe("wordsFailed");
   } finally {
     setSystemTime();
-    store.db.close();
+    store.close();
     rmSync(LEDGER, { force: true });
   }
 });
@@ -552,6 +582,11 @@ test("embed-after-reindex: a reindex that wrote units embeds them once the lock 
   }
 });
 
+const jobStatus = (name: string) =>
+  readJobStatuses().find((job) => job.name === name);
+const forgetJob = (name: string) =>
+  rmSync(join(LIFE_STATE_DIR, "jobs", `${name}.json`), { force: true });
+
 // Regression (messages-arrived-stamp, 6 Dec 2026): a draft he answered in the chat itself waited up to 30 s to be
 // withdrawn, and today's units up to 5 min, though the archive knew at once that a message arrived.
 test("messages-arrived-stamp: a message archived starts draft withdrawal and today's units, their old timers the fallback", async (): Promise<void> => {
@@ -583,13 +618,55 @@ test("messages-arrived-stamp: a message archived starts draft withdrawal and tod
     ]);
     await registered[0]?.run(false);
     expect(withdrawn).toHaveBeenCalledTimes(1);
-    await expect(Promise.resolve(registered[1]?.run(false))).rejects.toThrow(
-      "today's gather reached"
-    );
+    await registered[1]?.run(false);
+    // file-jobs-in-health: how each ended is in the health read.
+    expect(jobStatus("watch.withdraw")?.state).toBe("ok");
+    expect(jobStatus("watch.today")?.lastError).toBe("today's gather reached");
   } finally {
     trigger.mockRestore();
     withdrawn.mockRestore();
     gathered.mockRestore();
+    forgetJob("watch.withdraw");
+    forgetJob("watch.today");
+  }
+});
+
+test("file-jobs-in-health: a to-do list read that fails shows in the health read and comes back in a minute; one that lands inside its own write's lag comes back after it", async () => {
+  const registered: Parameters<typeof fileTrigger.onFileChange>[0][] = [];
+  const spies = [
+    spyOn(fileTrigger, "onFileChange").mockImplementation((t) => {
+      registered.push(t);
+      return () => undefined;
+    }),
+    spyOn(outputs, "isOn").mockReturnValue(true),
+    spyOn(todoList, "watchedTodoListFiles").mockReturnValue({
+      dir: "/nowhere",
+      named: () => true,
+    }),
+    spyOn(todoListChanges, "inbound").mockReturnValue([]),
+    spyOn(todoListChanges, "lagLeftOf").mockReturnValue(4000),
+  ];
+  const pulled = spyOn(todoList, "pull").mockRejectedValueOnce(
+    new Error("made-up list failure")
+  );
+  try {
+    startTodoListRead();
+    expect(await registered[0]?.run(false)).toEqual({ againInMs: MIN });
+    expect(jobStatus("todo.pull")?.lastError).toBe("made-up list failure");
+    expect(jobStatus("todo.pull")?.state).toBe("failed");
+    pulled.mockResolvedValueOnce({
+      deleted: [],
+      live: [],
+      prefix: "made-up",
+      shared: [],
+    });
+    expect(await registered[0]?.run(false)).toEqual({ againInMs: 5000 });
+    expect(jobStatus("todo.pull")?.state).toBe("ok");
+  } finally {
+    for (const s of [...spies, pulled]) {
+      s.mockRestore();
+    }
+    forgetJob("todo.pull");
   }
 });
 
@@ -655,16 +732,17 @@ describe("a spoken request is marked before its button press retires", (): void 
       });
       const pending: Parameters<typeof drainPendingPresses>[1] = new Map();
       const marks = (): number =>
-        store.db.query("select refs from marks").all().length;
+        voiceDbOf(store).query("select refs from marks").all().length;
       const later = new Date("2026-10-19T10:01:00Z");
       try {
-        store.db.run(`create temp trigger interrupted before insert on ${table}
+        voiceDbOf(store)
+          .run(`create temp trigger interrupted before insert on ${table}
           begin select raise(abort, 'simulated interruption'); end`);
         await drainPendingPresses(store, pending, [press], later);
         expect(pending.has(press.id)).toBe(true);
         expect(readTasks()).toHaveLength(1);
         expect(marks()).toBe(0);
-        store.db.run("drop trigger interrupted");
+        voiceDbOf(store).run("drop trigger interrupted");
         const owed = await drainPendingPresses(store, pending, [], later);
         expect(marks()).toBe(1);
         expect(owed?.toISOString()).toBe(finalStart);

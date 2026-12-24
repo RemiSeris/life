@@ -16,7 +16,7 @@ import {
 import { clock, DAY, HOUR, MIN } from "../../core/clock";
 import { gitOut } from "../../core/git";
 import { setSettings, settings } from "../../core/settings";
-import { answerSubmittedRequest } from "../../memory/owner-requests/answer-submitted-request";
+import { answerSubmittedRequest } from "../../memory/needs-owner/answer-submitted-request";
 import { OWNER_REQUESTS } from "../../memory/owner-requests/submitted-request-events";
 import { agentQuestionsNow } from "../../memory/owner-requests/submitted-requests";
 import type { EventFilter } from "../../records/registered-agent";
@@ -267,6 +267,7 @@ it("a matter's card takes its matter as subject (stored as its newest step), ref
       { id: "no", label: "No" },
     ],
     question: "Test: order it?",
+    push: "none" as const,
     recommended: "yes",
     title: "a test",
     ...(subject ? { subject } : {}),
@@ -338,6 +339,7 @@ const yesNo = (subject?: string) => ({
     { id: "no", label: "No" },
   ],
   question: "Test: order it?",
+  push: "none" as const,
   recommended: "yes",
   title: "a test",
   ...(subject ? { subject } : {}),

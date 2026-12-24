@@ -6,7 +6,7 @@ import { isoDateTime, MadeBy } from "./fields";
 // The actions ledger (memory/ledger.jsonl, docs/SCHEMA.md): what Life did on his request, his changes read back,
 // and the agent's tasks.
 
-/** A derived told ask forwarding follow-up words from a Start on a held matter; the Start itself is already listed. */
+/** A derived told ask handing over a Start's words (on a held matter, or asked in his own words); the Start itself is already listed. */
 const isDerivedStartHeldAsk = (a: LedgerEntry): boolean => {
   const ref = a.instruction?.ref;
   return (
@@ -106,6 +106,18 @@ export function askedAgent(a: LedgerEntry) {
   return agent;
 }
 
+/** Line `a` as a history shows it, without Life's note for the worker (`context`, on a forward or a start): it may restate what he deleted since. */
+export function withoutHandedContext(a: LedgerEntry): LedgerEntry {
+  const { agentChange, context: _, ...after } = a.after;
+  if (typeof agentChange !== "object" || agentChange === null) {
+    return { ...a, after };
+  }
+  return {
+    ...a,
+    after: { ...after, agentChange: { ...agentChange, context: undefined } },
+  };
+}
+
 /** A task's own line (the agent's update, an old nudge or steer), not something done on his request: the one test. */
 export const isTaskLine = (a: LedgerEntry) =>
   (TASK_LINES as readonly string[]).includes(a.kind);
@@ -142,7 +154,7 @@ export type MarkedWakeEnd =
   | "noRequest"
   | "wordsFailed";
 
-/** Instruction ref prefix for a follow-up told ask derived from a Start on an already-held matter (`startOnHisWords`). */
+/** Instruction ref prefix for a told ask derived from a Start (`startOnHisWords`): on an already-held matter, or asked in his own words through Ask Life. */
 export const START_HELD_REF_PREFIX = "start-held:";
 
 /** What the day's, the nightly's, the action log's and a matter's Actions list: neither a task's own line, bookkeeping, his complaint nor a derived start-held forward. */
@@ -191,6 +203,8 @@ export function entryLine(a: LedgerEntry) {
   }[a.result];
   const by = a.instruction
     ? `← “${a.instruction.quote}”`
-    : "changed on the to-do list itself";
+    : a.kind === "auto_add"
+      ? `(${a.why})`
+      : "changed on the to-do list itself";
   return `${what} ${by}${outcome}`;
 }

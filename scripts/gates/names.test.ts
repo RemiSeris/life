@@ -6,6 +6,7 @@ import { LIFE_CODE_DIR } from "@life/server/src/core/paths";
 import { SourceName } from "../../apps/server/src/core/source-name";
 import type { SyntaxNode } from "./gate-source.test";
 import {
+  isInstructionsFile,
   nameOf,
   nodesIn,
   nodesOf,
@@ -21,7 +22,7 @@ const OLD_SWIFT_TYPE =
   /\b(?:struct|class|enum|actor|protocol|typealias)\s+((?:Thread)?Ask(?:s|Row|List|FullScreenView)|ThreadAsk)\b/g;
 const OLD_REQUEST_BINDING =
   /\b(?:let|var|func)\s+(?<name>decision(?:s|[A-Z]\w*)?)\b/gu;
-const DECISION_CONTEXT = /decision|inbox/i;
+const DECISION_CONTEXT = /decision|open-requests/i;
 const CHECK_NAME = /check/i;
 const TODO_CHECK_IMPORT = /import \{ checks \} from "[^"\n]*todo-list\//;
 const HEALTH_FILES =
@@ -50,22 +51,18 @@ const CAPS: Record<string, Record<string, number>> = {
   "apps/server/src/agent-service/main-session/main-session-lines.ts": {
     "async:checkedTextOf": 1,
   },
-  "apps/server/src/agent-service/runtimes/runtime-fallback.ts": {
-    "async:blockOf": 1,
-    "async:startBlockOf": 1,
-  },
   "apps/server/src/host/owner-requests/answer-result.ts": {
     "decisionName:agentQuestionCheckOf": 3,
     "decisionName:check": 5,
   },
-  "apps/server/src/host/owner-requests/life-thread.ts": {
+  "apps/server/src/host/life-thread/life-thread.ts": {
     "decisionName:agentQuestionCheckOf": 3,
   },
   "apps/server/src/host/matters/correct-matter.ts": {
     "decisionName:check": 3,
     "decisionName:checkLaterByHisWord": 2,
   },
-  "apps/server/src/memory/owner-requests/answer-owner-request.ts": {
+  "apps/server/src/memory/needs-owner/answer-owner-request.ts": {
     "async:liftLaterOf": 1,
   },
 };
@@ -185,7 +182,7 @@ function exportedAsyncNames(nodes: SyntaxNode[]) {
 const isPureScope = (file: string) =>
   (file.startsWith(`${ROOT}memory/`) &&
     !file.startsWith(`${ROOT}memory/owner-requests/`) &&
-    !file.startsWith(`${ROOT}memory/matters/`)) ||
+    (!file.startsWith(`${ROOT}memory/matters/`) || isInstructionsFile(file))) ||
   file.startsWith(`${ROOT}personal/`);
 /** Calls that read disk, settings, zones or the clock: an `xOf` making one is `readX`, or takes the value read. */
 const IO_CALLS = new Set([

@@ -32,41 +32,40 @@ import Testing
     await #expect(throws: CancellationError.self) { try await cancelled.value }
 }
 
-@Test func ownerVoiceDecodesOldAndNewHostShapesAndDeterminesThinness() throws {
-    // Older host omits `exemplars`: decodes cleanly and stays non-thin (hides new flow).
+@Test func ownerVoiceDecodesOldAndNewHostShapes() throws {
+    // Older host omits `exemplars`: decodes cleanly.
     for state in OwnerVoiceState.allCases {
         let data = Data(#"{"state":"\#(state.rawValue)"}"#.utf8)
         let status = try JSONDecoder().decode(OwnerVoiceStatus.self, from: data)
         #expect(status.state == state)
         #expect(status.exemplars == nil)
-        #expect(!status.isThin)
     }
     let future = Data(#"{"state":"pending"}"#.utf8)
     let futureStatus = try JSONDecoder().decode(OwnerVoiceStatus.self, from: future)
     #expect(futureStatus.state == .unknown)
-    #expect(!futureStatus.isThin)
     #expect(throws: DecodingError.self) {
         try JSONDecoder().decode(OwnerVoiceStatus.self, from: Data("{}".utf8))
     }
 
-    // New host includes `exemplars`: thin only when ready and exemplars < 3.
-    let thin0 = try JSONDecoder().decode(OwnerVoiceStatus.self, from: Data(#"{"state":"ready","exemplars":0}"#.utf8))
-    let thin1 = try JSONDecoder().decode(OwnerVoiceStatus.self, from: Data(#"{"state":"ready","exemplars":1}"#.utf8))
-    let thin2 = try JSONDecoder().decode(OwnerVoiceStatus.self, from: Data(#"{"state":"ready","exemplars":2}"#.utf8))
-    let ready3 = try JSONDecoder().decode(OwnerVoiceStatus.self, from: Data(#"{"state":"ready","exemplars":3}"#.utf8))
-    let ready6 = try JSONDecoder().decode(OwnerVoiceStatus.self, from: Data(#"{"state":"ready","exemplars":6}"#.utf8))
-    let windowsUnavailable = try JSONDecoder().decode(
-        OwnerVoiceStatus.self, from: Data(#"{"state":"unavailable","exemplars":0}"#.utf8))
-    let needed0 = try JSONDecoder().decode(
-        OwnerVoiceStatus.self, from: Data(#"{"state":"needed","exemplars":0}"#.utf8))
+    let counted = try JSONDecoder().decode(
+        OwnerVoiceStatus.self, from: Data(#"{"state":"ready","exemplars":1}"#.utf8))
+    #expect(counted.exemplars == 1)
+}
 
-    #expect(thin0.isThin)
-    #expect(thin1.isThin)
-    #expect(thin2.isThin)
-    #expect(!ready3.isThin)
-    #expect(!ready6.isThin)
-    #expect(!windowsUnavailable.isThin)
-    #expect(!needed0.isThin)
+@Test func onlyAComputerThatSaysSoTakesNoRecording() throws {
+    func status(_ json: String) throws -> OwnerVoiceStatus {
+        try JSONDecoder().decode(OwnerVoiceStatus.self, from: Data(json.utf8))
+    }
+    let older = try status(#"{"state":"unavailable","exemplars":0}"#)
+    #expect(older.canRecord)
+    #expect(older.fewClipsLine == "Confirm a few more clips when prompted.")
+    #expect(older.unavailableLine == "Voice setup needs local speech recognition running on your computer.")
+    let recognizing = try status(#"{"state":"unavailable","exemplars":0,"takesRecordings":false}"#)
+    #expect(!recognizing.canRecord)
+    #expect(recognizing.fewClipsLine == "Teach Life more of your voice in Life’s setup on your computer.")
+    #expect(
+        recognizing.unavailableLine
+            == "This computer can’t learn from a recording here. Teach it in Life’s setup on your computer.")
 }
 
 @Test func ownerVoiceCandidatesAndConfirmRequestsUsePairedEndpoints() throws {
@@ -321,23 +320,4 @@ import Testing
         }
     }
     #expect(!ServerClient.ClientError.notPaired.refusesVoiceSetup)
-}
-
-@Test func voiceInvitationRechecksAfterInstallationAndOffersForThinProfiles() {
-    typealias Invitation = OwnerVoiceState.Invitation
-    let reads: [OwnerVoiceState?] = [nil, .unavailable, .busy, .retry, .needed, .needed, .ready]
-    #expect(
-        reads.map { Invitation($0, skipped: false) } == [
-            .waiting, .waiting, .waiting, .waiting, .offer, .offer, .hidden,
-        ])
-    #expect(reads.allSatisfy { Invitation($0, skipped: true) == .hidden })
-    #expect(Invitation(OwnerVoiceState.unknown, skipped: false) == .hidden)
-
-    // Thin profiles (exemplars < 3) re-offer; older hosts (exemplars == nil), >= 3, and unavailable do not.
-    #expect(Invitation(OwnerVoiceStatus(state: .ready, exemplars: 1), skipped: false) == .offer)
-    #expect(Invitation(OwnerVoiceStatus(state: .ready, exemplars: 2), skipped: false) == .offer)
-    #expect(Invitation(OwnerVoiceStatus(state: .ready, exemplars: 3), skipped: false) == .hidden)
-    #expect(Invitation(OwnerVoiceStatus(state: .ready, exemplars: nil), skipped: false) == .hidden)
-    #expect(Invitation(OwnerVoiceStatus(state: .unavailable, exemplars: 0), skipped: false) == .waiting)
-    #expect(Invitation(OwnerVoiceStatus(state: .ready, exemplars: 1), skipped: true) == .hidden)
 }

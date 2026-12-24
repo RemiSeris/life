@@ -1,6 +1,7 @@
 import BackgroundWork
 import AVFoundation
 import Foundation
+import PendantProtocol
 import SourceStore
 import Timeline
 
@@ -10,6 +11,7 @@ import Timeline
 /// touch ACK or capture: the job goes back to the queue with backoff (`SourceStore.failJob`). Each finished playback
 /// file has a sidecar written last, which is the checkpoint: a retried job skips finished files.
 public actor DerivedAudioWorker {
+    private var idleDetector: SileroDetector?
     private var backgroundMeter: BackgroundBudgetMeter?
     private let event: @Sendable (String, [String: String]) -> Void
     private let store: SourceStore
@@ -73,7 +75,7 @@ public actor DerivedAudioWorker {
         }
         var completed = 0
         while !Task.isCancelled, canRunHeavyWork(), backgroundMeter?.admit() == true,
-            let job = try? await store.claimJob()
+            let job = await nextJob()
         {
             do {
                 try await process(job, finished: finished)
@@ -89,6 +91,17 @@ public actor DerivedAudioWorker {
             }
         }
         return completed
+    }
+
+    /// The next due job, `nil` too when the queue can't be read: the next run asks again. Pages of an unknown device
+    /// wait for a build that reads them.
+    private func nextJob() async -> DerivedJob? {
+        do {
+            return try await store.claimJob(of: DeviceKind.allCases.map(\.deviceID))
+        } catch {
+            event("derived.claim_failed", ["error": String(describing: error)])
+            return nil
+        }
     }
 
     /// Playback files analyzed before Silero ran on the phone are rebuilt: their audio is removed, so the job skips no
@@ -163,7 +176,9 @@ public actor DerivedAudioWorker {
             return segment
         }
         var energy: [ActivityWindow] = []
-        let silero = try SileroDetector()
+        // Take it out before suspending. A failed or interrupted file leaves no state for the next one.
+        let silero = try idleDetector ?? SileroDetector()
+        idleDetector = nil
         var gaps: [DecodeGap] = []
         let final = try await writeAudio(piece.pages, piece.interval, from: source) { chunk, start in
             energy += EnergyDetector.windows(chunk.samples, start: start)
@@ -178,6 +193,12 @@ public actor DerivedAudioWorker {
                 + silero.windows(start: piece.interval.lowerBound, millis: piece.interval.millis))
                 .map(StoredWindow.init))
         try output.write(segment)
+        do {
+            try silero.reset()
+            idleDetector = silero
+        } catch {
+            // Leave idleDetector nil so the next piece opens a fresh detector.
+        }
         return segment
     }
 

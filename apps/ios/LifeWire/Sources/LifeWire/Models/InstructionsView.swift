@@ -32,13 +32,21 @@ public struct InstructionsView: Decodable, Sendable, Equatable, ParsedRead, Name
         (groups.flatMap(\.lines) + (history ?? [])).first { $0.id == id }
     }
 
+    /// The line in force in `id`'s place: itself, else the latest that replaced it; nil once ended or deleted.
+    public func inForce(for id: String) -> Instruction? {
+        let lines = groups.flatMap(\.lines)
+        let latest = history?.first { $0.id == id }?.restoreTarget
+        return lines.first { $0.id == id } ?? lines.first { $0.id == latest }
+    }
+
     /// How Life handles one subject: the lines whose code effect is about `own` (`matter:<id>`, `channel:<key>`), then
-    /// the broader ones in force that reach it (`reaching`, `all` and his words alone always), each still deciding.
+    /// the broader ones in force that reach it (`reaching`), each still deciding. The general ones (`isAll`) stay in
+    /// Settings: they say nothing about this subject.
     public func handling(own: Set<String>, reaching: Set<String>) -> (own: [Instruction], broader: [Instruction]) {
         let lines = groups.flatMap(\.lines).filter { $0.replacedBy == nil }
         return (
             lines.filter { own.contains($0.subject) },
-            lines.filter { ($0.isAll || reaching.contains($0.subject)) && $0.deciding != false }
+            lines.filter { reaching.contains($0.subject) && $0.deciding != false }
         )
     }
 
@@ -113,6 +121,8 @@ public struct Instruction: Decodable, Hashable, Sendable, Identifiable {
     public let label: String
     public let effect: String?
     public let text: String
+    /// How Life understood it, what starts and stops it included; none on a tap's line.
+    public let understood: String?
     /// His words that gave it.
     public let said: String
     public let at: Date
@@ -137,26 +147,36 @@ public struct Instruction: Decodable, Hashable, Sendable, Identifiable {
 
     public var context: String? {
         if effect != nil { return isAll ? label : "\(from) · \(label)" }
-        return Self.isGlobalScope(scope) ? nil : scope
+        return Self.isGlobalScope(scope) ? nil : from
     }
 
-    /// The subject a line is held to: its code effect's, else everything (his words reach where a model judges).
-    public var subject: String { about ?? "all" }
+    /// Whether it holds, said only where Life knows: "Applies now" for a control in force, "Ended 14 Dec" past its end;
+    /// else nil, his words being a model's to weigh.
+    public func standing(at now: Date) -> String? {
+        if let until, until <= now { return "Ended \(until.formatted(.dateTime.day().month()))" }
+        return effect != nil && deciding == true ? "Applies now" : nil
+    }
+
+    /// The subject a line is held to: its code effect's, else the page it was added on (its scope is that key), else
+    /// everything (his words reach where a model judges).
+    public var subject: String {
+        let isKey = ["person:", "project:", "matter:", "channel:"].contains { scope.hasPrefix($0) }
+        return about ?? (isKey ? scope : "all")
+    }
     public var isAll: Bool { subject == "all" }
     /// Where a broader line comes from, as he reads it: Everything, its scope's name, a network's, else "that chat".
     public var from: String {
-        guard let about else { return scope }
-        if isAll { return "Everything" }
+        if isAll { return about == nil ? scope : "Everything" }
         if let name { return name }
-        guard about.hasPrefix("channel:") else { return about }
-        let channel = String(about.dropFirst("channel:".count))
+        guard subject.hasPrefix("channel:") else { return subject }
+        let channel = String(subject.dropFirst("channel:".count))
         return NetworkName.isNetwork(channel) ? NetworkName.name(channel) : "that chat"
     }
     /// A line's effect label when it has none (`NO_EFFECT_LABEL`, `memory/instructions.ts`).
     public static let noEffect = "Life follows this"
 
     public func matches(_ search: String) -> Bool {
-        [name ?? "", scope, text, said].contains { $0.localizedCaseInsensitiveContains(search) }
+        [name ?? "", scope, text, said, understood ?? ""].contains { $0.localizedCaseInsensitiveContains(search) }
     }
 }
 

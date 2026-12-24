@@ -2,7 +2,12 @@
 // the status the owner's sessions read.
 import { createRoute, z } from "@hono/zod-openapi";
 import { PUSH_TOKEN } from "@life/push-relay/apns-request";
-import { HeyLifePhase, Push } from "@life/push-relay/push";
+import {
+  ActivityAround,
+  EntryPhase,
+  GOOGLE_TOKEN,
+  Push,
+} from "@life/push-relay/push";
 import { diagnosticKinds } from "@voice/db/schema";
 
 import {
@@ -36,20 +41,32 @@ import {
   storePushToken,
   tokenPrefix,
 } from "../store/index";
-import { ApiError, json, Notified, router, Stored, sizeLimit } from "./common";
+import {
+  ActivityAskId,
+  ApiError,
+  json,
+  Notified,
+  router,
+  Stored,
+  sizeLimit,
+} from "./common";
 
 const MAX_EVENT_BYTES = 8 * 1024;
 const LiveStatus = z
   .object({
     backup: BackupStatus,
     identity: IdentityStatus,
-    mac: z.unknown().describe("The Mac helper, live or as it last left"),
+    mac: z
+      .unknown()
+      .describe("Whether model calls run on this computer now, and why not"),
     pendant: PendantStatus.nullable().describe(
-      "The Pendant as the phone last saw it; null before any heartbeat"
+      "The Pendant as the phone that last knew it saw it; null before any heartbeat"
     ),
-    phoneHeartbeat: Heartbeat.nullable().describe(
-      "The phone's last heartbeat, from whichever iPhone spoke last; null before any"
-    ),
+    phoneHeartbeats: z
+      .array(Heartbeat)
+      .describe(
+        "Each phone's last heartbeat of the last day, by model, newest first; none in a day, the last one there is"
+      ),
     phones: z
       .array(
         z.object({
@@ -66,7 +83,7 @@ const LiveStatus = z
         })
       )
       .describe(
-        "Each iPhone heard from in the last 30 days, by model, newest first"
+        "Each phone heard from in the last 30 days, by model, newest first"
       ),
     pipeline: Pipeline,
     switches: z.unknown().describe("The owner's switches"),
@@ -94,10 +111,11 @@ const Status = LiveStatus.extend({
 export function healthRoutes(
   s: Pick<
     Services,
+    | "calls"
     | "db"
     | "excerpts"
+    | "health"
     | "heyLife"
-    | "mac"
     | "notice"
     | "restic"
     | "rolling"
@@ -141,7 +159,7 @@ export function healthRoutes(
     .openapi(
       createRoute({
         description:
-          "The app's push token (hex), for silent pushes and alerts. A push names its kind and " +
+          "The app's push token (Apple's, hex, or Google's), for silent pushes and alerts. A push names its kind and " +
           "ids, never words. Sent by the app's sync runs until this server has it; replaces the one before.",
         method: "put",
         path: "/notifications/push-token",
@@ -149,7 +167,12 @@ export function healthRoutes(
           body: {
             content: {
               "application/json": {
-                schema: z.object({ token: z.string().regex(PUSH_TOKEN) }),
+                schema: z.object({
+                  token: z.union([
+                    z.string().regex(PUSH_TOKEN),
+                    z.string().regex(GOOGLE_TOKEN),
+                  ]),
+                }),
               },
             },
             required: true,
@@ -181,7 +204,7 @@ export function healthRoutes(
               "application/json": {
                 schema: z
                   .object({
-                    askId: z.uuid().optional(),
+                    askId: ActivityAskId.optional(),
                     clientId: z.string().min(1).max(500),
                     token: z.string().regex(PUSH_TOKEN),
                   })
@@ -239,22 +262,33 @@ export function healthRoutes(
     .openapi(
       createRoute({
         description:
-          "Life's state of a Hey Life ask, for its Live Activity on the phone: answering (its step), the answer's " +
-          "first line, or its end, with the words he asked. The one push that carries words (the owner's ruling of " +
-          "21 Dec 2026). Sent to the activity of the ask holding the wake that started at `wakeStart`, at priority " +
-          "10, or kept until the phone hands its token over. `stored` is true once nothing more is owed here (sent, " +
-          "kept for the token, or the activity gone); false when Apple couldn't take it now, so Life tries again.",
+          "What Life says of an ask, for its Live Activity on the phone: where it stands (answering and its step, the " +
+          "answer's first line, or its end), the words asked, what needs the owner and the agents at work. The one push " +
+          "that carries words (the owner's rulings of 21 and 22 Dec 2026). `ask` names one by voice by the start of a " +
+          "wake it holds, one typed in the app by the phone's id. Sent to the ask's activities, or kept until the phone " +
+          "hands a token over. `isEnd` ends it (one by voice once no follow-up can still join); `isNews` false lets " +
+          "Apple hold it. `stored` is true once nothing more is owed here (sent, kept for the token, or the activity " +
+          "gone); false when Apple couldn't take it now, so Life tries again.",
         method: "post",
-        path: "/notifications/hey-life",
+        path: "/notifications/live-activity",
         request: {
           body: {
             content: {
               "application/json": {
                 schema: z
                   .object({
+                    around: ActivityAround,
+                    ask: z.union([
+                      z.object({ wakeStart: OffsetInstant }).strict(),
+                      z
+                        .object({ askedAt: OffsetInstant, id: ActivityAskId })
+                        .strict(),
+                    ]),
                     asked: z.string().max(4000).optional(),
-                    phase: HeyLifePhase,
-                    wakeStart: OffsetInstant,
+                    isDeleted: z.boolean().optional(),
+                    isEnd: z.boolean(),
+                    isNews: z.boolean(),
+                    phase: EntryPhase,
                   })
                   .strict(),
               },
@@ -274,12 +308,15 @@ export function healthRoutes(
         },
       }),
       async (c) => {
-        const { asked, phase, wakeStart } = c.req.valid("json");
-        const answer = await s.heyLife.told(
-          Date.parse(wakeStart),
-          phase,
-          asked
-        );
+        const { ask, ...snapshot } = c.req.valid("json");
+        const answer =
+          "id" in ask
+            ? await s.heyLife.toldTyped(
+                ask.id,
+                Date.parse(ask.askedAt),
+                snapshot
+              )
+            : await s.heyLife.told(Date.parse(ask.wakeStart), snapshot);
         return c.json(
           { held: answer.held, sent: answer.sent, stored: answer.taken },
           200
@@ -290,14 +327,16 @@ export function healthRoutes(
       createRoute({
         description:
           "A push to the phone that another app of the owner's asks for (Life: each card, the cards " +
-          "that left its inbox, an appointment it added, each voice ask it heard). Ids only, never a word, " +
+          "no longer open, an appointment it added, each voice ask it heard). Ids only, never a word, " +
           "a name or a count: a `kind` from `apps/push-relay/push.ts` (Life's contract) and its `pushId`, 16 hex, " +
           "which the phone routes on and rewrites the notification from; `level` is Apple's interruption " +
-          "level (`passive` makes no sound). Words and a badge are refused. Sent once, recorded as an " +
-          "`apns.*` event of kind `notice`; `stored` is true even when no push is sent; `sent` says whether Apple took it.",
+          "level (`passive` makes no sound). Words and a badge are refused. `except`, a comma list of push token " +
+          "digests, leaves out phones that need none (`reason` `excepted` when none is left). Sent once, recorded as an " +
+          "`apns.*` event of kind `notice`; `stored` is true even when no push is sent; `sent` says whether Apple or Google took it.",
         method: "post",
         path: "/notifications",
         request: {
+          query: z.object({ except: z.string().max(2000).optional() }),
           body: {
             content: {
               "application/json": {
@@ -315,7 +354,10 @@ export function healthRoutes(
         },
       }),
       async (c) => {
-        const answer = await s.notice(c.req.valid("json"));
+        const answer = await s.notice(
+          c.req.valid("json"),
+          c.req.valid("query").except?.split(",")
+        );
         return c.json({ ...answer, stored: true }, 200);
       }
     )
@@ -323,7 +365,7 @@ export function healthRoutes(
       createRoute({
         description:
           "How capture and processing are doing, for the owner's own sessions: the archive's " +
-          "invariants, the Pendant and phone as last reported, the Mac helper, the backups, " +
+          "invariants, the Pendant and phone as last reported, the model calls, the backups, " +
           "transcription latency, where audio and summaries are (`pipeline`), and the " +
           "last day's problems and chain steps. It scans the last day: call it on demand, poll " +
           "`/status/live`. Spending is not here.",
@@ -331,7 +373,7 @@ export function healthRoutes(
         path: "/status",
         responses: { 200: json(Status, "Status") },
       }),
-      (c) => c.json(status(db, s), 200)
+      async (c) => c.json(await status(db, s), 200)
     )
     .openapi(
       createRoute({

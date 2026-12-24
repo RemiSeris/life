@@ -4,13 +4,16 @@
 // answer is one command, one settings write or one page in his browser.
 
 import { createSetupActions } from "./setup-actions.js";
+import { fillWebStatus, isWebAddressSettling } from "./setup-address.js";
 import {
   AGENTS,
   createCodexActions,
   isAgentRows,
   parsedOf,
 } from "./setup-agents.js";
+import { createComputerScreen } from "./setup-computer-screen.js";
 import { createSetupHandlers } from "./setup-handlers.js";
+import { messagingStep } from "./setup-messaging.js";
 import {
   json,
   READ_TIMEOUT_MS,
@@ -27,11 +30,17 @@ import {
   FAR,
   hasEnabledSources,
   integrationWithId,
+  isAlone,
+  isAnswerOff,
   isFinished,
+  isInSourceFlow,
+  keepAfterSources,
   isYouConfirmed,
   LANGS,
+  creditsDone,
   live,
   memoryLanguage,
+  messagingApps,
   nextStep,
   notePhoneOnPairStep,
   phoneOriginProblem,
@@ -48,30 +57,46 @@ import {
 import {
   createStepsUI,
   invalidPhone,
+  isBackupSet,
+  isKeyUnread,
   pageNow,
+  speechScopeOf,
   speechStatusOf,
   stepAnswerOf,
 } from "./setup-steps.js";
-import { whatsappPanel, whatsappSetup } from "./setup-whatsapp.js";
+import { voiceStep } from "./setup-voice.js";
+import {
+  olderChatsPart,
+  whatsappPanel,
+  whatsappQuestion,
+  whatsappSetup,
+} from "./setup-whatsapp.js";
 
 /**
  * @typedef {{ path: string, name?: string }} SetupFolder
  * @typedef {{ abort: AbortController | null, label: string, since: number }} SetupBusy
  * @typedef {{ running?: boolean, at?: number, lines?: { controller?: AbortController }[], cancellable?: boolean, done?: boolean, why?: string }} SetupFlow
- * @typedef {{ speechJob?: {id:string, model:string, state:string, since:number, line:string}, owner?: { name?: string, email?: string, phone?: string }, phonePaired?: boolean, phonePairProblem?: string, started?: boolean, setup?: { aiPicks?: { id: string }[] } }} SetupApp
+ * @typedef {{ speechJob?: {id:string, model:string, state:string, since:number, line:string}, backupKeyUnsaved?: boolean, owner?: { name?: string, email?: string, languages?: string[], phone?: string }, phonePaired?: boolean, phonePairProblem?: string, started?: boolean, transcriptionStatus?: string, setup?: { aiPicks?: { id: string }[] } }} SetupApp
  * @typedef {{ speech?: boolean | { model?: string, recheck?: string }, model?: string, recheck?: string, suggestedName?: string }} SetupComputer
  * @typedef {{ id: string, state?: string, group?: string, isHiddenInSetup?: boolean }} SetupIntegration
- * @typedef {{ sources?: string[], backup?: unknown, voice?: { transcriber?: string }, connector?: { origin?: string } }} SetupSettings
- * @typedef {{ address?: string | null, name?: string | null, canChange?: boolean, pendingName?: string | null, refused?: string | null, customPick?: string | boolean | null, renewFailed?: string | null }} SetupWeb
+ * @typedef {{ sources?: string[], backup?: { repository: string } | null, voice?: { transcriber?: string }, connector?: { origin?: string } }} SetupSettings
+ * @typedef {{ address?: string | null, name?: string | null, canChange?: boolean, pendingName?: string | null, refused?: string | null, customPick?: string | null, expires?: string | null, renewFailed?: string | null }} SetupWeb
  * @typedef {Object} SetupPageState
  * @property {SetupWeb | null} web
  * @property {string} webName
- * @property {string} checkedName
- * @property {string} webMessage
+ * @property {{ reason?: string, status: string, suggestions?: string[] } | null} webCheck
+ * @property {boolean} webOwn
+ * @property {string[]} webPassed
+ * @property {"later" | "making" | "picking" | "waiting"} webPhase
+ * @property {string} webRefused
+ * @property {string} webState
  * @property {string | null} ai
  * @property {SetupApp | null} app
  * @property {string | null} backupKey
+ * @property {boolean} isKeyReadFailed
  * @property {string} backupWhy
+ * @property {boolean} checkedBackup
+ * @property {boolean} langsRead
  * @property {boolean} checkedFolders
  * @property {boolean} checkingFolders
  * @property {string} code
@@ -97,6 +122,7 @@ import { whatsappPanel, whatsappSetup } from "./setup-whatsapp.js";
  * @property {string} markSvg
  * @property {string} name
  * @property {boolean} needsAI
+ * @property {boolean} keepsAI
  * @property {string} openedUrl
  * @property {string} origin
  * @property {string} originWhy
@@ -107,6 +133,8 @@ import { whatsappPanel, whatsappSetup } from "./setup-whatsapp.js";
  * @property {Record<string, string | undefined>} rowWhy
  * @property {string} saveWhy
  * @property {SetupSettings} settings
+ * @property {boolean} isCloudForOthers
+ * @property {boolean} isAfterSources
  * @property {string} speechChoice
  * @property {string} speechProgress
  * @property {boolean} voiceKeySet
@@ -167,7 +195,7 @@ async function readState(quick = false) {
   // Each read lands on its own (each with its own timeout): a slow one never holds the others, and `/app` alone
   // decides whether Life answers and whether his phone paired.
   await Promise.all([
-    readJson("/app").then(takeApp),
+    readApp(),
     readJson("/settings").then((settings) => {
       if (settings) {
         S.settings = settings;
@@ -180,6 +208,44 @@ async function readState(quick = false) {
         }
       }),
   ]);
+  settleFailedAi();
+  await actions.readUnsavedKey();
+  if (S.done && S.backupKey !== null) {
+    // A backup he stopped waiting for was made, or its key can be read again: it comes first.
+    handlers.openExplicitStep("backup");
+  }
+}
+/** Memory works on the pick he saved: a sign-in or a payment that landed after its failure, whose old words must go.
+ * DeepSeek's needs its credits seen, and says nothing of Claude's sign-in: the first two lines of "Claude and
+ * DeepSeek". */
+function settleFailedAi() {
+  const flow = S.flows.ai;
+  const ai = /** @type {{ state?: string } | undefined} */ (aiIntegration());
+  if (
+    flow !== undefined &&
+    (flow.why ?? "") !== "" &&
+    flow.running !== true &&
+    S.needsAI !== true &&
+    S.app?.started === true &&
+    ai?.state === "working" &&
+    (!["both", "openrouter"].includes(S.ai) || creditsDone()) &&
+    (S.ai !== "both" || flow.at >= 2)
+  ) {
+    Object.assign(flow, { done: true, why: "" });
+  }
+}
+let appReads = 0;
+let appTaken = 0;
+/** Reads `/app`. An answer that comes after a later read's is dropped: a hung read never undoes a newer good one. */
+async function readApp() {
+  appReads += 1;
+  const read = appReads;
+  /** @type {unknown} */
+  const app = await readJson("/app");
+  if (read > appTaken) {
+    appTaken = read;
+    takeApp(app);
+  }
 }
 /** `/app`'s answer, or null when Life didn't answer in time: then the page says Life stopped answering. */
 function takeApp(app) {
@@ -192,6 +258,7 @@ function takeApp(app) {
     S.speechProgress = job?.state === "running" ? job.line : "";
     if (
       job?.state === "installed" &&
+      job.model !== "recognition" &&
       S.computer !== null &&
       S.computer !== false &&
       Boolean(S.computer.speech) &&
@@ -213,8 +280,17 @@ function takeApp(app) {
         S.phone = app.owner.phone;
       }
     }
+    if (!S.langsRead) {
+      S.langsRead = true;
+      const saved = /** @type {SetupApp} */ (app).owner?.languages ?? [];
+      if (saved.length > 0) {
+        S.langs = Object.fromEntries(saved.map((name) => [name, true]));
+      }
+    }
     watchPhone();
   }
+  // Here and not in `draw`: a redraw waits while he types, and for the slower reads.
+  syncContact();
 }
 
 function go(by) {
@@ -235,10 +311,15 @@ function go(by) {
       return;
     }
     S.current = next;
-    if (next === "far") {
-      keepExplicit = "far";
+    if (next === "far" || next === "messaging") {
+      keepExplicit = next;
+      keepAfterSources(true);
     }
   } else if (by === -1 && S.current === "far") {
+    S.current = "messaging";
+    keepExplicit = "messaging";
+    keepAfterSources(true);
+  } else if (by === -1 && from === "messaging") {
     S.current = "sources";
     keepExplicit = "sources";
   } else {
@@ -250,6 +331,7 @@ function go(by) {
     actions.hideCode(false);
   }
   abortStreamsOutside(S.current);
+  S.saveWhy = "";
   S.explicitStep = keepExplicit;
   if (keepExplicit !== "") {
     sessionStorage.setItem("explicitStep", keepExplicit);
@@ -286,32 +368,78 @@ const stepContext = {
   S,
   sources,
 };
-const STEPS_UI = createStepsUI(stepContext);
-const whatsapp = whatsappSetup(draw, () => shownStep() === "sources");
+/** @type {ReturnType<typeof voiceStep>} */
+const voice = voiceStep({
+  busy,
+  command,
+  draw,
+  leave: finish,
+  open: (step) => {
+    handlers.openExplicitStep(step);
+    if (step === "langs") {
+      void actions.readVoiceKey().then(draw);
+    }
+  },
+  shown: () => String(shownStep()),
+});
+const computerScreen = createComputerScreen({
+  busy,
+  command: (args) => command(args),
+  draw,
+  finish,
+  go,
+  json,
+  writeSetting: (key, value) => actions.writeSetting(key, value),
+});
+const whatsapp = whatsappSetup(
+  draw,
+  () => ["messaging", "sources"].includes(String(shownStep())),
+  () => readState().then(draw)
+);
+const messaging = messagingStep({
+  apps: messagingApps,
+  command,
+  draw,
+  hasMessaging: () =>
+    S.settings.sources?.includes("whatsapp") === true ||
+    messagingApps().some((x) => x.state !== "off"),
+  leave: () => go(1),
+  refresh: () => readState().then(draw),
+  whatsapp: () => ({
+    canMove: whatsapp.view.canMove,
+    olderChats: olderChatsPart(whatsapp.view),
+    question: whatsappQuestion(whatsapp.view),
+  }),
+});
+const STEPS_UI = createStepsUI({
+  ...stepContext,
+  computerScreenPage: computerScreen.page,
+  messagingPage: messaging.page,
+  voicePage: voice.page,
+});
 /** The one cream answer at the foot, or none while the step has nothing to answer. */
-const answer = () => stepAnswerOf(shownStep(), stepContext);
+const answer = () => {
+  const quiet = quietStep();
+  return quiet ? quiet.answers().go : stepAnswerOf(shownStep(), stepContext);
+};
+/** The step whose quiet answer has words of its own, or none.
+ * @returns {{ answers: () => { go: string | null, isOff?: boolean, skip: string | null } } | undefined} */
+const quietStep = () =>
+  ({ computer_screen: computerScreen, messaging, voice })[shownStep()];
 /** The page shown: the closing screen once setup is done, else the step he is on. */
 const shownStep = () => (S.done ? "done" : stepNow());
 
 function enterDrawnStep(step) {
   if (step === "address") {
-    S.web = null;
-    S.webName = "";
-    S.webMessage = "";
-    S.checkedName = "";
-    actions
-      .readWebStatus()
-      .then(draw)
-      .catch(() => {
-        S.webMessage = "Life couldn’t read the address.";
-        draw();
-      });
+    actions.enterAddress();
   } else if (step === "agents") {
     void loadAccounts();
   } else if (step === "ai" && S.app?.started === true) {
     void readAgents(true).then(draw);
   } else if (step === "backup") {
     void actions.readBackupCheck().then(draw);
+  } else if (step === "computer_screen") {
+    void computerScreen.enter();
   } else if (step === "done") {
     if (S.ints.length === 0) {
       void readState(false).then(draw);
@@ -328,8 +456,10 @@ function enterDrawnStep(step) {
     }
   } else if (step === "pair") {
     actions.maybeAutoShowCode();
-  } else if (step === "sources") {
+  } else if (step === "messaging" || step === "sources") {
     void whatsapp.poll();
+  } else if (step === "voice") {
+    voice.enter();
   }
 }
 
@@ -367,31 +497,46 @@ function syncFooter() {
   const back = document.querySelector("#back");
   const claudeRunning =
     stepNow() === "ai" &&
-    S.ai === "claude" &&
+    (S.ai === "claude" || S.ai === "both") &&
     S.flows.ai !== undefined &&
     S.flows.ai.running === true;
   back.hidden =
-    (S.current !== "far" && stepAt() <= 0) ||
+    (shownStep() !== "voice" &&
+      !isInSourceFlow() &&
+      ((S.current !== "far" && stepAt() <= 0) || isAlone())) ||
     (S.app?.started !== true && S.explicitStep === "pair") ||
     claudeRunning ||
-    (Boolean(S.busy) && !handlers.canLeaveSources()) ||
+    Boolean(S.busy) ||
     S.done;
   /** @type {HTMLButtonElement} */
   const goButton = document.querySelector("#go");
   const label = answer();
-  const youInvalid =
-    stepNow() === "you" && (!S.name.trim() || invalidPhone(S.phone));
   goButton.hidden = !(label || S.busy);
+  goButton.disabled = isAnswerOff() || quietStep()?.answers().isOff === true;
   if (S.busy) {
-    goButton.disabled = true;
-    goButton.innerHTML = `<span class="spin"></span>${escHtml(S.busy.label)}<span class="clock" data-since="${S.busy.since}"></span>`;
+    // Built once per answer: a poll that rebuilt it would blank the clock and restart the spinner.
+    const key = `${S.busy.since} ${S.busy.label}`;
+    if (goButton.dataset.busy !== key || !goButton.querySelector(".clock")) {
+      goButton.dataset.busy = key;
+      goButton.innerHTML = `<span class="spin"></span>${escHtml(S.busy.label)}<span class="clock" data-since="${S.busy.since}"></span>`;
+    }
   } else {
-    goButton.disabled = youInvalid;
     goButton.textContent = label ?? "";
   }
   /** @type {HTMLButtonElement} */
   const cancel = document.querySelector("#cancel");
   cancel.hidden = S.busy === null || S.busy.abort === null;
+  /** @type {HTMLButtonElement} */
+  const skip = document.querySelector("#skip");
+  const quiet = quietStep();
+  const isQuiet = quiet !== undefined;
+  const skipWords = quiet ? quiet.answers().skip : "Skip for now";
+  skip.textContent = skipWords;
+  skip.classList.toggle("quiet", isQuiet);
+  skip.hidden = isQuiet
+    ? skipWords === null || Boolean(S.busy)
+    : shownStep() !== "backup" || Boolean(S.backupKey) || isBackupSet(S);
+  skip.disabled = S.busy !== null || S.lost === true;
   /** @type {HTMLElement} */
   const status = document.querySelector("#status");
   status.hidden = !S.lost;
@@ -400,6 +545,29 @@ function syncFooter() {
     : "";
   if (status.innerHTML !== statusHtml) {
     status.innerHTML = statusHtml;
+  }
+}
+
+/** The page's controls that work without Life: what he copies, his own typing and closing the page. */
+const WORKS_ALONE =
+  "[data-copy], [data-copy-text], [data-clear-phone], [data-close-page]";
+
+/** The foot, and every control in the step that needs Life: off while it doesn't answer, back on at its next answer. */
+function syncContact() {
+  syncFooter();
+  const isLost = S.lost === true;
+  /** @type {NodeListOf<HTMLButtonElement | HTMLInputElement>} */
+  const controls = document.querySelectorAll(
+    "#body button, #body [data-setup-report]"
+  );
+  for (const el of controls) {
+    if (isLost && !el.disabled && !el.matches(WORKS_ALONE)) {
+      el.disabled = true;
+      el.dataset.lost = "";
+    } else if (!isLost && el.dataset.lost !== undefined) {
+      el.disabled = false;
+      delete el.dataset.lost;
+    }
   }
 }
 
@@ -416,6 +584,8 @@ function draw() {
   const entering = step !== drawnStep;
   drawnStep = step;
   if (entering) {
+    voice.stop();
+    messaging.stop();
     enterDrawnStep(step);
   }
   const chat = step === "sources" ? whatsappPanel(whatsapp.view) : "";
@@ -424,16 +594,16 @@ function draw() {
     STEPS_UI[step]() + chat + speechStatusOf(S.app?.speechJob),
     entering
   );
-  if (chat) {
-    whatsapp.wire(body);
-  }
+  whatsapp.wire(body);
+  messaging.refill(body);
   handlers.fillProgress();
+  syncContact();
   handlers.tick();
-  syncFooter();
   const drawnMark = body.querySelector(".mark");
   if (drawnMark && !drawnMark.firstChild) {
     drawnMark.innerHTML = S.markSvg;
   }
+  fillWebStatus(body, S);
   handlers.wire();
   if (stepNow() === "pair" && S.link && !phoneOriginProblem()) {
     actions.showQr();
@@ -458,6 +628,20 @@ function patch(body, html, entering) {
   const next = [...template.content.children];
   const nextSources = next.map((el) => el.outerHTML);
   const drawn = drawnSources;
+  if (entering !== true) {
+    // A panel he opened stays open: what he pressed in it answers there.
+    const panels = [
+      .../** @type {HTMLElement} */ (body).querySelectorAll("details"),
+    ];
+    for (const [i, el] of template.content
+      .querySelectorAll("details")
+      .entries()) {
+      el.open ||=
+        i < panels.length &&
+        panels[i].open &&
+        panels[i].className === el.className;
+    }
+  }
   // The entrance is decoration only: it never plays in a hidden tab, and its class goes after 0.7 s whatever the
   // browser did with the animation, so a throttled or frozen timeline can never leave a step invisible.
   if (entering) {
@@ -501,13 +685,26 @@ async function busy(label, run, cancellable = false) {
 /** The state as one string: what a redraw depends on (the page's and the agents page's), so a poll that changed
  * nothing keeps his focus and his scroll. */
 function snapshot() {
-  return JSON.stringify([S, AGENTS, whatsapp.view], (key, value) =>
-    key === "drawn" ||
-    typeof value === "function" ||
-    value instanceof AbortController
-      ? undefined
-      : value
+  return JSON.stringify(
+    [S, AGENTS, whatsapp.view, voice.view, messaging.view],
+    (key, value) =>
+      key === "drawn" ||
+      typeof value === "function" ||
+      value instanceof AbortController
+        ? undefined
+        : value
   );
+}
+
+/** The key is saved: the page it came before (the tray's voice step), else the next step. */
+function leaveKey() {
+  const opened = sessionStorage.getItem("afterKey");
+  sessionStorage.removeItem("afterKey");
+  if (opened === "voice") {
+    handlers.openExplicitStep(opened);
+  } else {
+    go(1);
+  }
 }
 
 const actions = createSetupActions({
@@ -519,30 +716,43 @@ const actions = createSetupActions({
   go,
   isFinished,
   json,
+  leaveKey,
   readAgents,
+  readApp,
   readState,
 });
 
 const { writeSetting } = actions;
 
+/** The voice step when Life doesn't know his voice, else `otherwise`: never over a backup key he hasn't saved.
+ * @param {() => void} otherwise */
+async function offerVoiceOr(otherwise) {
+  if (S.app?.backupKeyUnsaved === true) {
+    otherwise();
+  } else {
+    await voice.offerOr(otherwise);
+  }
+}
+
 async function startVoice() {
   S.saveWhy = "";
-  const local =
-    S.computer !== null &&
-    S.computer !== false &&
-    Boolean(S.computer.speech) &&
-    S.speechChoice !== "mai";
+  const scope = speechScopeOf(S);
   const model = S.speechChoice || "ultra";
   const names = JSON.stringify(
     Object.keys(S.langs).filter((name) => S.langs[name])
   );
-  const saved = await command([
-    "setup-languages",
-    names,
-    local ? "local" : "mai",
-  ]);
+  // Nothing on the page can stop it, so one that hangs ends by itself (its twin in `setup-server.ts` ends the helper).
+  const limit = AbortSignal.timeout(120_000);
+  const saved = await command(
+    ["setup-languages", names, scope],
+    undefined,
+    undefined,
+    limit
+  );
   if (saved.code !== 0) {
-    S.saveWhy = saved.error || "Life could not save that.";
+    S.saveWhy = limit.aborted
+      ? "Life took too long to save that."
+      : saved.error || "Life could not save that.";
     draw();
     return;
   }
@@ -556,7 +766,7 @@ async function startVoice() {
     draw();
     return;
   }
-  if (local) {
+  if (scope !== "mai") {
     const install = await command(["install-speech", model]);
     if (install.code !== 0) {
       S.saveWhy = install.error || "Life could not start speech setup.";
@@ -564,7 +774,12 @@ async function startVoice() {
       return;
     }
   }
-  go(1);
+  // Before a phone is paired no pendant can reach Life: the step waits for it.
+  if (S.app?.phonePaired === true) {
+    await offerVoiceOr(() => go(1));
+  } else {
+    go(1);
+  }
 }
 
 // MARK: - Agent accounts
@@ -663,15 +878,16 @@ const handlers = createSetupHandlers({
   closePage,
   codex,
   command,
+  computerScreen,
   draw,
   finish,
   go,
   providersAsk,
   readAgents,
+  readApp,
   readState,
   setSignIn,
   startVoice,
-  takeApp,
 });
 
 document.addEventListener("click", (event) => {
@@ -680,13 +896,25 @@ document.addEventListener("click", (event) => {
   if (button === null || button.hidden || button.disabled) {
     return;
   }
-  if (button.id === "go") {
+  if (
+    (shownStep() === "voice" && voice.tap(button)) ||
+    (shownStep() === "messaging" && messaging.tap(button))
+  ) {
+    return;
+  }
+  const { screenAsk } = button.dataset;
+  if (screenAsk !== undefined) {
+    void computerScreen.ask(screenAsk);
+  } else if (button.id === "go") {
     handlers.answered();
   } else if (button.id === "back") {
-    if (handlers.canLeaveSources()) {
-      handlers.cancelAnswer();
-    }
     go(-1);
+  } else if (button.id === "skip") {
+    if (shownStep() === "computer_screen") {
+      void computerScreen.notNow();
+    } else {
+      go(1);
+    }
   } else if (button.id === "cancel") {
     handlers.cancelAnswer();
   } else if (button.dataset.retryConnection !== undefined) {
@@ -703,6 +931,7 @@ function watchPhone() {
     return;
   }
   if (notePhoneOnPairStep(S.app)) {
+    // His phone asks for the rest, his voice too: this page never asks for the same thing beside it.
     finish();
   }
 }
@@ -737,7 +966,24 @@ function closePage() {
 }
 
 // MARK: - Reading again, and starting
+/** The AI step opened from outside setup (the tray, his phone): once Life is set up, that is AI accounts, as on the Mac.
+ * Setup's own AI step keeps its place, a reload of it too. */
+async function openAccountsForAi() {
+  if (sessionStorage.getItem("openedStep") !== "ai") {
+    return;
+  }
+  await readApp();
+  sessionStorage.removeItem("openedStep");
+  if (S.app?.started === true) {
+    S.current = "agents";
+    S.explicitStep = "agents";
+    sessionStorage.setItem("step", "agents");
+    sessionStorage.setItem("explicitStep", "agents");
+  }
+}
+
 async function startFastStep() {
+  await openAccountsForAi();
   // Draw the accounts and follow sign-in even if the PC or integration checks stall.
   const accounts = S.explicitStep === "agents";
   if (accounts) {
@@ -745,10 +991,10 @@ async function startFastStep() {
     draw();
     reportStep("agents");
     setTimeout(poll, 3000);
-    void readJson("/app")
-      .then(takeApp)
+    void readApp()
       .then(draw)
       .catch(() => undefined);
+    void pollMemoryAi();
   }
   // Pairing from the tray needs only the local app and settings. The other checks can take a minute.
   const pairing = S.explicitStep === "pair";
@@ -771,6 +1017,7 @@ function initSpeechChoice() {
   ) {
     return;
   }
+  S.isCloudForOthers = S.settings.voice?.transcriber === "hybrid";
   S.speechChoice =
     S.settings.voice?.transcriber === "mai"
       ? "mai"
@@ -820,6 +1067,18 @@ async function start() {
       .catch(() => undefined);
   }
   initSpeechChoice();
+  // "Teach Life your voice…" in the tray before Life is set up: setup itself goes on.
+  if (S.explicitStep === "voice" && S.app && S.app.started !== true) {
+    S.explicitStep = "";
+    S.current = "computer";
+    sessionStorage.removeItem("explicitStep");
+    sessionStorage.setItem("step", S.current);
+  } else if (S.explicitStep === "voice" && S.app?.backupKeyUnsaved === true) {
+    // The key he hasn't saved comes first, also after a reload, then the page he opened.
+    sessionStorage.setItem("afterKey", "voice");
+    handlers.openExplicitStep("backup");
+    await actions.readUnsavedKey();
+  }
   if (stepNow() === "backup") {
     await actions.readFolders();
   }
@@ -830,13 +1089,13 @@ async function start() {
     S.youReviewNotice =
       "This page reloaded. Review your details before continuing.";
   }
-  if (stepNow() === "ai") {
+  if (stepNow() === "ai" || accounts) {
     const pending = sessionStorage.getItem("aiPending") ?? "";
     if (pending !== "") {
       sessionStorage.removeItem("aiPending");
       S.aiInterrupted = pending;
     }
-    if (S.app?.started === true) {
+    if (S.app?.started === true && !accounts) {
       await readAgents(true);
     }
   }
@@ -859,18 +1118,68 @@ async function start() {
     void poll();
   }
 }
+const isTyping = () => document.activeElement instanceof HTMLInputElement;
+/** Whether the poll's account reads still wait on T3. */
+let isReadingAccounts = false;
+/** His accounts and a running sign-in, read beside the poll: these reads have no timeout. */
+async function pollAccounts() {
+  if (isReadingAccounts) {
+    return;
+  }
+  isReadingAccounts = true;
+  try {
+    await handlers.readAgentSignIn();
+    await readAgents(true);
+  } finally {
+    isReadingAccounts = false;
+  }
+  if (!isTyping()) {
+    draw();
+  }
+}
+/** Whether the poll's read of the memory AI still waits on its checks. */
+let isReadingMemoryAi = false;
+/** The memory AI on the accounts page, read beside the poll: its checks can take a minute, and never hold the accounts. */
+async function pollMemoryAi() {
+  if (isReadingMemoryAi) {
+    return;
+  }
+  isReadingMemoryAi = true;
+  try {
+    await readState();
+  } finally {
+    isReadingMemoryAi = false;
+  }
+  if (!isTyping()) {
+    draw();
+  }
+}
 /** The state again, one read after another, so a slow read never stacks up behind another. */
 async function poll() {
   if (shownStep() === "agents") {
-    await handlers.readAgentSignIn();
-    await readAgents(true);
+    await readApp();
+    if (!S.lost) {
+      void pollAccounts();
+      void pollMemoryAi();
+    }
   } else {
     await readState(shownStep() === "pair");
+    // Nobody looks at a hidden tab; shown again, the next poll reads.
+    if (shownStep() === "done" && S.app?.started === true && !document.hidden) {
+      void pollAccounts();
+    }
+    if (shownStep() === "computer_screen" && !isBusyNow()) {
+      await computerScreen.read();
+    }
     if (
-      shownStep() === "address" &&
-      typeof S.web?.pendingName === "string" &&
-      S.web.pendingName !== ""
+      shownStep() === "backup" &&
+      S.folders.length === 0 &&
+      !isBackupSet(S) &&
+      !isKeyUnread(S)
     ) {
+      void actions.readFolders(true);
+    }
+    if (shownStep() === "address" && isWebAddressSettling(S)) {
       void actions
         .readWebStatus()
         .then(draw)
@@ -892,7 +1201,7 @@ async function poll() {
         .catch(() => undefined);
     }
   }
-  if (!(document.activeElement instanceof HTMLInputElement)) {
+  if (!isTyping()) {
     draw();
   }
   setTimeout(poll, 3000);
@@ -908,9 +1217,11 @@ function takeAddress() {
   }
   if (step && STEPS.includes(step)) {
     S.done = false;
+    keepAfterSources(false);
     sessionStorage.removeItem("done");
     sessionStorage.setItem("explicitStep", step);
     sessionStorage.setItem("step", step);
+    sessionStorage.setItem("openedStep", step);
   }
   if (location.hash) {
     history.replaceState(null, "", location.pathname);

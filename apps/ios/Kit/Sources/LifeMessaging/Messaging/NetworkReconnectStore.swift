@@ -9,10 +9,10 @@ public final class NetworkReconnectStore {
         case done
         case failed(String)
         case idle
-        case sending(NetworkReconnectStep)
+        case sending(BridgeSignInStep)
         case starting
-        case step(NetworkReconnectStep)
-        case waiting(NetworkReconnectStep)
+        case step(BridgeSignInStep)
+        case waiting(BridgeSignInStep)
     }
 
     /// Network source id being reconnected (for example `"whatsapp"`).
@@ -46,6 +46,7 @@ public final class NetworkReconnectStore {
         case .notPaired: .failed("This phone isn’t paired with your computer.")
         case .wrongCode: .failed("That code didn’t match, or it expired. Try again.")
         case .failed(let why): .failed(why)
+        case .alreadyRemoved: .failed(MCPError.alreadyRemoved.reason)
         case .gone: .failed("That sign-in expired. Try again.")
         case .cancelled: .idle
         }
@@ -110,7 +111,7 @@ public final class NetworkReconnectStore {
         case (.step(let step), _) where step.type == .displayAndWait:
             phase = .waiting(step)
             return .answering(step, of: network)
-        case (.step(let step), _) where step.type == .unknown:
+        case (.step(let step), _) where [.appKeys, .unknown].contains(step.type):
             phase = .failed("This sign-in step needs a newer Life app. Update Life, then try again.")
         case (.step(let step), _): phase = .step(step)
         case (.waiting, .waiting(let step)): return .answering(step, of: network)

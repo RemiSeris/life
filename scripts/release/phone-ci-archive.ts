@@ -2,7 +2,7 @@ import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import process from "node:process";
 
-import { MIN } from "@life/server/src/core/clock";
+import { MIN, realTime } from "@life/server/src/core/clock";
 import { execOk } from "@life/server/src/core/proc";
 import { Glob } from "bun";
 
@@ -15,7 +15,9 @@ import type { OtaTargetSpec } from "./ota-signing";
 
 const WORKFLOW = "phone-build.yml";
 const ARTIFACT = "phone-archive";
-// The job waits behind Life CI for the shared Mac runner (mac-slot-main), so waiting counts; 35 min still leaves a local fallback room inside release-main.sh's 60 min bound.
+// One phone build runs at a time (mac-slot-phone), then waits for a free runner. With no Mac by then, this
+// Mac compiles; a job that started is never cut short by the time it queued. release-main.sh's bound holds both limits.
+const QUEUE_LIMIT: number = 15 * MIN;
 const RUN_MINUTES = 35;
 const RUN_LIMIT: number = RUN_MINUTES * MIN;
 const RUN_ID = /\/actions\/runs\/(?<id>\d+)\s*$/u;
@@ -174,9 +176,41 @@ type Gh = (args: string[], timeout?: number) => Promise<string>;
 const isStampOf = (stamp: string, commit: string): boolean =>
   stamp.length >= SHORT_SHA && commit.startsWith(stamp);
 
+/** Waits until a runner took the job: GitHub sets a waiting job's start time too, so only its status tells. */
+const waitForRunner = async (
+  gh: Gh,
+  run: string,
+  { limit, poll }: { limit: number; poll: number }
+): Promise<void> => {
+  const deadline = realTime() + limit;
+  const query = [
+    "run",
+    "view",
+    run,
+    "--json",
+    "jobs",
+    "--jq",
+    ".jobs[].status",
+  ];
+  // One unanswered read says nothing about the job: the deadline decides.
+  while (
+    !/in_progress|completed/u.test(await gh(query).catch((): string => ""))
+  ) {
+    if (realTime() >= deadline) {
+      throw new Error(`GitHub gave no Mac within ${limit / MIN} min`);
+    }
+    await Bun.sleep(poll);
+  }
+};
+
 /** Waits for the run to succeed. One that fails or takes too long is cancelled, so it never outlives the Mac's build. */
-const finishRun = async (gh: Gh, run: string): Promise<void> => {
+const finishRun = async (
+  gh: Gh,
+  run: string,
+  queue: { limit: number; poll: number } = { limit: QUEUE_LIMIT, poll: 10_000 }
+): Promise<void> => {
   try {
+    await waitForRunner(gh, run, queue);
     await gh(
       ["run", "watch", run, "--exit-status", "--interval", "10"],
       RUN_LIMIT

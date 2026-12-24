@@ -2,22 +2,37 @@
 
 A public minor release selects the changed platforms. Desktop downloads go to GitHub and iOS builds go to the internal Pilots group.
 
-The owner's own Mac, iPhone and relays follow main by themselves: `tools/release-main.sh` (a LaunchAgent,
-`install <mail-to>` once) swaps the Mac app, sends a phone build over the air (the install page on his tailnet) and
+The owner's own Mac, iPhone and relays follow main by themselves: `tools/release-main.sh` (two
+LaunchAgents, `install <mail-to>` once) swaps the Mac app, sends a phone build over the air (the install page on his tailnet) and
 deploys the push relay and the web relay for what each landing touches, 10 minutes after main was last seen to move
 (or once work has waited 15 minutes, so a steady stream of landings never starves delivery), and mails him a failure;
-a new phone build reaches him as the install page's notification, never a mail. The phone never waits for main to rest: it gets its new build at once, at most one every 15 minutes (a failed build counts). GitHub compiles it and the Mac signs it ("Phone builds" below). A swap held by an
-open agent turn, or by his ask however long it works, is never marked failed and shows as `waiting` in `status`: the Mac is tried again 15 minutes later at the earliest. Its checkout stays on main, so the
+a new phone build reaches him as the install page's notification, never a mail. The phone never waits for main to rest: it gets its new build at once, at most one every 15 minutes (a failed build counts), and waits while this Mac is offline in Tailscale (a VPN cuts it), which serves the install page. GitHub compiles it and the Mac signs it ("Phone builds" below). A swap held by an
+open agent turn, or by his ask however long it works, is never marked failed and shows as `waiting` in `status`: the Mac is tried again 15 minutes later at the earliest. A checkout that another agent's pull moved mid-pass is no failure either: the Mac takes the new head at the next tick. Its checkout stays on main, so the
 release job's own code is main's too: release checks, swap health and rollback guard what it ships, not the job itself.
 `tools/release-main.sh status` shows each target's last release, when the Mac last swapped, the build on the phone
 install page (what he can download) and, one line per iPhone, the build each last reported running (its heartbeats):
 they differ until he installs on that phone.
 
+It runs in two lanes, so an iPhone build never holds the Mac: `tick` is the computer lane (the Mac app, then the relays),
+`tick phone` the phone's. The phone lane borrows the checkout for its checks, then builds on its own; Life.app builds in
+`heavy.sh`'s `mac` lane: next after the heavy job that runs, never behind a phone build.
+
+- **Need your change on his Mac now?** From the live checkout, run `tools/release-main.sh now mac`. It only asks: the
+  release job skips the 10-minute rest and does everything else as usual, at most once every 15 minutes, so your turn
+  can end safely. Never run `build-and-swap.sh` yourself.
+  The same ask is **Check for Updates…** in Life's menu bar on that Mac (`MainUpdate.swift`): `build-and-swap.sh` writes
+  this script's path into the app, which a public release never carries (it uses Sparkle).
+- **Pause the Mac alone** (to run a public release on it): `tools/release-main.sh hold mac "<reason>"`. It waits out a
+  swap under way, then prints the commit the Mac runs. Install only a public release that contains it: an older app
+  can't read newer data. `tools/release-main.sh resume mac` brings main back, even at a commit it already released.
+
 When something breaks, nothing waits on him. Each failed target is marked failed at that head and tried again at the
 next one; the first failure starts one repair builder per target per 6 hours (the promoter's private launcher,
 `LIFE_RELEASE_AGENT`), which fixes main through a reviewed PR and asks him only for a decision that is his.
 `tools/release-main.sh hold "<reason>"` is the kill switch: nothing releases until `tools/release-main.sh resume`, and
-`status` shows it. The job holds itself when a rollback also failed, the one state with no working version to fall back on.
+`status` shows it. `hold <target> "<reason>"` (mac, phone, relay, web) stops that one alone, and only `resume <target>`
+lifts it. A lane stops itself when a rollback also failed, the one state with no working version to fall back on; the
+other lane goes on, and `resume <target> recovery` lifts it.
 
 The same job watches the phone for crashes, held or not, every 5 minutes (`scripts/release/crash-watch.ts`): a crash or
 hang on the build the install page delivers that is new (never seen on an earlier build in 14 days, the app's own frame
@@ -62,9 +77,11 @@ persisted step at a time, at most one batch every 30 minutes while main has unve
    An approver that never answers is relaunched once, then escalates; a launch that failed outright retries next step.
 4. Dispatches all four groups of `.github/workflows/portable.yml` on a temporary `promote/v<version>` branch, its run
    titled `Promote v<version> · <n> changes`, and verifies the
-   run's workflow, event, branch, commit, repository and every job. A runner fault reruns the missing jobs once.
+   run's workflow, event, branch, commit, repository and every job. Jobs that never started
+   (no runner, no steps) are rerun alone on the same run, keeping every passed job, up to six times; the seventh such
+   fault mails and starts no new run.
 5. Runs `bun scripts/gates/check.ts --promotion` on C in a separate checkout without GitHub or Git credentials: every
-   full step except those the hosted groups proved on C. Private and live steps always run.
+   full step except those the hosted groups proved on C, its preflight included. Private and live steps always run.
 6. Fast-forwards production from P to C through `scripts/doors/publication.py promote`, under production's lock. C
    must descend from P and its first-parent line must reach main: a main snapshot, or a repaired batch's picks on one. The
    publisher and the pre-push hook both re-read the hosted run from GitHub (`scripts/doors/promotion-run.ts verify`),
@@ -88,7 +105,7 @@ hosted proof. A second interruption escalates without autofix or a repair coordi
 step or a failing sibling still starts ordinary repair. The preflight timeout stays at two minutes.
 
 A healthy batch makes no model call except that approval. An infrastructure failure (a dispatch that fails, a run that
-never appears, a runner fault after its rerun) retries the same snapshot, twice at most, without a model, then mails.
+never appears, a job that started and then hung or was cancelled) retries the same snapshot, twice at most, without a model, then mails.
 
 A failed check starts a **repair** (`scripts/doors/promotion-repair.ts`) and leaves production alone. The first job
 that fails for the code starts it, while the rest of the hosted run still runs; a runner fault still waits for the run. The batch stays
@@ -152,7 +169,8 @@ failure on that exact SHA vetoes it, while missing nightly results never delay a
 
 The Mac swap verifies the installed bundle version, archive, watch and agent service helpers and the first 90 seconds of crashes;
 a failure restores and checks the previous app. Each relay captures its running image and that image commit’s
-`fly.toml` before deployment, restores both on a deploy or health failure, then probes recovery. The phone feed
+`fly.toml` before deployment, restores both on a deploy or health failure, then probes recovery. The push relay sleeps between
+pushes, so its probe is repeated until the machine wakes, 8 times at most. The phone feed
 stages its IPA, manifest and build metadata together, keeps the prior set, and restores and verifies that download on
 failure. This never downgrades the app already installed on a phone. Two consecutive verified rollbacks produce one
 alert in that cycle; a healthy release resets the streak. Logs and failure messages pass through credential masking.
@@ -261,22 +279,42 @@ row while Sparkle offers the update, and installs only when the user accepts. Re
 
 For a local build only, run
 `LIFE_RELEASES_REPO=<owner/name> LIFE_VERSION=x.y.z bun scripts/release/release.ts build`.
-This signs and notarizes into `dist/`. Only the approved GitHub tag job publishes.
+This signs and notarizes into `dist/`. The approved GitHub tag job publishes. Windows is published by nothing else: its install
+check runs only on GitHub's Windows runner. When GitHub has no free Mac, a Mac release may be published by hand, on his word
+"release", and only the exact files that passed:
+
+From a clean checkout of the release's tag, with no `dist/windows`, in the order of `release.yml`'s release and publish jobs:
+
+1. Approved notes: `GITHUB_REF=refs/tags/v<version> GITHUB_SHA=<tag's commit> LIFE_VERSION=<version> bun scripts/release/release-notes.ts verify > dist/approved-notes.md`.
+2. Put them and the rollback marker in the update feed, then check both: `bun scripts/release/embed-release-notes.ts --version <version>
+   --notes dist/approved-notes.md --appcast dist/updates/appcast.xml`, then `bun scripts/release/check-rollback-shape.ts` with the
+   publish job's variables, `MAC_RESULT=success` and `WINDOWS_RESULT=skipped`.
+3. Run `scripts/release/check-mac-update.ts` and `scripts/release/check-mac-dmg.ts` on those files. A failure ends the release. By hand on a Mac
+   where Life runs, quit it before `check-mac-dmg.ts`: the copy it opens would leave at once.
+4. `bun scripts/release/release-assets.ts carry` with the same variables, so the last Windows files stay in the release. Without them
+   Windows loses its download and its updates.
+5. `gh release create v<version> --draft --verify-tag --title "Life <version>" --notes-file dist/approved-notes.md` with the nine files of
+   `dist/release-assets.txt`. Compare each uploaded file's SHA-256 with the checked one's, then publish the draft.
+
 Both scripts print a `[<seconds>s] <phase>` line per phase (`timedStep`): `release.ts` for the app build, the zip's notarization,
 the DMG and the appcast; `app.ts` for each concurrently built part (their times overlap), the bridges and the final signing.
 
 `scripts/release/release.ts` carries the app's Google OAuth client from 1Password's document "Life Google OAuth client
 (life-oauth-261128)" in the Agents vault (the secret `LIFE_GOOGLE_CLIENT_JSON` on the runner); a day-to-day
 `bun scripts/packaging/app.ts` takes `LIFE_GOOGLE_CLIENT` as a file path and says "no Google client in this build" without it.
+Both carry Life's Telegram registration from `LIFE_TELEGRAM_APP_JSON`; a release by hand must set it, or it says "no Telegram registration in this build".
 
 ### Updates from a paired iPhone
 
-Both hosts currently require confirmation at the computer until their live installed recovery rehearsals pass. The phone can show a pending release in Inbox and Settings, guide two-device update ordering, stream live migration/restart progress, and surface recovery status. Keep the Windows `recoveryProven` flag off (`apps/server/src/host/windows/windows-recovery.ts`) and the Mac `rehearsed` allowlist empty (`apps/mac/Sources/MacRecovery/Transaction.swift`) until the live signed-installer rehearsal checklist below passes on both platforms:
+On Windows, the phone can approve an update, and every eligible update, also one accepted at the PC, runs under recovery. A PC short of disk space, or a feed without a store shape, updates from the tray without it. The Mac still requires confirmation at the computer: keep `recoveryProven` off (`apps/mac/Sources/MacRecovery/Transaction.swift`) until every Mac item in [#4669](https://github.com/eric-edouard/life/issues/4669) is done, and the rehearsal below passes.
 
-* **Write-boundary recovery protocol (v2) & signed release metadata:** Both Mac (`LifeRecovery`) and Windows (`recover-update.ps1`) enforce the `preflight -> migrating -> validating -> updated | repairNeeded` state machine (`write-boundary.ack` before the first durable storage write so rollback never restores an older binary over newly migrated data) and verify Ed25519-signed release metadata (`sparkle:releaseMetadataSignature` on Mac, `ReleaseMetadataSignature` on Windows) covering `version`, `sha256`, `size`, `rollbackShape`, `recoveryProtocol`, `targetProtocolRange`, and `targetPhoneProtocolRange`.
-* **Windows live rehearsal:** Run both Windows update jobs on a real Windows runner. The desktop job uses production settings. Only the recovery job flips `recoveryProven` in its disposable checkout before building both versions. Verify login recovery, pre-write-boundary rollback, post-write-boundary `repairNeeded` (no rollback after `write-boundary.ack`), a late crash, preservation of pairing and data, a corrupt backup refusal, and an uninterrupted successful upgrade. Verify that endpoint protection allows recovery without a user prompt.
-* **macOS live rehearsal:** Stage both signed versions before shipping the older one. Rehearse a stapled install in `/Applications` on a disposable Mac (both pre-write-boundary forced launch failure -> launchd restores working app, and post-write-boundary migration failure -> parks in `repairNeeded` with diagnostic minimal gateway reachable from the paired phone). Verify helper access, Keychain, and privacy grants without any user action.
-* A pin covers fresh installs. Existing Synapse installations keep their version.
+* **Write-boundary recovery protocol (v2):** Both Mac (`LifeRecovery`) and Windows (`recover-update.ps1`) enforce the `preflight -> migrating -> validating -> updated | repairNeeded` state machine (`write-boundary.ack` before the first durable storage write so rollback never restores an older binary over newly migrated data).
+* **Windows live rehearsal:** Run both Windows update jobs on a real Windows runner. The desktop job takes a feed that recovery can't cover and updates from the tray alone. The recovery job's new version stores data differently, as nearly every release does. It verifies the login entry, an abandoned recovery resumed by Life's own start, rollback before the write boundary with stored data unchanged, a refused command meanwhile, parking after it and clearing once the store can be read, preservation of pairing and data, an uninterrupted update, a corrupt backup and an unreadable journal. Verify that endpoint protection allows recovery without a user prompt.
+* **macOS live rehearsal:** Run [`mac-recovery.yml`](../.github/workflows/mac-recovery.yml) by hand on the branch to prove. It needs no secret. It builds three versions with phone updates switched on in that checkout alone, and a loopback phone pairs, reads the offer and taps Update while voice runs from Life.app. Four endings must hold: a version that stores data differently is kept (`update`), a failure before the first write (`before`) or a version that never stays healthy (`never`) brings the previous one back, and a failure after it (`after`) is never rolled back and clears once Life runs. Its builds have no signing team, so it can't show the team check or that Keychain and privacy grants survive.
+* **Signed macOS rehearsal:** From `production`, run [`release.yml`](../.github/workflows/release.yml) by hand with `rehearse_recovery` on. It signs the same versions with the release certificate, checks that each satisfies the other's signing requirement (what macOS ties permissions and Keychain items to), deletes the signing keychain, then runs `update` and `before` with the real team check. Nothing is notarized, uploaded or published. A tap on a real iPhone and a grant given on a Mac in use stay unproven.
+* **Published versions to the candidate, before every tag:** run `gh workflow run release.yml --ref production -f version=X.Y.0`. It publishes no release or feed, but GitHub keeps its signed app for a day, where anyone signed in can download it. The same day, run `gh workflow run mac-recovery.yml --ref production -f upgrade_to=<that run's id>`, then tag that same commit. On one Mac, each published version the job names is installed, set up with settings, words, voice data and a paired phone, then replaced as Sparkle does at the Mac. The candidate must convert it all, keep it and stay up. This path has no automatic return, so a failure stops the release.
+* A pin covers fresh installs, which take the Synapse wheel built into Life.app (`bundleSynapse`) or, patched, into the Windows package (`stageWindowsSynapse`). Existing Synapse installations keep their version.
+* A Synapse update on Windows: `scripts/packaging/synapse-windows.patch` applies to the new source, `synapse-patch` and `packaged-homeserver` pass in `windows-codex.yml`, and a person reads what upstream changed in `synapse/media/filepath.py`, the check of file names a web page can ask for.
   Review installed version differences and any required security upgrade separately
   before enabling phone approval. Keep the host desktop-only if compatibility with
   the restored version cannot be established.
@@ -295,6 +333,15 @@ New downloads are named `LifeApp-<version>-win-Setup.exe` and `LifeApp-<version>
 builds are unsigned by the owner's choice (19 Dec 2026): Azure Artifact Signing certifies individuals only in the US
 and Canada, so SmartScreen shows "Unknown publisher" until a certificate exists. One publish job runs after both platforms: a Windows failure publishes nothing, so `releases/latest` never
 loses its Windows feed. When Windows builds are disabled, the last published Windows packages and feed remain available.
+
+The Windows package builds the six messaging bridges on its Windows runner with the Mac's recipe and refs, a Go and a C
+compiler pinned by hash (`scripts/packaging/windows-bridges.ts`). A bridge that fails to build, or needs a library Windows
+does not bring, stops the package. The proof scans the installed bridges with Defender, then starts and restarts each one
+(`scripts/packaging/check-windows-bridges.ts`). A release builds them without a cache.
+
+After a Windows release, check the file people download: `gh workflow run windows-codex.yml --ref v<version> -f release=v<version>`
+downloads the public installer, verifies its attestation, then installs it on clean Windows runners and drives setup, pairing
+and Ask Life with made-up data. It never touches Google: that build carries the real client.
 
 Life CI runs the [Windows install & Codex proof](../.github/workflows/windows-codex.yml) on promotion, on full
 dispatches and on scoped branch dispatches that touch Windows paths (`hosted-plan.ts`), or alone with
@@ -343,15 +390,16 @@ in the release's notes.
 
 ## From GitHub's runner, attested
 
-Merge gates run locally. The synthetic jobs (promotion batches, main's Swift cache refresh) request no signing credentials. Only
+The hosted synthetic jobs (branch runs, promotion batches, main's Swift cache refresh) request no signing credentials. Only
 `.github/workflows/release.yml` runs `scripts/release/release.ts` on GitHub's macOS runner for
 selected Mac builds on public minor tags. The publish job attests the ZIP and DMG and only then
-publishes, so anyone can check that a file was built from that tag by that workflow:
-`gh attestation verify Life-<version>.dmg --repo eric-edouard/life`. Use public minor tags such as `v1.2.0`. Prerelease suffixes are rejected. Run it manually from `production` with a numeric `x.y.z` version for a dry run. Its Windows runtime `stage` job has its own macOS slot (`mac-slot-release-stage`) instead of queueing behind Life CI's; a promotion may wait behind it. Windows distribution stays off unless the maintainer explicitly enables the LIFE_WINDOWS_RELEASE repository variable for tags (see [Windows builds](#windows-builds)). The Mac runner selects Xcode 26.3 and Go 1.27.4 with automatic compiler switching disabled. Before opening the signing keychain it checks the packaging tools, parses the three Swift manifests and installs Homebrew’s `librsvg` for `rsvg-convert`. A local check with Xcode 27.2 does not prove the hosted build. This rehearsal signs and notarizes the Mac build without attesting or publishing it. Every Mac build then proves on the runner that the new app passes Gatekeeper with its ticket stapled, that the latest published release accepts it as its update (the zip's EdDSA signature under that release's own key and the same signer, both required where Sparkle accepts either, so a deliberate key or signer change needs this step changed too; a higher version, so a rehearsal's version must be above the latest release's) and that the previous release still installs, which is the rollback since Sparkle never downgrades (`scripts/release/check-mac-update.ts`). A latest release that stops passing Gatekeeper fails every later run until the step is changed. Run one before the first tag. The `release-manual` environment accepts only branch `production` and starts signing without a reviewer once dispatched. The `release-tags` environment accepts only tags matching `v*` and stays reviewer-protected so nothing signs or publishes unattended. His word "release" approves it through `tools/promote.sh release` (see [Each release](#each-release)). Keep administrator bypass disabled. Both environments need the same seven secrets. Repository copies still exist during migration, so other workflows could still request them. Keep PR jobs disabled until removal and access tests are complete.
+publishes, so anyone can check that a file was built from that tag by that workflow (a Mac file published by hand has none):
+`gh attestation verify Life-<version>.dmg --repo eric-edouard/life`. Use public minor tags such as `v1.2.0`. Prerelease suffixes are rejected. Run it manually from `production` with a numeric `x.y.z` version for a dry run. Its Windows runtime `stage` job has its own macOS slot (`mac-slot-release-stage`) instead of queueing behind Life CI's; a promotion may wait behind it. Windows distribution stays off unless the maintainer explicitly enables the LIFE_WINDOWS_RELEASE repository variable for tags (see [Windows builds](#windows-builds)). The Mac runner selects Xcode 26.3 and Go 1.27.4 with automatic compiler switching disabled. Before opening the signing keychain it checks the packaging tools, parses the three Swift manifests and installs Homebrew’s `librsvg` for `rsvg-convert`. A local check with Xcode 27.2 does not prove the hosted build. This rehearsal signs and notarizes the Mac build without attesting or publishing it. Every Mac build then proves on the runner that the new app passes Gatekeeper with its ticket stapled, that the latest published release accepts it as its update (the zip's EdDSA signature under that release's own key and the same signer, both required where Sparkle accepts either, so a deliberate key or signer change needs this step changed too; a higher version, so a rehearsal's version must be above the latest release's) and that the previous release still installs, which is the rollback since Sparkle never downgrades (`scripts/release/check-mac-update.ts`). A latest release that stops passing Gatekeeper fails every later run until the step is changed. Run one before the first tag. The `release-manual` environment accepts only branch `production` and starts signing without a reviewer once dispatched. The `release-tags` environment accepts only tags matching `v*` and stays reviewer-protected so nothing signs or publishes unattended. His word "release" approves it through `tools/promote.sh release` (see [Each release](#each-release)). Keep administrator bypass disabled. Both environments need the same eight secrets. Repository copies still exist during migration, so other workflows could still request them. Keep PR jobs disabled until removal and access tests are complete.
 
 - Secrets: `DEVELOPER_ID_P12_BASE64` and `DEVELOPER_ID_P12_PASSWORD` (the Developer ID Application certificate, exported
   from the release keychain), `ASC_KEY_P8`, `ASC_KEY_ID` and `ASC_ISSUER_ID` (the App Store Connect API key),
-  `SPARKLE_ED_PRIVATE_KEY` (`generate_keys -x <file>` exports it), `LIFE_GOOGLE_CLIENT_JSON` (the OAuth client's JSON).
+  `SPARKLE_ED_PRIVATE_KEY` (`generate_keys -x <file>` exports it), `LIFE_GOOGLE_CLIENT_JSON` (the OAuth client's JSON), `LIFE_TELEGRAM_APP_JSON`
+  (`{"api_id": 1, "api_hash": "…"}` from my.telegram.org; without it, each person needs Telegram keys of their own).
 
 A release whose voice server contract changed (`apps/voice-server/openapi.json`) must say so: Life reads the
 voice server only through that contract, and an older installed server refuses the new calls.
@@ -370,7 +418,7 @@ skipped. Each run's summary says hit, earlier tip or miss (the owner's "bounded 
 Residual risk: GitHub scopes caches by branch, not by workflow, and a key, once written, is never replaced. Any job
 running on `main` (where main may be red) could write a `release-*` key first, for example for a commit production is
 about to reach, or any newer `release-mac-build-` key at all, which the release's prefix fallback takes whenever its
-own commit has none (and which pushes the real key out of the prune). Downloaded pins are re-hashed, but built intermediates (the T3 build, git, the bridges) and the Windows
+own commit has none (and which pushes the real key out of the prune). Downloaded pins are re-hashed, but built intermediates (the T3 build, git, the bridges, Synapse) and the Windows
 T3, whose record only checks itself, are trusted as restored, then signed. Whoever can push to main can already change
 what a later promotion builds; this widens that to code that was never promoted. To rule a cache out, delete the
 `release-*` keys (`gh cache delete`) before the release: it then builds cold.
@@ -379,7 +427,7 @@ what a later promotion builds; this widens that to code that was never promoted.
 
 Once the owner approved a public minor release tag (its `release.yml` run's `prepare` job, "Verify the release and select changed platforms", succeeded) or GitHub published it, the production promoter on the signing Mac checks for iOS changes on its next five-minute tick (the owner's ruling of 21 Dec 2026: Pilots at the approved tag). The trigger (`release-cut.ts`) accepts only the tag's one `push` run of `.github/workflows/release.yml` whose ref is the tag and whose head is the tag's commit, and only its latest attempt's `prepare`; rehearsals never count. Not yet approved, or GitHub unreadable, records nothing and asks again next tick. It compares with the last confirmed Pilots commit, starting with the previous audited public tag. A failed delivery preserves that comparison point. It also checks for publication after a failed workflow is rerun. A rerun of the same tag uploads nothing again. If a desktop build then fails, Pilots keeps its build. A release cut before this automation was installed does not trigger an upload.
 
-The worker verifies the tag (not superseded by a newer published release), audit and production commit, archives a clean detached checkout in the release lane, and uploads to the internal Pilots group (then the external hop below). The Mac must be awake with signing and App Store Connect access. The worker shares a lock and receipt with manual delivery in the Git common directory under `life-release/`. It records the build number before uploading. On interruption it checks that build with Apple before any further action. If Apple finished processing after the upload command timed out, the worker verifies the internal group again and links the existing valid build without uploading another copy. A valid build linked to Pilots confirms delivery. A final failure sends its own alert even after an earlier processing notice. Check `tools/promote.sh status` for the receipt. An unresolved upload or missing group needs investigation before retrying. Delivery failures and confirmed automatic uploads notify the owner. Desktop publication and promotion can proceed independently.
+The worker verifies the tag (not superseded by a newer published release), audit and production commit, archives a clean detached checkout in the release lane, and uploads to the internal Pilots group (then the external hop below). The Mac must be awake with signing and App Store Connect access. The worker shares a lock and receipt with manual delivery in the Git common directory under `life-release/`. It records the build number before uploading. After the upload it checks Apple itself until the build is valid and links it to Pilots with its notes. On interruption it checks that build with Apple before any further action. If Apple finished processing after the upload command timed out, the worker verifies the internal group again and links the existing valid build without uploading another copy. A valid build linked to Pilots confirms delivery. A final failure sends its own alert even after an earlier processing notice. Check `tools/promote.sh status` for the receipt. An unresolved upload or missing group needs investigation before retrying. Delivery failures and confirmed automatic uploads notify the owner. Desktop publication and promotion can proceed independently.
 
 Once a release's build is confirmed in Pilots, the same worker sends it to the app's one external group (the pilots,
 who join by public link) and to Beta App Review (`scripts/release/testflight-external.ts`): the iPhone side of
@@ -395,7 +443,7 @@ when pilots get it; testers with automatic updates then get it without a tap, un
 Every phone release archives its dSYMs (`scripts/release/dsyms.ts`):
 
 - `bun run install:phone` (`scripts/release/install-phone.ts`): build from a clean standing worktree (`derived/install-build`) and install onto the owner's connected phone over USB/Wi-Fi.
-- `bun run install:phone --delivery ota` (`scripts/release/install-phone-ota.ts`): signed over-the-air build uploaded to the phone update feed. With `--compile-on github`, GitHub's runner compiles the commit unsigned (`.github/workflows/phone-build.yml`: no secret, a public artifact kept one day), and this Mac downloads, signs and serves it (`scripts/release/phone-ci-archive.ts`); the certificate never leaves the Mac. It compiles here when GitHub fails or takes over 35 minutes (its queue behind Life CI on the shared Mac runner counts). During dispatch and the remote compile, the scheduler keeps other releases out but admits queued default jobs. Before downloading, signing or falling back locally, it stops admitting default jobs and waits up to 15 minutes for active ones to finish. Only a fallback compile waits up to another 15 minutes for safe memory and swap. A failed handoff stops the release. Either way, a build that lost an entitlement its targets declare is never served.
+- `bun run install:phone --delivery ota` (`scripts/release/install-phone-ota.ts`): signed over-the-air build uploaded to the phone update feed. With `--compile-on github`, GitHub's runner compiles the commit unsigned (`.github/workflows/phone-build.yml`: no secret, a public artifact kept one day), and this Mac downloads, signs and serves it (`scripts/release/phone-ci-archive.ts`); the certificate never leaves the Mac. It compiles here when GitHub fails, gives the job no Mac within 15 minutes (one phone build at a time, then the line for a free runner), or takes over 35 minutes once a Mac has it. During dispatch and the remote compile, the scheduler keeps other releases out but admits queued default jobs. Before downloading, signing or falling back locally, it stops admitting default jobs and waits up to 15 minutes for active ones to finish. Only a fallback compile waits up to another 15 minutes for safe memory and swap. A failed handoff stops the release. Either way, a build that lost an entitlement its targets declare is never served.
 - `bun run install:phone --delivery testflight` (`scripts/release/testflight.ts`) remains available for a deliberate manual build. Locally archive, retain dSYMs and match every main executable UUID before exporting an IPA, then upload to TestFlight's internal group via `asc`.
 - The production promoter on the signing Mac checks external TestFlight availability hourly,
   independently of uploads. It matches the configured iPhone app and its single external group,
@@ -410,6 +458,69 @@ Every phone release archives its dSYMs (`scripts/release/dsyms.ts`):
   PhoneVersionFit each start at generation 1 through 1. Keep the range for additive changes.
   For a break, expand support first where possible, ship both sides, then raise the minimum when
   old support is removed. Test both disjoint directions and overlap. Never infer support from build dates.
+
+## The Android app
+
+`Life.apk` is signed by [`android-release.yml`](../.github/workflows/android-release.yml) on GitHub and nowhere else, and joins the public release. The desktops are published first, so a
+failure of Android's never holds them: rerun the failed job. That failure still ends the run red, so `tools/promote.sh release` exits 1 although the desktops
+shipped: look at which job failed before calling the release failed. The file is built anew for every release, never carried forward.
+`releases/latest/download/Life.apk` is the newest release's: from the moment the desktops are out until Android's job ends, some minutes later, it answers 404,
+and it does until the first Android release. Until Google Play, people install it by hand ([how](use/android.md)).
+
+- **Version.** The newest version tag of the commit: `0.18.0` is version code `180000` (`major × 10,000,000 + minor × 10,000 + patch`), so a
+  release always installs over the builds before it, and never under a later one.
+- **What lets a file out.** The reviewer of the `release-tags` environment, and nothing else: `LIFE_ANDROID_RELEASE` only says whether a release starts this
+  workflow by itself. Started by hand on a version tag it would sign and publish too, once that reviewer approves. On `production` it signs without a reviewer
+  (`release-manual`), and publishes nothing.
+- **What refuses a file** (`apps/android/release/check.sh`, run after signing and again before publishing): no signature, any signer but the fingerprint in
+  `apps/android/release/signer.sha256`, a debuggable build, another version or app. The job that builds sees no secret; the job that
+  signs runs no build. `android.yml` proves each refusal with a throwaway key and starts the minified app on an emulator (`release/rehearse.sh`, `release/try.sh`).
+- **On a phone's processor.** One file holds arm64 and 32-bit ARM. Without the second, phones that run a 32-bit Android 13 (the Galaxy A13) answer "App not installed".
+- **The offer in the app.** A paired phone asks its own computer (`GET /host-update?phone=android`), which looks for the newest release's `Life.apk` at most hourly while
+  `updateChecks` is on, whatever version the computer runs. A release without its Android file offers nothing.
+- **A build for a tester, before a release:** `gh workflow run android-release.yml --ref production`. Once it ends, `gh run download <run> -n Life-android-<version>`, then
+  send them the file. It publishes nothing, but GitHub keeps the file with the run for seven days, where anyone signed in can download it. Its signature is the
+  release's, so the next release installs over it. A phone holding a debug build must send its recordings, then uninstall that first. A tester whose build is
+  newer than the public release is refused its file as older: they keep what they have, and never uninstall for it.
+
+Once, by the maintainer:
+
+1. Make the key, valid 30 years. `ANDROID_KEYSTORE_PASSWORD` is a new long password:
+   `keytool -genkeypair -storetype PKCS12 -keystore life-android.p12 -alias life -keyalg RSA -keysize 4096 -sigalg SHA256withRSA -validity 10950 -dname "CN=Life" -storepass:env ANDROID_KEYSTORE_PASSWORD`
+2. Keep the file and its password in 1Password's Agents vault. Android has no way back from a lost key: every person would have to uninstall Life and pair again.
+3. Put `ANDROID_KEYSTORE_BASE64` (`base64 -i life-android.p12`) and `ANDROID_KEYSTORE_PASSWORD` in both GitHub environments, `release-tags` and `release-manual`.
+4. Write the certificate's SHA-256 in `apps/android/release/signer.sha256`, 64 lowercase digits and nothing else:
+   `keytool -exportcert -keystore life-android.p12 -alias life -storepass:env ANDROID_KEYSTORE_PASSWORD | shasum -a 256 | cut -d' ' -f1`
+   Then check that the file in 1Password opens, and delete the local `life-android.p12`.
+5. Set the repository variable `LIFE_FIREBASE_KEY`, Google's key for registering a phone for pushes (no secret, but shaped like one, so not in git):
+   `gh variable set LIFE_FIREBASE_KEY --body "$(gcloud services api-keys get-key-string 6a49b327-96d6-4e38-9497-b57240db8c2d --project life-oauth-261128 --format 'value(keyString)')"`
+6. Prove it with a tester's build, then set the repository variable `LIFE_ANDROID_RELEASE` to `enabled`: releases carry Android from then on.
+   After the first one, put its link in [the Android guide](use/android.md) and [the install guide](use/install.md), which say it isn't out yet.
+
+**The key leaked.** Whoever holds it can sign a file that installs over Life and reads what it keeps.
+
+1. Unset `LIFE_ANDROID_RELEASE`, so no release starts Android's job.
+2. Delete `ANDROID_KEYSTORE_BASE64` and `ANDROID_KEYSTORE_PASSWORD` from both environments, `release-tags` and `release-manual`.
+3. Remove every `Life.apk` you did not build from the releases, and the runs' files with it. When in doubt, remove them all.
+4. Replace the key, as below, and tell people why: a phone keeps trusting the old key until Life is uninstalled.
+
+**The key is lost, or replaced.** Android refuses a file signed by the new one over the old app, so everyone reinstalls once.
+Life's own panel still says "Your pairing stays": that is not true for this one update.
+
+1. Unset `LIFE_ANDROID_RELEASE` first, so no release goes out half changed.
+2. Make a new key and put it in 1Password and in both environments (steps 1 to 3 above).
+3. Write its fingerprint in `signer.sha256` (step 4) and bring that to `production`.
+4. Prove it with a tester's build.
+5. Set `LIFE_ANDROID_RELEASE` to `enabled` again: the next release carries the new file.
+6. Once that release is out, tell people that Life's panel is wrong this time, and what to do: open Life near your recorder and wait until everything is sent, uninstall it, install the new file, pair again.
+
+**Google Play later, without anyone reinstalling.** Play signs what it delivers. By default it makes a new key, which phones holding today's file would refuse. Before the
+first release to open testing or production, choose **Change key** and give Play a copy of this key (Google takes RSA of 2048 bits or more, encrypted by its own tool;
+[Play App Signing](https://support.google.com/googleplay/android-developer/answer/9842756)). Then make a separate upload key. Do it at the first upload: once a release is out in production, Play's own key stays.
+
+**Google's developer verification.** Since 30 September 2026 it covers some stores in Brazil, Indonesia, Singapore and Thailand; a file installed by hand is not covered yet. It
+[reaches every country in 2027](https://developer.android.com/developer-verification/guides/faq), and then an unregistered app needs a one-day unlock on each phone. Registering `com.ericedouard.life` with this key, in a Play Console account or for up to 50
+phones in a free limited account, avoids that.
 
 ## A release that migrates stored data
 

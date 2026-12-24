@@ -17,6 +17,16 @@ extension CatalogView {
     private static let whatsApp = chatOpen("Open in WhatsApp", "whatsapp://send?phone=33600000000")
     private static let telegram = chatOpen("Open in Telegram", "tg://resolve?domain=lena_moreau")
 
+    private static func review(_ bubble: ComposerBubble) -> some View {
+        TranslationReviewOverlay(
+            review: TranslationReview(
+                his: "English", theirs: "Thai", look: .of("whatsapp"), isDraft: false, indices: [0], bubbles: [bubble],
+                count: 1,
+                confirm: {}, retry: {}, edit: {})
+        )
+        .frame(height: Metrics.phoneWidth)
+    }
+
     /// Messaging's pieces over made-up chats (§10.7), each state a screen shows.
     var messagingSamples: [Sample] {
         let ana = ChatFace(Self.people[0])
@@ -52,7 +62,7 @@ extension CatalogView {
                 }
             },
             Sample("ChatListRow", route: ("messaging", 2)) {
-                // New, pinned, a group someone types in, his draft, muted with news, marked unread, a refused mark.
+                // New, pinned, an organization, a group someone types in, his draft, muted with news, marked unread, a refused mark.
                 VStack(spacing: Metrics.Spacing.zero) {
                     ChatListRow(
                         faces: [ana], networks: ["whatsapp"], name: "Lena Moreau", time: "08:12",
@@ -61,6 +71,9 @@ extension CatalogView {
                     ChatListRow(
                         faces: [ana], networks: ["imessage"], name: "Lena Moreau", time: "07:40",
                         preview: "You: perfect", isPinned: true)
+                    ChatListRow(
+                        faces: [ChatFace(Self.organization)], networks: ["whatsapp"], name: "North Sails",
+                        time: "Tue", preview: "Your sail is ready")
                     ChatListRow(
                         faces: group, networks: ["telegram"], name: "Climbing Sundays", time: "Tue",
                         preview: "Sara: Photo", typing: "Sara is typing")
@@ -81,12 +94,9 @@ extension CatalogView {
             },
             Sample("ChatPageHead", route: ("messaging", 3)) {
                 ForEach([false, true], id: \.self) { isTyping in
-                    // As a chat page draws it: the head in the bar, its link under it, 24 pt above the messages.
+                    // As a chat page draws it: the head and its networks' own apps in the bar.
                     SheetRouter {
                         ScrollView {
-                            // Translated text scrolled behind the app link must be fully occluded.
-                            Text("Translated from Thai · Show original").font(.meta)
-                                .offset(y: -Metrics.Spacing.xl)
                             MessageBubble(tone: .theirs, look: isTyping ? whatsapp : .of("telegram")) {
                                 Text("We start at 10")
                             }
@@ -100,10 +110,12 @@ extension CatalogView {
                             ChatPageHead(
                                 faces: isTyping ? [ana] : group,
                                 name: isTyping ? "Lena Moreau" : "Climbing Sundays",
-                                subline: isTyping ? "WhatsApp" : "Telegram · Lena, Sara and 3 more",
-                                networks: isTyping ? ["whatsapp", "imessage"] : ["telegram"],
-                                more: isTyping ? 0 : 3, isTyping: isTyping,
-                                open: isTyping ? Self.whatsApp : Self.telegram))
+                                subline: isTyping ? "WhatsApp" : "Telegram · 7 people", isTyping: isTyping,
+                                opens: isTyping
+                                    ? [
+                                        .init(network: "whatsapp", open: Self.whatsApp),
+                                        .init(network: "imessage", open: Self.chatOpen("Open in Messages", "sms://")),
+                                    ] : [.init(network: "telegram", open: Self.telegram)]))
                     }
                     .frame(height: Metrics.listRow * 3)
                 }
@@ -125,7 +137,7 @@ extension CatalogView {
             },
             Sample("TypingDots", route: ("messaging", 6)) {
                 HStack(alignment: .bottom, spacing: Metrics.Spacing.xs) {
-                    Face(name: ana.name, pictureID: ana.pictureID, size: Metrics.Chat.headFace)
+                    ana.drawn(size: Metrics.Chat.headFace)
                     MessageBubble(tone: .theirs, look: whatsapp) { TypingDots() }
                 }
             },
@@ -167,14 +179,14 @@ extension CatalogView {
             },
             Sample("DeletedLine", route: ("messaging", 11)) {
                 VStack(spacing: Metrics.Spacing.m) {
-                    DeletedLine(text: "Never mind, found it", look: whatsapp, time: "20:41")
-                    DeletedLine(text: "Wrong chat, sorry", isMine: true, look: whatsapp, time: "20:44")
+                    DeletedLine(text: "Never mind, found it", look: whatsapp)
+                    DeletedLine(text: "Wrong chat, sorry", isMine: true, look: whatsapp)
                 }
             },
             Sample("DateSeparator", route: ("messaging", 12)) {
                 VStack(spacing: Metrics.Spacing.s) {
-                    DateSeparator(day: "Today")
-                    DateSeparator(day: "Tue 3 Dec")
+                    DateSeparator(day: "Today", time: "09:12")
+                    DateSeparator(day: "Tue 3 Dec", time: "19:46")
                 }
             },
             Sample("UnreadDivider", route: ("messaging", 13)) { UnreadDivider() },
@@ -201,22 +213,24 @@ extension CatalogView {
                     ReactionBar(quick: only, pick: { _ in }, unreact: {})
                 }
             },
-            Sample("TranslationRow", route: ("messaging", 19)) {
-                TranslationRow(
-                    from: "English", to: "Thai", isOn: .constant(true), going: .constant(["พรุ่งนี้เจอกันสิบโมงนะ"]),
-                    look: whatsapp,
-                    betterWording: {})
-                TranslationRow(
-                    from: "English", to: "Thai", isOn: .constant(true), going: .constant(["เจอกันพรุ่งนี้"]),
-                    backTranslations: ["See you tomorrow"], look: whatsapp, canBetterWord: false, betterWording: {})
-                TranslationRow(
-                    from: "English", to: "Thai", isOn: .constant(true), going: .constant([]), isTranslating: true,
-                    look: whatsapp
-                ) {}
-                TranslationRow(
-                    from: "English", to: "Thai", isOn: .constant(true), going: .constant([]), isUnavailable: true,
-                    failure: "Thai isn’t downloaded on this iPhone. Send goes as you typed it.",
-                    fixes: [("Download Thai", {})], betterWording: {})
+            Sample("TranslationReviewOverlay", route: ("messaging", 19)) {
+                // It says the same; a joke lost; still translating.
+                Self.review(
+                    .init(
+                        words: "See you tomorrow at 10", translated: "พรุ่งนี้เจอกันสิบโมงนะ",
+                        translatedFrom: "See you tomorrow at 10", backTranslation: "See you at ten tomorrow"))
+                Self.review(
+                    .init(
+                        words: "I lost interest 😂", translated: "หมดความสนใจแล้ว 😂",
+                        translatedFrom: "I lost interest 😂", backTranslation: "I stopped being interested 😂",
+                        differs: "Your joke on “interest” doesn’t work in Thai."))
+                Self.review(.init(words: "On my way"))
+            },
+            Sample("TranslateKey", route: ("messaging", 19)) {
+                HStack {
+                    TranslateKey(translation: .init(language: "Thai", isOn: .constant(true)))
+                    TranslateKey(translation: .init(language: "Thai", isOn: .constant(false)))
+                }
             },
             Sample("NotSentBubble", route: ("messaging", 21)) {
                 NotSentBubble(
@@ -248,13 +262,14 @@ extension CatalogView {
             Sample("FieldBar", route: ("messaging", 23)) {
                 FieldBar(kind: .replying(to: "Lena", quote: "Are you coming Sunday?")) {}
                 FieldBar(kind: .editingMessage(original: "See you at 10")) {}
-                FieldBar(kind: .editingDraft(title: "Reply to Sara about dinner")) {}
-                FieldBar(kind: .changingDraft(title: "Reply to Sara about dinner"), isBusy: true) {}
+                FieldBar(kind: .editingDraft(message: 2, of: 3)) {}
+                FieldBar(kind: .changingDraft, quickEdits: ["Shorter", "Warmer"]) {}
+                FieldBar(kind: .changingDraft, isBusy: true) {}
             },
             Sample("ChatListEmpty", route: ("messaging", 16)) {
                 ChatListEmpty(
                     title: "Connect your chats",
-                    message: "Open Settings → Messaging to see your networks.")
+                    message: "Open Settings → Phone → More → Messaging networks to see your networks.")
                 ChatListEmpty(title: "No chats on Instagram yet", message: "Chats from Instagram show here")
             },
             Sample("OpenInAppLink", route: ("messaging", 14)) {
@@ -265,23 +280,23 @@ extension CatalogView {
                 }
             },
             Sample("TextBubble", route: ("messaging", 17)) {
-                // A run of theirs, then his: a quote, a link, "Edited", the ticks; then one hidden in Life, shown.
+                // A run of theirs, then his: a quote, a link, "Edited", how far it went; then one hidden in Life, shown.
                 VStack(spacing: Metrics.Spacing.optical) {
                     TextBubble(
-                        text: "Are we still on for Sunday?", look: whatsapp, isLastOfRun: false, time: "20:58")
+                        text: "Are we still on for Sunday?", look: whatsapp, isLastOfRun: false)
                     TextBubble(
-                        text: "The route is on example.com/routes/north-face", look: whatsapp, time: "20:59",
-                        isEdited: true)
+                        text: "The route is on example.com/routes/north-face", look: whatsapp)
+                    MessageCaption(openVersions: {}, isMine: false)
                 }
                 VStack(spacing: Metrics.Spacing.optical) {
                     TextBubble(
                         text: "Yes, 10 at the gym", look: whatsapp, isMine: true, isLastOfRun: false,
-                        quote: MessageQuote(sender: "Lena Moreau", preview: "Are we still on for Sunday?"),
-                        time: "21:02")
-                    TextBubble(text: "Bring the rope", look: whatsapp, isMine: true, time: "21:02", delivery: .read)
+                        quote: MessageQuote(sender: "Lena Moreau", preview: "Are we still on for Sunday?"))
+                    TextBubble(text: "Bring the rope", look: whatsapp, isMine: true)
+                    MessageCaption(status: MessageCaption.status(.read), isMine: true)
                 }
-                TextBubble(text: "Sent", look: .of("telegram"), isMine: true, time: "21:03", delivery: .sent)
-                TextBubble(text: "Wrong chat", look: whatsapp, time: "21:04").hiddenInLife(isMine: false)
+                TextBubble(text: "Sent", look: .of("telegram"), isMine: true)
+                TextBubble(text: "Wrong chat", look: whatsapp).hiddenInLife(isMine: false)
             },
             Sample("SenderName", route: ("messaging", 18)) {
                 VStack(alignment: .leading, spacing: Metrics.Spacing.optical) {
@@ -293,8 +308,11 @@ extension CatalogView {
             },
             Sample("NewMessagesPill", route: ("messaging", 19)) {
                 HStack(spacing: Metrics.Spacing.m) {
-                    NewMessagesPill(count: 1) {}
-                    NewMessagesPill(count: 3) {}
+                    NewMessagesPill(waiting: .messages(1)) {}
+                    NewMessagesPill(waiting: .messages(3)) {}
+                    NewMessagesPill(waiting: .reaction("❤️")) {}
+                    NewMessagesPill(waiting: .draft) {}
+                    NewMessagesPill(waiting: .nothing) { /* a sample */  }
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, Metrics.Spacing.m)
@@ -309,11 +327,11 @@ extension CatalogView {
                             FocusedMessage(
                                 id: id,
                                 frame: CGRect(x: Metrics.Spacing.l, y: Metrics.Spacing.l, width: 200, height: 40),
-                                isMine: false, time: "Today 21:04",
+                                isMine: false, when: "Today 21:04",
                                 acts: [
-                                    .init(title: "Copy", mark: .copy),
-                                    .init(
-                                        title: PhoneCopy.hideInLife, subtitle: PhoneCopy.onlyInLife, mark: .minus),
+                                    .init(title: PhoneCopy.reply, isTile: true, mark: .reply),
+                                    .init(title: GlanceCopy.copy, isTile: true, mark: .copy),
+                                    .init(title: PhoneCopy.hideInLife, mark: .minus),
                                 ],
                                 bubble: AnyView(
                                     MessageBubble(tone: .theirs, look: whatsapp) { Text("We start at 10") }.font(
@@ -359,21 +377,9 @@ extension CatalogView {
                     faces: [ana], name: "Lena Moreau", subline: "WhatsApp and iMessage",
                     networks: ["whatsapp", "imessage"], showsHidden: false)
             },
-            Sample("ChatSearchRow", route: ("messaging", 22)) {
-                // A chat named like the words, then messages holding them: a 1:1's, his own, a group's.
-                VStack(spacing: Metrics.Spacing.zero) {
-                    ChatSearchRow(faces: [ana], network: "whatsapp", name: "Lena Moreau")
-                    ChatSearchRow(
-                        faces: [ana], network: "whatsapp", name: "Lena Moreau", time: "08:12",
-                        snippet: ChatSnippet.runsOf("…see you at \u{2}dinner\u{3} at 8, I'll bring the keys"))
-                    ChatSearchRow(
-                        faces: [ana], network: "imessage", name: "Lena Moreau", time: "Tue", sender: "You",
-                        snippet: ChatSnippet.runsOf("\u{2}Dinner\u{3} on friday?"))
-                    ChatSearchRow(
-                        faces: group, network: "telegram", name: "Climbing Sundays", time: "3 Dec",
-                        sender: "Sara", snippet: ChatSnippet.runsOf("who's in for \u{2}dinner\u{3} after the climb")
-                    )
-                }
+            Sample("ForwardRow", route: ("messaging", 22)) {
+                ForwardRow(faces: [ana], network: "whatsapp", name: "Lena Moreau")
+                ForwardRow(faces: group, network: "telegram", name: "Climbing Sundays")
             },
             Sample("ChatOpenLink", route: ("messaging", 15)) {
                 VStack(alignment: .leading, spacing: Metrics.Spacing.xl) {
@@ -411,17 +417,16 @@ extension CatalogView {
                     CountBadge(count: 120, color: Palette.unread)
                 }
             },
-            Sample("DeliveryTicks", route: ("messaging", 28)) {
-                HStack(spacing: Metrics.Spacing.l) {
-                    DeliveryTicks(delivery: .sent)
-                    DeliveryTicks(delivery: .delivered)
-                    DeliveryTicks(delivery: .read)
+            Sample("MessageCaption", route: ("messaging", 28)) {
+                VStack(spacing: Metrics.Spacing.s) {
+                    MessageCaption(status: UICopy.sending, isMine: true)
+                    MessageCaption(status: MessageCaption.status(.delivered), openVersions: {}, isMine: true)
+                    MessageCaption(openVersions: {}, isMine: false)
                 }
             },
-            Sample("DraftBubbleRows", route: ("messaging", 29)) {
-                // A hand edit of a two-message draft, then the same while another answer runs.
-                DraftBubbleRows(rows: .constant(["Got it", "I'll sign tonight"]))
-                DraftBubbleRows(rows: .constant(["Got it", "I'll sign tonight"]), isBusy: true)
+            Sample("GivenBackRows", route: ("messaging", 29)) {
+                // Two messages of his that did not go, back over the field.
+                GivenBackRows(rows: .constant(["Got it", "I'll sign tonight"]))
             },
             Sample("ReadAlongWords", route: ("messaging", 30)) {
                 // Timed words, not playing (dim); then words with no timings, current (whole and lit).
@@ -508,9 +513,11 @@ extension CatalogView {
 private struct PlatformFilterBarSample: View {
     // periphery:ignore - read through `$`, which Periphery misses on `@State`
     @State private var selection: Set<String> = []
+    @State private var rows = MessagingRows.person
 
     var body: some View {
         PlatformFilterBar(
-            networks: [("whatsapp", 4), ("imessage", 0), ("telegram", 12), ("instagram", 1)], selection: $selection)
+            networks: [("whatsapp", 4), ("imessage", 0), ("telegram", 12), ("instagram", 1)], selection: $selection,
+            rows: ChatRowsToggle(rows: rows) { rows = $0 })
     }
 }

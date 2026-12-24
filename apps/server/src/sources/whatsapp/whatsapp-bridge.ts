@@ -1,10 +1,15 @@
 import type { Database } from "bun:sqlite";
 import { join } from "node:path";
 
-import { readJson, isThere } from "../../core/files";
+import { readJson, isThere, writeJson } from "../../core/files";
 import { digitsOf } from "../../core/phone-digits";
 import type { StoreShape } from "../../core/sqlite";
-import { ARCHIVE, archiveCheckpointPath } from "../archive/archived";
+import type { ArrivalRule } from "../archive/archived";
+import {
+  ARCHIVE,
+  archiveCheckpointPath,
+  incomingArchived,
+} from "../archive/archived";
 import {
   BRIDGES,
   ghostOf,
@@ -76,8 +81,67 @@ export function whatsappLogin(db: Database) {
 export const whatsappIssuePath = (dir: string) =>
   archiveCheckpointPath("whatsapp-bridge-issue", dir);
 
+/** Whether the bridge writes the WhatsApp archive: its checkpoint exists, so nothing else live may. */
+export const isWhatsappBridgeWriting = (dir = ARCHIVE) =>
+  isThere(archiveCheckpointPath("whatsapp-bridge", dir));
+
 export const readWhatsappCaptureIssue = (dir = ARCHIVE) =>
   readJson<{ reason: string }>(whatsappIssuePath(dir))?.reason;
+
+/** The one-time re-read of what an earlier copier left out: its range of events, and of the rows it added (`from`, `to`], `to` once done. */
+interface DetailsRefill {
+  after: number;
+  from: number;
+  through: number;
+  to?: number;
+}
+export function whatsappDetailsRefill(archive: string) {
+  const path = archiveCheckpointPath("whatsapp-bridge-details", archive);
+  return {
+    read: () => readJson<DetailsRefill>(path),
+    write: (refill: DetailsRefill) => writeJson(path, refill),
+  };
+}
+
+/** Once the bridge writes the archive, an arrival is a row past its baseline, written since the cutover (or the link), no system row and none the re-read restored: that is history. */
+const readWhatsappArrivalRule = (archive: string): ArrivalRule | undefined => {
+  const path = archiveCheckpointPath("whatsapp-bridge", archive);
+  if (!isThere(path)) {
+    return undefined;
+  }
+  const checkpoint = readJson<{
+    baseline: number;
+    cutover?: number;
+    linkedAt: number;
+  }>(path);
+  const refill = whatsappDetailsRefill(archive).read();
+  return {
+    sql: "and m.rowid > ? and m.at >= ? and m.type not in (6,14,59) and not (m.rowid > ? and m.rowid <= ?)",
+    values: [
+      checkpoint?.baseline ?? 0,
+      new Date(
+        checkpoint?.cutover ?? checkpoint?.linkedAt ?? Number.NaN
+      ).toISOString(),
+      refill?.from ?? 0,
+      refill ? (refill.to ?? Number.MAX_SAFE_INTEGER) : 0,
+    ],
+  };
+};
+
+/** WhatsApp's `incoming`: the archive's first-written messages, under its own arrival rule. */
+export const incomingWhatsapp = (
+  from?: number,
+  archive?: string,
+  limit?: number
+) =>
+  incomingArchived(
+    "whatsapp",
+    "id",
+    from,
+    archive,
+    limit,
+    readWhatsappArrivalRule
+  );
 
 export function matchesWhatsappArchive(login: string, bridges: string) {
   const dir = join(bridges, "..", "archive");
@@ -164,19 +228,20 @@ export const whatsappRoomOf = (chat: string, bridges = BRIDGES) =>
 /**
  * The Matrix event of a message id of Life's, `whatsapp:<chat>/<stanza>`: the bridge's one message in that chat's portal
  * whose own id ends `:<stanza>` (it is `<chat>:<sender>:<stanza>`, mautrix-whatsapp's `waid`). None for a `pk:` id (a
- * message with no stanza id), another chat's, or a stanza the bridge holds not once.
+ * message with no stanza id), another chat's, or a stanza the bridge holds not once. The id may name the chat by its phone
+ * or its `@lid`: one chat's messages hold both, since WhatsApp moves chats to `@lid`.
  */
 export function whatsappEventOf(chat: string, id: string, bridges = BRIDGES) {
-  const prefix = `whatsapp:${chat}/`;
-  const stanza = id.startsWith(prefix) ? id.slice(prefix.length) : "";
-  if (!stanza || stanza.includes(":")) {
+  const [, named, stanza] = /^whatsapp:([^/]+)\/([^:]+)$/.exec(id) ?? [];
+  if (named === undefined || stanza === undefined) {
     return undefined;
   }
   return withBridgeDb(
     "whatsapp",
     (db) => {
       const portal = portalOf(db, chat, bridges);
-      if (!portal) return undefined;
+      if (!portal || !whatsappAliases(db, chat).includes(named))
+        return undefined;
       const rows = db
         .query<{ mxid: string; id: string }, [string, string, number, string]>(
           "select mxid,id from message where room_id = ? and room_receiver=? and mxid like '$%' and substr(id, -?) = ? and id not like 'fake:%' limit 2"
@@ -194,7 +259,11 @@ export function whatsappEventOf(chat: string, id: string, bridges = BRIDGES) {
   );
 }
 
-/** Life's id for a message the bridge sent as Matrix event `event`, by its scoped stanza; the event when the bridge doesn't say. */
+/**
+ * Life's id for a message the bridge sent as Matrix event `event`, by its scoped stanza; the event when the bridge doesn't
+ * say. It names the chat as the bridge does, never as the draft did: the archive files the message under that id
+ * (`copyWhatsappBridge`), and a page finds the card that sent it by it (`sentByCard`).
+ */
 export const whatsappIdOf = (chat: string, event: string, bridges = BRIDGES) =>
   withBridgeDb(
     "whatsapp",
@@ -210,7 +279,7 @@ export const whatsappIdOf = (chat: string, event: string, bridges = BRIDGES) =>
         rows.length === 1 &&
         rows[0] &&
         sendStanza(db, chat, rows[0].id, portal.login);
-      return stanza ? `whatsapp:${chat}/${stanza}` : undefined;
+      return stanza ? `whatsapp:${portal.id}/${stanza}` : undefined;
     },
     WHATSAPP_BRIDGE_MESSAGE_SHAPE,
     bridges

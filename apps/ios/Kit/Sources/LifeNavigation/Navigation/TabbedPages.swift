@@ -16,6 +16,9 @@ public protocol TabbedPage {
     var askID: UUID? { get }
     /// A page that takes the whole height (a chat page, its composer at the bottom): the tabs hide while it is on top.
     var hidesTabs: Bool { get }
+    /// A page only on its way to another (a draft-ready tap still reading): going anywhere else closes it, whichever
+    /// tab holds it, so it never lands under him later.
+    var isLanding: Bool { get }
     var modalNavigation: ModalNavigation? { get }
 }
 
@@ -23,11 +26,12 @@ public enum ModalNavigation: Sendable { case settings, forward }
 
 extension TabbedPage {
     public var modalNavigation: ModalNavigation? { nil }
+    public var isLanding: Bool { false }
 }
 
 /// Which tabs the app shows: the system's (where its tabs are not a bar at the bottom: its side bar on the Duo unfolded
 /// and in regular width, or the Duo's side rail),
-/// Life's compact tabs (a compact-width iPhone: small glass icons under the field), or none (there, while he types or
+/// Life's compact tabs (a compact-width iPhone: bare icons under the field), or none (there, while he types or
 /// on a page that hides them).
 public enum TabsShown: Equatable, Sendable {
     case system, compact, none
@@ -75,30 +79,18 @@ public final class TabbedPages<Page: TabbedPage> {
         set { setPath(of: .life, to: newValue) }
     }
 
-    /// Inbox's `NavigationStack` path (`InboxTab`).
-    public var inboxPath: [Shown] {
-        get { pages(in: .inbox) }
-        set { setPath(of: .inbox, to: newValue) }
-    }
-
     /// Messaging's `NavigationStack` path.
     public var messagingPath: [Shown] {
         get { pages(in: .messaging) }
         set { setPath(of: .messaging, to: newValue) }
     }
 
-    /// The path whose pushed Ask/Matter/Profile pages `AskField` speaks to: Inbox's when on Inbox, else Life's.
-    private var askFieldPath: [Shown] { selectedTab == .inbox ? inboxPath : lifePath }
+    /// The Ask/Matter/Profile pages `AskField` speaks to: Life's. They change only on an actual push or dismiss, never
+    /// on a tab switch, so a draft edit stays intact until its page closes.
+    public var fieldPages: [Shown] { lifePath.filter(\.what.isFieldPage) }
 
-    /// The Ask/Matter/Profile pages `AskField` speaks to on the active Life or Inbox tab.
-    public var fieldPages: [Shown] { askFieldPath.filter(\.what.isFieldPage) }
-
-    /// Every mounted Ask/Matter/Profile page across both Life and Inbox stacks: changes only on actual push/dismiss,
-    /// never on a tab switch, so inactive-tab draft edits stay intact until their page actually closes.
-    public var allFieldPages: [Shown] { (lifePath + inboxPath).filter(\.what.isFieldPage) }
-
-    /// The active Life or Inbox tab's Ask pages' ids (oldest -> newest).
-    public var askPages: [UUID] { askFieldPath.compactMap(\.what.askID) }
+    /// Life's Ask pages' ids (oldest -> newest).
+    public var askPages: [UUID] { lifePath.compactMap(\.what.askID) }
 
     /// The top Ask, Matter, or Profile page the field speaks to.
     public var topField: Page? { fieldPages.last?.what }
@@ -107,6 +99,13 @@ public final class TabbedPages<Page: TabbedPage> {
     /// and no modal is shown.
     public func isTopLayer(_ page: UUID?, in tab: AppTab) -> Bool {
         selectedTab == tab && modals.isEmpty && pages(in: tab).last?.id == page
+    }
+
+    /// Whether nothing covers the Settings page `path`, for a page that is itself the top layer (`isTopLayer`): no modal,
+    /// or only the Settings sheet showing it.
+    public func isUncovered(_ path: SettingsPath) -> Bool {
+        guard let top = modals.last else { return true }
+        return top.what.modalNavigation == .settings && settingsPath.last == path
     }
 
     /// Which tabs show: where the system's bar would sit at the bottom (no tab side bar, no side rail) Life's own, hidden
@@ -130,9 +129,18 @@ public final class TabbedPages<Page: TabbedPage> {
     /// so it is no launch tab's target.
     public func replace(with what: Page) {
         let tab = what.isPushed ? what.tab ?? .life : .life
-        close(shown.filter { !$0.what.isPushed || $0.tab == tab })
+        closeForReplacement(in: tab)
         if what.isPushed { selectedTab = tab; linkedTab = tab }
         open(what)
+    }
+
+    /// The page `id` becomes `what` where it stands, on its tab: a landing's page taking its place. Nothing once that
+    /// page has gone, so a late answer changes nothing.
+    public func swap(_ id: UUID?, for what: Page) {
+        guard let i = shown.firstIndex(where: { $0.id == id }) else { return }
+        let old = shown[i]
+        shown[i] = Shown(what: what, tab: old.tab, zoomFrom: nil, closed: old.closed)
+        drop(old.id)
     }
 
     /// Pops the selected tab's pages.
@@ -140,9 +148,13 @@ public final class TabbedPages<Page: TabbedPage> {
 
     /// Back to `tab`: closes every modal and `tab`'s pages, then selects it.
     public func closeAll(in tab: AppTab) {
-        close(shown.filter { !$0.what.isPushed || $0.tab == tab })
+        closeForReplacement(in: tab)
         selectedTab = tab
         linkedTab = tab
+    }
+
+    private func closeForReplacement(in tab: AppTab) {
+        close(shown.filter { !$0.what.isPushed || $0.tab == tab || $0.what.isLanding })
     }
 
     /// Closes everything, on both tabs, and selects Life: another pairing, nothing of the last one stays open.
@@ -202,5 +214,11 @@ public enum KeyboardNotice {
     public static func isOnScreen(end: CGRect, screen: CGRect?) -> Bool {
         guard let screen else { return end.height > 0 }
         return end.height > 0 && end.minY < screen.maxY
+    }
+
+    /// Whether it is a software keyboard with its keys showing, not the thin bar a hardware one leaves at the bottom.
+    public static func hasKeys(end: CGRect, screen: CGRect?) -> Bool {
+        let shown: CGFloat = screen.map { $0.maxY - end.minY } ?? end.height
+        return isOnScreen(end: end, screen: screen) && min(shown, end.height) > 120
     }
 }

@@ -1,7 +1,10 @@
+import { existsSync } from "node:fs";
+
 import { z } from "zod";
 
 import type { FilePart } from "../../core/chat-file-token";
 import { byInstant } from "../../core/clock";
+import { notDone } from "../../core/refused";
 import { readMessagingSignals } from "../../core/settings";
 import type { SourceName } from "../../core/source-name";
 import {
@@ -10,13 +13,16 @@ import {
   replyShownOf,
 } from "../../memory/corrections/chat-deletions";
 import { messageRefOf } from "../../memory/corrections/deletions";
-import { chatRefOf } from "../../memory/refs/refs";
+import { chatRefOf, parseRef } from "../../memory/refs/refs";
 import { decode, encode } from "../../memory/store/page-cursor";
-import { enabledSources } from "../../memory/units/sources";
+import { filesReadSince } from "../../memory/units/gather";
+import { enabledSources, idPartsOfSource } from "../../memory/units/sources";
 import type { SourceEvent } from "../../records/source";
 import { writtenContactKeyOf } from "../../sources/contacts/contacts";
-import type { Descriptor, MessagingReads } from "../../sources/shared/contract";
-import type { ChatMessage } from "../../wire/chat-message";
+import type { MessagingReads } from "../../sources/shared/chat-contract";
+import type { Descriptor } from "../../sources/shared/contract";
+import { voiceServerMissing } from "../../voice-server/voice-server-call";
+import type { ChatMessage, MessageTranslation } from "../../wire/chat-message";
 import { ChatCursor, voiceNoteOf } from "../../wire/chat-message";
 import type { ChatEntry, ChatFoldNow } from "./chat-fold";
 import {
@@ -25,10 +31,15 @@ import {
   chatRowNameOf,
   marksInLifeOf,
   marksOf,
+  partyKindOf,
   personOfChat,
+  previewOf,
 } from "./chat-list";
 import { chatOf, foldedMarksOf, isPast, readIdOf } from "./chat-marks";
 import { pageDraftsOf } from "./chat-page-drafts";
+import type { MediaFacts } from "./media-facts";
+import { readMediaFacts } from "./media-facts";
+import { pageTranslator } from "./message-translations";
 
 // A chat page (glossary, `read_messaging_chat_page`): one chat's history, or one person's 1:1 chats merged (a merged chat), newest
 // first, paged by `(at, id)` keysets. A 1:1 chat's Phone & FaceTime calls (a source's `callsWith`, never its name) merge
@@ -43,7 +54,7 @@ const EPOCH = new Date(0);
 /** A source whose calls merge into 1:1 chat pages (glossary "calls with"). */
 export type CallSource = Pick<Descriptor, "callsWith" | "name">;
 
-/** What `read_messaging_chat_page` asks: exactly one of `chat` or `person`, at most one of `before`, `after` or `around`. */
+/** What `read_messaging_chat_page` asks: one of `chat` or `person` (neither with `around` alone), at most one of `before`, `after` or `around`. */
 export interface ChatPageRequest {
   after?: string | null;
   around?: string | null;
@@ -278,19 +289,41 @@ function reactionsOf(m: ChatMessage, nameOf: (handle: string) => string) {
 
 /**
  * The files `shown` keeps of `stored` (the message as read), as a page names them: each by its part (sealed into a chat
- * file token by the connector), no Mac path. A part numbers the stored files, as each source's `fileOf` does, so a
- * sibling file he deleted never shifts it.
+ * file token by the connector), no Mac path, a photo's and video's size read off the file. A part numbers the stored
+ * files, as each source's `fileOf` does, so a sibling file he deleted never shifts it. Only a document has a name to
+ * show: a photo's, video's or voice note's is its network's, never sent.
  */
-const filesOf = (stored: ChatMessage, shown: ChatMessage) => {
+const filesOf = (
+  stored: ChatMessage,
+  shown: ChatMessage,
+  facts: FactsOfFiles
+) => {
   const others = stored.files
     .filter((f) => f.kind !== "sticker")
     .map((f) => f.ref);
-  return shown.files.map(({ path: _, ref, ...f }) => {
+  return shown.files.map(({ name, path: _, ref, ...f }) => {
     const part: FilePart =
       f.kind === "sticker" ? "sticker" : { file: others.indexOf(ref) };
-    return { ...f, part };
+    const { height, width } = facts.get(ref) ?? {};
+    return {
+      ...(height !== undefined && width !== undefined ? { height, width } : {}),
+      ...f,
+      ...(name !== undefined && f.kind === "file" ? { name } : {}),
+      part,
+    };
   });
 };
+
+/** What each media file of a page says of itself (`readMediaFacts`), by its ref. */
+type FactsOfFiles = ReadonlyMap<string, MediaFacts>;
+const readFactsOf = async (taken: Read[]): Promise<FactsOfFiles> =>
+  new Map(
+    await Promise.all(
+      taken
+        .flatMap(({ m }) => m.files)
+        .map(async (f) => [f.ref, await readMediaFacts(f)] as const)
+    )
+  );
 
 /** The page's view of one member chat. */
 interface Member {
@@ -340,9 +373,21 @@ function replyOf(
   return {
     id,
     kind: parent?.kind ?? null,
-    preview: quote.preview,
-    senderName: parent?.fromMe ? "You" : (parent?.senderName ?? null),
+    // Never the sentence a bridge wrote in a message's place.
+    preview:
+      parent?.unavailable && quote.preview !== null
+        ? previewOf(parent)
+        : quote.preview,
+    senderName: parent ? quotedNameOf(fold, parent, source) : null,
   };
+}
+
+/** Who a quote is from: as Life knows them, else as they call themselves there; never a bare handle. */
+function quotedNameOf(fold: ChatFoldNow, m: ChatMessage, source: SourceName) {
+  const name = m.fromMe ? "You" : senderOf(fold, m, source)?.name;
+  return name === undefined || (name === m.sender && !m.senderName)
+    ? null
+    : name;
 }
 
 /** Who wrote a message, as Life knows them: none for his own. */
@@ -354,21 +399,49 @@ function senderOf(fold: ChatFoldNow, m: ChatMessage, source: SourceName) {
   const party = ref ? fold.people.partyOf(ref) : undefined;
   return {
     name: party?.name ?? m.senderName ?? m.sender,
+    ...(party ? { partyKind: party.kind } : {}),
     picture: party?.picture ?? null,
     ref,
   };
 }
 
 /**
- * A voice message's note as its page shows it: its transcript (what Life heard, `memory/files.jsonl`), `pending` until
- * heard, `unavailable` when the note is not on this Mac; no transcript once he cut the message (`isCut`'s rule); none
- * for any other message. Its word times come on play
- * (`read_voice_note_transcript`). Its duration was kept when heard; older notes have none.
+ * How far a voice note's words are, from its line in `memory/files.jsonl` (`entry`): `ready`; heard with nothing said
+ * (`no_speech`, its length kept) or not hearable, for good (`failed`: no audio in it, or past the voice server's 10
+ * minutes); its file not on this Mac (`unavailable`); still to come (`pending`, asked again until heard); or never on its
+ * own (`not_transcribed`: older than the days Life reads files of, or no voice server set up).
+ */
+function voiceStateOf(
+  at: string,
+  note: { path?: string; present: boolean },
+  entry: { durationMs?: number; text?: string } | undefined
+) {
+  if ((entry?.text ?? "") !== "") {
+    return "ready" as const;
+  }
+  if (entry) {
+    return entry.durationMs === undefined
+      ? ("failed" as const)
+      : ("no_speech" as const);
+  }
+  if (!(note.present && existsSync(note.path ?? ""))) {
+    return "unavailable" as const;
+  }
+  return Date.parse(at) >= filesReadSince().getTime() && !voiceServerMissing()
+    ? ("pending" as const)
+    : ("not_transcribed" as const);
+}
+
+/**
+ * A voice message's note as its page shows it: its transcript (what Life heard, `memory/files.jsonl`) and how far it is
+ * (`voiceStateOf`); no transcript once he cut the message (`isCut`'s rule); none for any other message. Its word times
+ * come on play (`read_voice_note_transcript`). Its length is the one kept when heard, else read off the file.
  */
 function voiceOf(
   shown: ChatMessage,
   isCut: boolean,
-  texts: ReadonlyMap<string, { durationMs?: number; text?: string }>
+  texts: ReadonlyMap<string, { durationMs?: number; text?: string }>,
+  facts: FactsOfFiles
 ) {
   const note = voiceNoteOf(shown);
   if (!note) {
@@ -378,31 +451,66 @@ function voiceOf(
     return { durationMs: null, state: "ready" as const, transcript: null };
   }
   const entry = texts.get(note.ref);
-  const transcript = entry?.text ?? null;
-  let state: "pending" | "ready" | "unavailable" = "pending";
-  if (transcript) {
-    state = "ready";
-  } else if (!note.present) {
-    state = "unavailable";
-  }
-  return { durationMs: entry?.durationMs ?? null, state, transcript };
+  return {
+    durationMs: entry?.durationMs ?? facts.get(note.ref)?.durationMs ?? null,
+    state: voiceStateOf(shown.at, note, entry),
+    transcript: entry?.text ?? null,
+  };
+}
+
+/**
+ * How far each of his messages got: the source's own word, else by its chat's newest read and newest delivered message
+ * (`through`), so a merged page's networks each keep their ticks and a page around an old message has them too.
+ */
+function deliveryReader(taken: Read[], members: Member[]) {
+  const bounds = new Map(
+    members.map((x) => {
+      const at = (id: string | null | undefined) =>
+        typeof id === "string"
+          ? (taken.find((r) => r.stream.key === x.ref && r.m.id === id)?.m ??
+            x.m.page(x.key, { around: id }, 1).find((m) => m.id === id))
+          : undefined;
+      const through = x.entry?.through;
+      return [
+        x.ref,
+        { delivered: at(through?.delivered), theirs: at(through?.theirs) },
+      ];
+    })
+  );
+  return ({ m, stream }: Read): ChatMessage["delivery"] => {
+    const bound = bounds.get(stream.key);
+    if (m.delivery || !m.fromMe || !bound) {
+      return m.delivery;
+    }
+    const isBy = (b: ChatMessage | undefined) =>
+      b !== undefined && !isPast(m, b);
+    if (isBy(bound.theirs)) {
+      return "read";
+    }
+    return isBy(bound.delivered) ? "delivered" : null;
+  };
 }
 
 /**
  * Each message as its page shows it (newest first): deletions applied, quotes, reactions, senders, his hidden ones, a
- * voice note's transcript, and the card that sent one of his (`sentByCard`).
+ * voice note's transcript, the translation of one he can't read, and the card that sent one of his (`sentByCard`).
  */
 function shownOf(
   fold: ChatFoldNow,
   taken: Read[],
-  pageChat: string,
-  texts: ReadonlyMap<string, { durationMs?: number; text?: string }>
+  members: Member[],
+  texts: ReadonlyMap<string, { durationMs?: number; text?: string }>,
+  facts: FactsOfFiles,
+  translations: ReadonlyMap<string, MessageTranslation>
 ) {
+  const pageChat = members[0]?.ref ?? "";
+  const deliveryOf = deliveryReader(taken, members);
   const nameOf = (source: SourceName) => (handle: string) => {
     const person = fold.people.resolve(handle, source);
     return person ? fold.people.partyOf(person).name : handle;
   };
-  return taken.flatMap(({ m, stream }) => {
+  return taken.flatMap((read) => {
+    const { m, stream } = read;
     const [shown] = chatMessagesShownOf(stream.source, [m], fold.deletions);
     if (!shown) {
       return [];
@@ -410,15 +518,16 @@ function shownOf(
     const isCall = stream.key.startsWith("calls:");
     const chat = isCall ? pageChat : stream.key;
     const parentId = isCall ? null : shown.replyTo;
+    const translation = translations.get(messageRefOf(stream.source, shown.id));
     return [
       {
         at: shown.at,
         call: shown.call,
         chat,
         deleted: shown.deleted,
-        delivery: shown.delivery,
+        delivery: deliveryOf(read),
         edited: shown.edited,
-        files: filesOf(m, shown),
+        files: filesOf(m, shown, facts),
         fromMe: shown.fromMe,
         hidden: (fold.marks[chat]?.hidden ?? []).includes(shown.id),
         id: messageRefOf(stream.source, shown.id),
@@ -434,17 +543,20 @@ function shownOf(
           : null,
         sticker: shown.sticker,
         text: shown.text,
+        ...(translation ? { translation } : {}),
+        unavailable: shown.unavailable ?? null,
         voice: voiceOf(
           shown,
           isChatMessageCut(stream.source, shown.id, fold.deletions),
-          texts
+          texts,
+          facts
         ),
       },
     ];
   });
 }
 
-/** A member chat as a merged page's header names it (each with its own read point, `mine`). */
+/** A member chat as a merged page's header names it (each with its own read point, `mine`, and open link). */
 const mergedOf = (member: Member) => {
   const e = member.entry;
   const last = e?.summary.last;
@@ -460,6 +572,7 @@ const mergedOf = (member: Member) => {
         }
       : null,
     mine: e?.mine ? messageRefOf(member.source.name, e.mine.id) : null,
+    open: openOf(member),
     ref: member.ref,
     signals: readMessagingSignals(member.source.name),
     takes: member.source.send?.takes(member.key) ?? null,
@@ -554,6 +667,7 @@ function headerOf(
       name: party.name,
       networkReach,
       open: openOf(head),
+      partyKind: party.kind,
       person: request.person,
       personNotify: personNotifyOf(fold, request.person),
       picture: party.picture ?? null,
@@ -572,6 +686,7 @@ function headerOf(
     name: e ? chatRowNameOf(e, fold.people) : (head?.key ?? ""),
     networkReach,
     open: openOf(head),
+    ...(e ? partyKindOf(e, fold.people) : {}),
     personNotify: personNotifyOf(fold, e && personOfChat(e, fold.people)),
     picture: e ? chatPictureOf(e, fold) : null,
     ref: head?.ref ?? null,
@@ -644,20 +759,48 @@ const membersOf = (fold: ChatFoldNow, request: ChatPageRequest) =>
         .map((e) => memberOf(fold, e.ref));
 
 /**
+ * The chat holding the message a ref names, for a page asked by `around` alone (a tapped `msg:` link): its source's read
+ * id, or its own lookup where the id carries no chat (iMessage). Refused for a chat Messaging lists no more.
+ */
+function chatAround(fold: ChatFoldNow, around: string) {
+  const ref = parseRef(around);
+  if ("error" in ref || ref.kind !== "message") {
+    throw notDone(`"${around}" is no message.`);
+  }
+  const { message, source } = ref;
+  const chat =
+    idPartsOfSource(source, message)?.chat ??
+    fold.messagingOf(source)?.chatOfMessage?.(message);
+  const member =
+    chat === undefined ? undefined : memberOf(fold, chatRefOf(source, chat));
+  if (!member?.entry) {
+    throw notDone(`no chat Messaging lists holds "${around}".`);
+  }
+  return member.ref;
+}
+
+/**
  * A chat page (`read_messaging_chat_page`), over the fold `readFold` keeps and each source in `callSources` with calls: one chat
- * (`chat`) or one person's 1:1 chats merged (`person`), before, after or around a message, at most 60.
+ * (`chat`) or one person's 1:1 chats merged (`person`), before, after or around a message, at most 60. `around` alone
+ * reads the chat holding that message. `isHisPhone`: his own app reads it, so the translations it lacks are asked for (`pageTranslator`).
  */
 export function chatPageReader(
   readFold: () => Promise<ChatFoldNow>,
   callSources: () => CallSource[] = () =>
-    enabledSources().filter((d) => d.callsWith)
+    enabledSources().filter((d) => d.callsWith),
+  readTranslations = pageTranslator()
 ) {
-  return async (request: ChatPageRequest) => {
-    if (Boolean(request.chat) === Boolean(request.person)) {
+  return async (asked: ChatPageRequest, isHisPhone = false) => {
+    const named = [asked.chat, asked.person].filter(Boolean).length;
+    const isByMessage = named === 0 && Boolean(asked.around);
+    if (!isByMessage && named !== 1) {
       throw new Error("Not done: name exactly one of chat or person.");
     }
-    const limit = Math.min(request.limit ?? 50, LIMIT_MAX);
+    const limit = Math.min(asked.limit ?? 50, LIMIT_MAX);
     const fold = await readFold();
+    const request = isByMessage
+      ? { ...asked, chat: chatAround(fold, asked.around ?? "") }
+      : asked;
     const members = membersOf(fold, request);
     const pageChat = members[0]?.ref ?? "";
     const keys = [
@@ -675,7 +818,7 @@ export function chatPageReader(
     let direction: "before" | "after" | "around" = "before";
     if (request.around) {
       direction = "around";
-    } else if (request.after) {
+    } else if ((request.after ?? "") !== "") {
       direction = "after";
     }
     const page =
@@ -694,7 +837,25 @@ export function chatPageReader(
       chat: headerOf(fold, request, members),
       drafts: await pageDraftsOf(fold, members),
       ...ends,
-      messages: shownOf(fold, page.taken, pageChat, fold.fileTexts()),
+      messages: shownOf(
+        fold,
+        page.taken,
+        members,
+        fold.fileTexts(),
+        await readFactsOf(page.taken),
+        await readTranslations(
+          fold,
+          members.map((x) => ({
+            chat: x.ref,
+            key: x.key,
+            messages: page.taken
+              .filter((r) => r.stream.key === x.ref)
+              .map((r) => r.m),
+            source: x.source.name,
+          })),
+          isHisPhone
+        )
+      ),
       readThrough: readThroughOf(single ? members[0] : undefined),
     };
   };

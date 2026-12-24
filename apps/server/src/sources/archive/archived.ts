@@ -2,7 +2,6 @@ import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-import { isThere, readJson } from "../../core/files";
 import { digest } from "../../core/hash";
 import { LIFE_STATE_DIR } from "../../core/paths";
 import { MACHINE_DIR } from "../../core/platform";
@@ -140,7 +139,7 @@ export const isPhoneNumber = (name: string): boolean =>
   PHONE.test(name.replace(PHONE_MARKS, ""));
 
 /**
- * A bare phone number grouped to read ("+66878021106" gives "+66 87 802 1106"); any other name as it is.
+ * A bare phone number grouped to read ("+66800000000" gives "+66 80 000 0000"); any other name as it is.
  * ponytail: country code by ITU length and the rest as (n-7) 3 4, not each country's own grouping; a phone library
  * when a number reads wrong.
  */
@@ -414,17 +413,25 @@ export function readArchivedMessageAt(
   }
 }
 
+/** Which of an archive's rows are arrivals, for a source whose rule is narrower: a condition on `m` and its values. */
+export interface ArrivalRule {
+  sql: string;
+  values: (number | string)[];
+}
+
 /**
  * The messages `<archive>/<source>.sqlite` first wrote from row `from` on (`incoming`): the first row of each message,
  * `key` naming its version's column (an edit or a delete is a later row of the same key), ids as `readArchived` makes them.
- * An export row is no arrival: old messages an import wrote are left out.
+ * An export row is no arrival: old messages an import wrote are left out. `readRule` is the source's own rule, read in
+ * the same transaction.
  */
 export function incomingArchived(
   source: SourceEvent["source"],
   key: "eventId" | "id",
   from: number | undefined,
   archive = ARCHIVE,
-  limit = INCOMING_LIMIT
+  limit = INCOMING_LIMIT,
+  readRule?: (archive: string) => ArrivalRule | undefined
 ): { end: number; rows: NewRow[] } {
   const db = openReadOnly(archiveDb(source, archive));
   try {
@@ -434,18 +441,7 @@ export function incomingArchived(
           "select coalesce(max(rowid), 0) + 1 as end from messages"
         )
         .get()?.end as number;
-      const path = archiveCheckpointPath("whatsapp-bridge", archive);
-      const bridge = source === "whatsapp" && isThere(path);
-      const checkpoint = bridge
-        ? readJson<{ cutover?: number; linkedAt: number; baseline: number }>(
-            path
-          )
-        : undefined;
-      const since = bridge
-        ? new Date(
-            checkpoint?.cutover ?? checkpoint?.linkedAt ?? Number.NaN
-          ).toISOString()
-        : "";
+      const rule = readRule?.(archive);
       const rows = db
         .query<
           { at: string; chat: string; id: number | string; row: number },
@@ -453,17 +449,12 @@ export function incomingArchived(
         >(
           `select m.rowid as row, m.chat, m.id, m.at from messages m
             where m.rowid >= ? and m.rowid < ? and not (${key === "eventId" ? EXPORT_ROW : EXPORT_ROW_ID})
-              ${bridge ? "and m.rowid > ? and m.at >= ? and m.type not in (6,14,59)" : ""}
+              ${rule?.sql ?? ""}
               and m.rowid = (select min(x.rowid) from messages x
               where x.chat is m.chat and x.${key} = m.${key})
             order by m.rowid limit ?`
         )
-        .all(
-          from ?? null,
-          end,
-          ...(bridge ? [checkpoint?.baseline ?? 0, since] : []),
-          limit
-        )
+        .all(from ?? null, end, ...(rule?.values ?? []), limit)
         .map((r) => ({
           at: r.at,
           id: archivedMessageId(source, r.chat, r.id),
@@ -484,6 +475,16 @@ export const openArchiveReadOnly = (name: string, dir = ARCHIVE) =>
 export const EXPORT_ROW = "m.eventId like 'export:%'";
 /** The same in an archive of its own shape, whose messages key on `id` (WhatsApp's, where an export's chat is one id). */
 export const EXPORT_ROW_ID = "m.id like 'export:%'";
+
+/**
+ * A message version's own words (`text`) as SQL, from a Matrix-shaped archive: empty when they are only the name of one
+ * of its files (`files`, the JSON its bridge's event gave). A Matrix file sent with no caption carries its name as its
+ * text; a caption beside a name differs from it. Applied at read: the archive keeps the event's text. The files are as
+ * `JSON.stringify` wrote them, so the name's own field is looked for as written, with no subquery per row: a quote
+ * inside a value is escaped there, so nothing else can match.
+ */
+export const wordsSqlOf = (text: string, files: string): string =>
+  `case when instr(${files}, '"fileName":' || json_quote(${text})) > 0 then '' else ${text} end`;
 
 /**
  * From a Matrix-shaped archive (alias `m`): of each message's versions, the one `read` shows, the latest with a text or
@@ -525,7 +526,7 @@ export const latestVersionsOf = (chatFilter?: string): string => {
     from touched t cross join messages m on m.chat = t.chat and m.eventId = t.eventId
     where (m.text <> '' or not m.deleted)
   )
-  select m.id, m.chat, m.chatName, m.sender, m.fromMe, m.at, m.type, m.text, lf.files,
+  select m.id, m.chat, m.chatName, m.sender, m.fromMe, m.at, m.type, ${wordsSqlOf("m.text", "lf.files")} as text, lf.files,
     (hd.chat is not null) as deleted
   from ranked m
   left join latest_files lf on lf.chat = m.chat and lf.eventId = m.eventId and lf.n = 1

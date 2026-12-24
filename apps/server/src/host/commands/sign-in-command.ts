@@ -1,16 +1,16 @@
 import { Command } from "commander";
 
 import { modelLabelerOf } from "../../agent-service-reads/agent-choices";
-import { linkedCodexHome } from "../../core/codex-login";
 import { settings } from "../../core/settings";
+import { isCloudVoiceAuthorized } from "../platform/computer";
 import { hostPlatform } from "../platform/host-platform";
 import { hasVoiceJobs, voiceStart } from "../processes/voice";
-import { isCloudVoiceAuthorized } from "../setup/computer";
 import type { SignInResult } from "../setup/provider-sign-in";
 import {
   installClaude,
   signInClaude,
   signInOpenRouter,
+  waitForOpenRouterCredits,
 } from "../setup/provider-sign-in";
 import type { ExitSlot } from "./cli-output";
 import { setExit } from "./cli-output";
@@ -26,10 +26,7 @@ interface ManagedCodexAuth {
   removeManagedCodex?: () => Promise<void>;
   selectManagedCodexModel?: (model: string) => Promise<void>;
   signInCodex: (deps?: {
-    mode?: "setup" | "link";
-    onLinked?: () => void;
     onReused?: () => void;
-    onSecondSignIn?: () => void;
     signal?: AbortSignal;
   }) => Promise<number>;
   updateManagedCodex?: () => Promise<string>;
@@ -154,8 +151,7 @@ const runRequiredCodex = async <T>(
 
 const runCodexSignIn = (
   deps?: ManagedCodexAuth,
-  signal?: AbortSignal,
-  mode?: "setup" | "link"
+  signal?: AbortSignal
 ): Promise<number> =>
   runCodexStep(
     async (auth, activeSignal) => {
@@ -169,10 +165,7 @@ const runCodexSignIn = (
       }
       writeOut("signing-in");
       const code = await auth.signInCodex({
-        mode,
-        onLinked: () => writeOut("linked"),
         onReused: () => writeOut("reused"),
-        onSecondSignIn: () => writeOut("signing-in-again"),
         signal: activeSignal,
       });
       return activeSignal.aborted ? EXIT_FAILED : code;
@@ -312,17 +305,6 @@ const buildCodexSubcommand = (
     .command("login", { hidden: true, isDefault: true })
     .description("Install managed Codex if needed and sign in")
     .action(setExit(slot, (): Promise<number> => runCodexSignIn(deps, signal)));
-  codex.command("scope").action(
-    setExit(slot, () => {
-      writeOut(linkedCodexHome() !== undefined ? "linked" : "separate");
-      return EXIT_OK;
-    })
-  );
-  for (const mode of ["setup", "link"] as const) {
-    codex
-      .command(mode)
-      .action(setExit(slot, () => runCodexSignIn(deps, signal, mode)));
-  }
   codex
     .command("install")
     .description("Install managed Codex")
@@ -378,8 +360,23 @@ export function buildSignInCommand(
   const cmd = new Command("sign-in").description(
     "Sign in to OpenRouter, Codex or Claude in his browser"
   );
-  cmd
+  const openrouter = cmd
     .command("openrouter")
+    .description("Sign in to OpenRouter, or wait for his credits");
+  openrouter
+    .command("credits")
+    .description("Wait until his OpenRouter account holds credits")
+    .action(
+      setExit(slot, () =>
+        withProcessAbort(
+          async (activeSignal) =>
+            resultCode(await waitForOpenRouterCredits(activeSignal)),
+          signal
+        )
+      )
+    );
+  openrouter
+    .command("login", { hidden: true, isDefault: true })
     .description("Sign in to OpenRouter")
     .action(
       setExit(slot, () =>

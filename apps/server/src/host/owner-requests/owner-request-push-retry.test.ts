@@ -2,11 +2,11 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { rmSync } from "node:fs";
 
 import { clock, DAY } from "../../core/clock";
-import { INSTRUCTIONS } from "../../memory/ledger/instructions";
-import * as checks from "../../memory/owner-requests/owner-request-model";
+import { INSTRUCTIONS } from "../../memory/matters/instructions";
+import * as checks from "../../memory/needs-owner/owner-request-model";
 import { OWNER_REQUESTS } from "../../memory/owner-requests/submitted-request-events";
 import { CORRECTIONS, MATTER_LOG } from "../../memory/store/memory-paths";
-import * as voiceServerPush from "../../sources/voice-server/voice-server-push";
+import * as voiceServerPush from "../../phone-push/voice-server-push";
 import {
   pushLevelOf,
   pushNewRequestsForOwner,
@@ -15,7 +15,7 @@ import {
 
 const later = (days: number) => new Date(clock().getTime() + days * DAY);
 
-const card = (n: number): checks.InboxRequestForOwner => ({
+const card = (n: number): checks.OpenRequestForOwner => ({
   about: [],
   asker: "agent_service",
   at: null,
@@ -35,7 +35,7 @@ const card = (n: number): checks.InboxRequestForOwner => ({
   notSent: null,
   onMatters: [],
   onSilence: null,
-  openingPart: null,
+  isWaitingOnOwner: false,
   options: [],
   pushId: n.toString(16).padStart(16, "0"),
   question: "Pay Kit's invoice?",
@@ -47,7 +47,7 @@ const card = (n: number): checks.InboxRequestForOwner => ({
   title: "It is due.",
 });
 
-let open: checks.InboxRequestForOwner[] = [];
+let open: checks.OpenRequestForOwner[] = [];
 let look: ReturnType<typeof spyOn<typeof checks, "readRequestsForOwner">>;
 let push: ReturnType<typeof spyOn<typeof voiceServerPush, "notifyPhone">>;
 

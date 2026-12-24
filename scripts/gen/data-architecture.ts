@@ -4,17 +4,15 @@ import {
   AGENT_SERVICE_STORE,
   CHAT_CHANGES,
   LIFE_STATE_DIR,
+  MESSAGE_TRANSLATIONS,
 } from "@life/server/src/core/paths";
 import { slashed } from "@life/server/src/core/platform";
-import { DERIVED_STORES } from "@life/server/src/memory/store/derived-stores";
+import { DERIVED_STORES } from "@life/server/src/memory/derived-stores";
 import { ARCHIVED } from "@life/server/src/memory/units/sources";
 import { ARCHIVE, archiveDb } from "@life/server/src/sources/archive/archived";
 import { copyPathOf } from "@life/server/src/sources/health/apple-health-sync";
 import { DESCRIPTIONS } from "@life/server/src/sources/photos/photos-descriptions";
-import {
-  storeFiles,
-  WATCH,
-} from "@life/server/src/sources/voice-server/voice-store";
+import { storeFiles, WATCH } from "@life/server/src/voice-server/voice-store";
 
 const statePath = (file: string) =>
   `state/${slashed(nodePath.relative(LIFE_STATE_DIR, file))}`;
@@ -34,6 +32,7 @@ export const hostStores = () => [
     AGENT_SERVICE_STORE,
     CHAT_CHANGES,
     DESCRIPTIONS,
+    MESSAGE_TRANSLATIONS,
     storeFiles().file,
     copyPathOf(WATCH),
   ].map((file) => ({

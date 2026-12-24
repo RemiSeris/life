@@ -3,21 +3,21 @@ import type {
   TurnRow,
 } from "../../agent-service-reads/agent-service-read";
 import { agentOf } from "../../agent-service-reads/agent-service-read";
+import { shownEntryOf } from "../../agent-service-reads/thread-reads";
 import { clock } from "../../core/clock";
 import { newId } from "../../core/hash";
 import { log } from "../../core/log";
 import { notDone } from "../../core/refused";
-import { shownEntryOf } from "../../host/owner-requests/life-thread";
 import { loadTruth } from "../../memory/identity/read-truth";
 import { readMatterByKey } from "../../memory/matters/matter-index-reads";
 import { appendMatterEvent } from "../../memory/matters/matter-writer";
 import { GoalText } from "../../records/matter";
-import { readForwardedOwnerAsk } from "../assignments/forwarded-ask";
 import {
   askLifeRefOf,
   hisWordsIn,
 } from "../main-session/main-session-turn-state";
 import type { AgentService } from "../store/agent-service-writes";
+import { readForwardedOwnerAsk } from "../store/forwarded-ask-reads";
 import { agentToolCapabilitiesOf } from "./registered-agent-tool";
 
 // `create_matter` on the agent tool server (#2443): replaces `promote` and one-off projects with strictly less power.
@@ -59,7 +59,11 @@ function verifiedAskOf(
     return {
       at: clock().toISOString(),
       origin: "ask",
-      sourceRef: askLifeRefOf(agentService, turn?.id, "open_matter", { words }),
+      // One ask can open several (what its look back found): the name tells them apart.
+      sourceRef: askLifeRefOf(agentService, turn?.id, "open_matter", {
+        name: o.name?.trim().toLowerCase(),
+        words,
+      }),
       words,
     };
   }
@@ -82,8 +86,8 @@ function verifiedAskOf(
 
 /**
  * `create_matter`: opens a durable matter directly from the owner's verbatim words (`verifiedAskOf`) via
- * `appendMatterEvent` (single matter-log writer). Idempotent per `sourceRef`: repeating the same ask returns the
- * existing open matter. Never writes `truth/` and never starts or registers an agent.
+ * `appendMatterEvent` (single matter-log writer). Idempotent per `sourceRef`: repeating the same ask (and name, from
+ * the main session) returns the existing open matter. Never writes `truth/` and never starts or registers an agent.
  */
 export async function createMatter(
   agentService: AgentService,

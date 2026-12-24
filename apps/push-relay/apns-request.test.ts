@@ -7,8 +7,10 @@ import {
   activityIdOf,
   activityWordsOf,
   apnsPusher,
-  heyLifeActivityPushOf,
+  apnsRequestOf,
+  lifeActivityPushOf,
 } from "./apns-request";
+import { HeyLifeActivityPush, LifeActivityState, RelayPush } from "./push";
 
 const APP_TOPIC = "com.example.app";
 
@@ -20,6 +22,8 @@ const PUSH = {
   kind: "requestForOwner.new",
   pushId: "0123456789abcdef",
 } as const;
+const WAKE = { end: 1_798_000_002_000, start: 1_798_000_000_000 };
+const TYPED = { id: "0b8f6a52-5d0e-4c1a-9e1f-1c3a2b4d5e6f" };
 const KEY_PEM: string = generateKeyPairSync("ec", {
   namedCurve: "P-256",
 }).privateKey.export({ format: "pem", type: "pkcs8" });
@@ -146,25 +150,25 @@ test("a Hey Life activity push goes as a Live Activity: its own push type and to
     sent.push(request);
     return Promise.resolve({ body: "", status: 200 });
   });
-  const state = {
-    id: "0b8f6a52-5d0e-4c1a-9e1f-1c3a2b4d5e6f",
-    joinsUntil: 819_000_030,
+  const { state } = lifeActivityPushOf({
+    ask: { ...TYPED, wake: WAKE },
+    event: "start",
+    now: WAKE.end,
     phase: { listening: {} },
-    wakes: [{ end: 819_000_010, start: 819_000_000 }],
-  };
+  });
   await pusher(TOKEN, {
     event: "start",
-    kind: "heyLife.activity",
+    kind: "liveActivity",
+    priority: 10,
     staleAt: 1_798_000_000,
     state,
   });
   await pusher(TOKEN, {
     event: "end",
-    kind: "heyLife.activity",
-    state: {
-      ...state,
-      phase: { answered: { entry: 7, firstLine: "Lunch with Sam at noon." } },
-    },
+    kind: "liveActivity",
+    priority: 10,
+    state,
+    stays: 300,
   });
   const LiveActivityBody = z.object({
     aps: z
@@ -192,7 +196,7 @@ test("a Hey Life activity push goes as a Live Activity: its own push type and to
   }
   expect(start?.aps).toMatchObject({
     alert: { body: "Life is listening…", title: "Hey Life request heard" },
-    "attributes-type": "HeyLifeActivityAttributes",
+    "attributes-type": "LifeActivityAttributes",
     "content-state": state,
     event: "start",
     "input-push-token": 1,
@@ -207,51 +211,120 @@ test("a Hey Life activity push goes as a Live Activity: its own push type and to
   ).toBe(300);
 });
 
-test("nonterminal answered push stays an APNs update with no dismissal-date and no new outbound fields", async () => {
-  const sent: {
-    body: string;
-    headers: Record<string, string>;
-    path: string;
-  }[] = [];
-  const pusher = pusherOn("production", (_origin, request) => {
-    sent.push(request);
-    return Promise.resolve({ body: "", status: 200 });
+// The relay serves every install at once: on 23 Dec 2026 it refused every state a computer on 0.17.0 pushed.
+test("a voice ask's state reads on a phone and from a computer of either side of 0.17.0", () => {
+  const Sent = z.object({
+    aps: z
+      .object({
+        "attributes-type": z.string().optional(),
+        "content-state": z.looseObject({}),
+        "dismissal-date": z.number().optional(),
+        timestamp: z.number(),
+      })
+      .loose(),
   });
-  const wake = { end: 1_798_000_002_000, start: 1_798_000_000_000 };
-  const push = heyLifeActivityPushOf({
+  const sentOf = (push: RelayPush) =>
+    Sent.parse(JSON.parse(apnsRequestOf(push, APP_TOPIC).body)).aps;
+  const stateOf = (words: string) =>
+    lifeActivityPushOf({
+      ask: { ...TYPED, wake: WAKE },
+      asked: words,
+      event: "update",
+      now: WAKE.end,
+      phase: { answering: { entry: 10, step: words } },
+    });
+  const today = stateOf("Check my flight");
+  if (!("heyLife" in today.state.lead)) {
+    throw new Error("a voice ask leads as one");
+  }
+  const old = today.state.lead.heyLife.state;
+  // Today's computer: an older phone finds its own keys, today's finds the whole state.
+  expect(sentOf(today)["content-state"]).toEqual({ ...old, ...today.state });
+
+  // An older computer: the same two readers, and the activity it starts is the one its phone knows.
+  const older = (event: "start" | "end") => {
+    const push = { event, kind: "heyLife.activity", state: old } as const;
+    expect(HeyLifeActivityPush.safeParse(push).success).toBe(true);
+    return sentOf(RelayPush.parse(push));
+  };
+  const start = older("start");
+  expect(start["attributes-type"]).toBe("HeyLifeActivityAttributes");
+  expect(start["content-state"]).toMatchObject(old);
+  const {
+    asked: _asked,
+    joinsUntil: _until,
+    phase: _phase,
+    wakes: _wakes,
+    ...rest
+  } = start["content-state"];
+  expect(LifeActivityState.safeParse(rest).success).toBe(true);
+  const end = older("end");
+  expect((end["dismissal-date"] ?? 0) - end.timestamp).toBe(900);
+
+  // Too long to say twice within Apple's 4 KB: the keys of the app as old as the computer alone.
+  const long = stateOf("ค".repeat(300));
+  expect(sentOf(long)["content-state"]).toEqual(long.state);
+  if (!("heyLife" in long.state.lead)) {
+    throw new Error("a voice ask leads as one");
+  }
+  const longOld = long.state.lead.heyLife.state;
+  expect(
+    sentOf({ event: "update", kind: "heyLife.activity", state: longOld })[
+      "content-state"
+    ]
+  ).toEqual(longOld);
+  expect(Buffer.byteLength(apnsRequestOf(long, APP_TOPIC).body)).toBeLessThan(
+    4096
+  );
+});
+
+test("an answer that may still move stays an update that turns stale; an end stays up 5 minutes, a reason 15", () => {
+  const answered = { answered: { entry: 10, firstLine: "Flight at 9." } };
+  const moving = lifeActivityPushOf({
+    ask: { ...TYPED, joinsUntil: WAKE.end + 15_000, wake: WAKE },
     asked: "Check my flight",
-    isTerminal: false,
-    joinsUntil: wake.end + 15_000,
-    now: wake.start + 4000,
-    phase: { answered: { entry: 10, firstLine: "Flight at 9." } },
-    wake,
+    event: "update",
+    now: WAKE.start,
+    phase: answered,
   });
-  expect(push.event).toBe("update");
-  expect(Object.keys(push).toSorted()).toStrictEqual([
-    "event",
-    "kind",
-    "state",
-  ]);
-  expect(Object.keys(push.state).toSorted()).toStrictEqual([
-    "asked",
-    "id",
-    "joinsUntil",
-    "phase",
-    "wakes",
-  ]);
-  await pusher(TOKEN, push);
-  const parsed = z
-    .object({
-      aps: z
-        .object({
-          "dismissal-date": z.number().optional(),
-          event: z.string(),
-        })
-        .loose(),
-    })
-    .parse(JSON.parse(sent[0]?.body ?? "{}"));
-  expect(parsed.aps.event).toBe("update");
-  expect(parsed.aps["dismissal-date"]).toBeUndefined();
+  expect(moving).toMatchObject({ priority: 10, staleAt: 1_798_000_660 });
+  expect(moving.stays).toBeUndefined();
+  const end = (phase: Parameters<typeof lifeActivityPushOf>[0]["phase"]) =>
+    lifeActivityPushOf({ ask: TYPED, event: "end", now: WAKE.start, phase });
+  expect(end(answered)).toMatchObject({ priority: 10, stays: 300 });
+  expect(end(answered).staleAt).toBeUndefined();
+  expect(
+    end({ entryEnded: { canContinue: false, entry: 10, line: "No." } }).stays
+  ).toBe(900);
+});
+
+test("agents alone cost no budget, and go before the ask's own words when a state is too heavy", () => {
+  const agents = Array.from({ length: 3 }, () => ({
+    doing: "ก".repeat(80),
+    isSilent: false,
+    provider: "claudeAgent",
+    title: "ข".repeat(80),
+  }));
+  const around = { agentCount: 7, agents, agentsLead: false };
+  const push = (words: string) =>
+    lifeActivityPushOf({
+      around,
+      ask: TYPED,
+      asked: words,
+      event: "update",
+      isNews: false,
+      now: WAKE.start,
+      phase: { answering: { entry: 10, step: words } },
+    });
+  expect(push("Check my flight").priority).toBe(5);
+  expect(push("Check my flight").state.agents).toHaveLength(3);
+  const heavy = push("ค".repeat(300));
+  expect(heavy.state).toMatchObject({ agentCount: 7, agents: [] });
+  // The largest state in Thai fits the relay's own limit, its token included.
+  expect(
+    Buffer.byteLength(JSON.stringify({ push: heavy, token: "ab".repeat(80) }))
+  ).toBeLessThan(4096);
+  expect(RelayPush.safeParse(heavy).success).toBe(true);
 });
 
 test("words are cut on a grapheme, never inside an emoji, within the schema's 300 units", () => {

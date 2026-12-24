@@ -10,9 +10,14 @@ import type {
 } from "../../records/model-analysis-result";
 import { DAY_RECORD_READ } from "../../records/model-analysis-result";
 import { KEEP_AT, SEARCHABLE_AT } from "../../records/unit";
-import { voiceServerMissing } from "../../sources/voice-server/voice-server-call";
+import { voiceServerMissing } from "../../voice-server/voice-server-call";
 import { deletionsNow, readCorrections } from "../corrections/corrections";
-import { isDeleted, isGone } from "../corrections/deletions";
+import {
+  isDeleted,
+  isGone,
+  isHiddenUntilRedone,
+  shownKeyOf,
+} from "../corrections/deletions";
 import {
   isSourceHidden,
   visibleSourceSqlOf,
@@ -22,6 +27,7 @@ import { tiesNow } from "../identity/ties";
 import { withoutHiddenEpisodes } from "../index/hidden-source-reads";
 import { readEpisodesOverlapping } from "../index/memory-reads";
 import { readLedgerNearDay } from "../ledger/ledger-store";
+import { dueContext, dueOf } from "../lookups/read-open-items";
 import type { MatterBookAndRecords } from "../matters/matters";
 import type { HeldSummary } from "../people/conversation-summaries";
 import {
@@ -53,7 +59,6 @@ import { readCoverage } from "../units/coverage";
 import { episodeRangesOf, readEpisodeSpans } from "../units/episode-span";
 import { asData } from "../units/unit-lines";
 import { byTime, euros, paid, paymentLine, placedOn } from "./payments";
-import { dueContext, dueOf } from "./read-open-items";
 
 // `bun life memory day <date>` and the connector's `read_day`: what happened that day (its episodes), what is due, its
 // units (recorded conversations among them), its key observations and what Life changed.
@@ -142,6 +147,7 @@ type DayTextSection =
   | "done"
   | "due"
   | "facts"
+  | "open"
   | "payments"
   | "summaries";
 
@@ -180,6 +186,10 @@ export const dayLines = (input: DayLinesInput): string[] => {
     ...labelledSection(
       `Due (open items, most pressing first: to-dos, promises and ${owner}'s to-do items for this day or up to a week overdue, waiting items on their day, undated ones and replies ${owner} owes the day after and 3 days after):`,
       input.due ?? []
+    ),
+    ...labelledSection(
+      `Open on no matter (as of today, most pressing first: every to-do, promise and to-do item of ${owner}'s Life follows no matter for):`,
+      input.open ?? []
     ),
     ...labelledSection(
       "Done (matters that ended this day, and how):",
@@ -245,6 +255,8 @@ export interface DayParts {
   due: string[];
   episodes: DayEpisode[];
   facts: string[];
+  /** His owner steps (`ownerStepsOf`), whatever their day: shown only when section `open` is named. */
+  open: string[];
   payments: string[];
   refs: DayRefs;
   summaries: string[];
@@ -420,6 +432,7 @@ const assembleDayParts = (args: AssembleDayPartsArgs): DayParts | string => {
         buildDayEpisode(ep, observationsOf, epCtx)
       ),
       facts: observationsOf(undefined),
+      open: args.context.open,
       payments:
         args.ofDays.error === undefined
           ? args.ofDays.list.toSorted(byTime).map(paymentLine)
@@ -500,6 +513,7 @@ export const DAY_SECTIONS = [
   "record",
   "birthdays",
   "due",
+  "open",
   "done",
   "episodes",
   "summaries",
@@ -564,6 +578,7 @@ const daySectionsText = (
     due: pick.has("due") ? parts.due : [],
     episodes: pick.has("episodes") ? parts.episodes : [],
     facts: pick.has("facts") ? parts.facts : [],
+    open: pick.has("open") ? parts.open : [],
     payments: pick.has("payments") ? parts.payments : [],
     ...(pick.has("record") && recordLines !== undefined
       ? { record: recordLines }
@@ -618,6 +633,7 @@ const daySummaryText = (
     ...(parts.due.length > TOP_SUMMARY_ITEMS
       ? [`  (+${parts.due.length - TOP_SUMMARY_ITEMS} more in section "due")`]
       : []),
+    `- open on no matter: ${parts.open.length} (section "open")`,
     `- done: ${parts.done.length}`,
     `- episodes: ${parts.episodes.length}`,
     ...parts.episodes
@@ -677,6 +693,7 @@ export const day = async (
     record === undefined ? undefined : dayRecordLines(record.reply);
   const full = dayLines({
     ...parts,
+    open: [],
     ...(recordLines === undefined ? {} : { record: recordLines }),
   });
   // Default call (no view, no sections, no cursor): preserve exact historical output byte-for-byte.
@@ -690,7 +707,11 @@ export const day = async (
   ) {
     return asData(full);
   }
-  const version = digest("sha256", full.join("\n"), VERSION_HEX_LEN);
+  const version = digest(
+    "sha256",
+    [...full, ...parts.open].join("\n"),
+    VERSION_HEX_LEN
+  );
   const { staleNote, startOffset } = cursorStateOf(
     date,
     version,
@@ -744,12 +765,15 @@ export const dayRecordsOf = (
 const MONTH_PREFIX_LEN = 7;
 const ADJACENT_DAY = 1;
 
-/** A day's record can be filed in the adjacent UTC month when the local start or its projection crossed a month edge. */
+/**
+ * A day's record, none while it holds words he deleted since (it shows again once a night redoes it). It can be filed in
+ * the adjacent UTC month when the local start or its projection crossed a month edge.
+ */
 export const readDayRecord = (
   date: string,
   where = READ_REPLIES
-): DayRecordLine | undefined =>
-  dayRecordsOf(
+): DayRecordLine | undefined => {
+  const record = dayRecordsOf(
     readRepliesOfMonths(
       [
         ...new Set(
@@ -764,6 +788,11 @@ export const readDayRecord = (
       where
     ).flat()
   ).get(date);
+  return record &&
+    isHiddenUntilRedone(shownKeyOf.dayRecord(date), record.at, deletionsNow())
+    ? undefined
+    : record;
+};
 
 /** A day's record as lines: its headline, its summary, then the people, projects, places and links it lists. */
 export const dayRecordLines = (r: DayRecord): string[] => [

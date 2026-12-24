@@ -2,7 +2,6 @@ import AudioPipeline
 import BackgroundTasks
 import Capture
 import CaptureTypes
-import FieldDictation
 import Foundation
 import Glance
 import Health
@@ -40,6 +39,10 @@ final class SyncStore {
     /// forward: screens read again. Never in the background, where nothing shows them and the reloads cost about a
     /// third of the app's CPU (Oct 20).
     private(set) var generation = 0
+    /// A dictation has this phone's microphone: what the pendant hears meanwhile goes to no ask.
+    var isDictating: Bool { dictation != nil }
+    /// The newest one: an earlier one still closing never clears it.
+    var dictation: ObjectIdentifier?
     /// Blocks or maps the server doesn't have yet; `nil` before the cutover.
     private(set) var uploads: UploadStatus?
     /// Raw packs the server doesn't have yet, and the newest snapshot the server holds (`Uploader.backUp`).
@@ -54,8 +57,10 @@ final class SyncStore {
     /// Uploads are failing, sent only before this instant, since the second: a "Hey Life" ask whose words are among
     /// those not sent ends once that held a while (`HeyLifeAsks.uploadsFailing`). Told on every read while they fail.
     @ObservationIgnored var onUploadsFailing: ((Date?, Date) -> Void)?
+    /// Told on every read how far the uploads reached the computer (`UploadStatus.sentThrough`).
+    @ObservationIgnored var onSentThrough: ((Date) -> Void)?
     /// Since when uploads have failed, read by read (`UploadStatus.failingSince`); nil while they go through.
-    private(set) var uploadsFailingSince: Date?
+    private var uploadsFailingSince: Date?
     /// Called on server forget or pairing change so any cached wake model is cleared.
     @ObservationIgnored var onHeyLifePairingReset: (() -> Void)?
     /// Live conversations waiting, by the feed's reason.
@@ -131,9 +136,6 @@ final class SyncStore {
     /// piece of work: a client kept past a new pairing refuses.
     nonisolated var client: ServerClient? { fence.client(DeviceToken.app.pinned, session: Self.session) }
 
-    /// Since when the owner has been dictating to the Mac, as the feed last said.
-    var macDictatingSince: Date? { feed.mac?.dictatingSince }
-
     // MARK: Triggers
 
     /// In the background, a run that only new audio asked for starts at least this long after the previous one started:
@@ -160,12 +162,12 @@ final class SyncStore {
     /// Best-effort live wake hint from the on-phone detector: accelerates uploads while the request finishes and posts
     /// `POST /sources/{sourceId}/wakes` so the voice server cuts on a short pause. Fallback transcript still catches misses.
     /// `ended`: no ask comes of this wake, as the voice server says: it turned the mark down (Hey Life is off on the
-    /// Mac, `wakeRefused`), its words wait on something only he can change (`transcriptionOff`), or the Mac is behind
-    /// on them (`macBehind`, a delay, said only if it still holds `HeyLifeEnd.holds` later).
+    /// Mac, `wakeRefused`), or its words wait on something only he can change (`transcriptionOff`).
     /// `ask`: the phone's ask this wake opened or joined; `hasActivity`: its Live Activity shows already, so the Mac
-    /// starts none by push.
+    /// starts none by push. `notPosted`: the post failed.
     func wakeTriggered(
         source: String, start: Date, end: Date, ask: UUID?, hasActivity: Bool,
+        notPosted: @escaping @MainActor (any Error) -> Void,
         ended: @escaping @MainActor (HeyLifeEnd) -> Void
     ) {
         guard feed.switches?.heyLife == true else { return }
@@ -184,6 +186,12 @@ final class SyncStore {
         } else {
             run(preempting: true)
         }
+        // Uploads failing since about the wake are said once that held (`HeyLifeAsks.uploadsFailing`), with no page to
+        // start a run by then, unless iOS suspends the app first.
+        Task {
+            try? await Task.sleep(for: .seconds(HeyLifeEnd.holds + 5))
+            run(audio: false)
+        }
         if let client {
             Task {
                 let isAccepted: Bool
@@ -192,16 +200,14 @@ final class SyncStore {
                         source: source, start: start, end: end, ask: ask, hasActivity: hasActivity)
                 } catch {
                     appEvent("wake.post_failed", ["error": "\(error)"])
+                    notPosted(error)
                     run(audio: false)
                     return
                 }
                 run(audio: false)
                 guard isAccepted else { return ended(.wakeRefused) }
                 do {
-                    let end = try await HeyLifeEnd.confirmed(
-                        read: { try await client.latestTurns().wordless.blockedBy },
-                        wait: { try await Task.sleep(for: .seconds($0)) })
-                    if let end { ended(end) }
+                    if let end = try await client.latestTurns().wordless.blockedBy?.heyLifeEnd { ended(end) }
                 } catch {
                     appEvent("wake.blocker_read_failed", ["error": "\(error)"])
                 }
@@ -219,7 +225,8 @@ final class SyncStore {
     /// His speech after the wake at `wakeStart` ended at `end` (`HeyLifeSpeechEnd`): his ask's fragment ends at the
     /// first page past its padding, sent now with no heard-through wait, and the voice server closes its block there
     /// (`POST /sources/{sourceId}/wakes/speech-end`) instead of waiting for a pause sent-through proves.
-    func speechEnded(source: String, wakeStart: Date, at end: Date) {
+    /// `isClosed`: he turned to something else there, so nothing he says later joins his ask.
+    func speechEnded(source: String, wakeStart: Date, at end: Date, isClosed: Bool) {
         guard feed.switches?.heyLife == true else { return }
         appEvent("wake.speech_end", ["sinceEndMs": "\(Int(Date.now.timeIntervalSince(end) * 1000))"])
         pressWindowUntil = max(pressWindowUntil, Date.now.addingTimeInterval(10))
@@ -234,7 +241,7 @@ final class SyncStore {
         guard let client else { return }
         Task {
             do {
-                try await client.postWakeSpeechEnd(source: source, start: wakeStart, speechEnd: end)
+                try await client.postWakeSpeechEnd(source: source, start: wakeStart, speechEnd: end, closed: isClosed)
             } catch {
                 appEvent("wake.speech_end_failed", ["error": "\(error)"])
             }
@@ -432,7 +439,6 @@ final class SyncStore {
         let afterServerID = DeviceToken.app.pinned?.serverID
         await stopPairingWork()
         if beforeServerID != afterServerID {
-            PhoneDictationMode.noteVoiceServerChanged()
             capture.notifier.pairedAnotherMac()
             try? await library?.resetServerState()
             if let uploader = driver?.uploader {
@@ -451,7 +457,6 @@ final class SyncStore {
     func forgetPairing() async {
         await stopPairingWork()
         DeviceToken.app.clear()
-        PhoneDictationMode.noteVoiceServerChanged()
         resetPairingRead()
     }
 
@@ -535,6 +540,18 @@ final class SyncStore {
         }
     }
 
+    /// His "Back up now": a run, then the backup round it starts. Nil when nothing waits any more, else why.
+    func backUpNow() async -> String? {
+        guard isPaired else { return Self.notPaired }
+        guard mayBackUp else { return "Connect to Wi-Fi or a charger, then try again." }
+        run()
+        await current?.value
+        await backingUp?.value
+        if pull.hasFailed { return "Your computer didn’t answer. The recordings are safe on this phone." }
+        let packs = backup?.packs ?? 0
+        return packs == 0 ? nil : "Some recordings still wait on this phone. Life keeps trying."
+    }
+
     private static let importedAudioCheckedBuild = "importedAudioCheckedBuild"
 
     /// Drops the old app's recordings the server holds, after the backup round, once per build: a build asks again
@@ -573,7 +590,9 @@ final class SyncStore {
 
     /// A run or pull reached the server.
     private func reached() {
-        (pull, tokenRefused) = (PullHealth(), false)
+        // Only on a change: every pull lands here, and the thread redraws on each write.
+        if pull != PullHealth() { pull = PullHealth() }
+        if tokenRefused { tokenRefused = false }
     }
 
     private func noteFailure(_ error: any Error, isPull: Bool = true, isAsked: Bool = false) {
@@ -601,6 +620,7 @@ final class SyncStore {
             uploads = (try? await uploader.status()) ?? uploads
             uploadsFailingSince = uploads?.failingSince(was: uploadsFailingSince, now: .now)
             if let since = uploadsFailingSince { onUploadsFailing?(uploads?.sentThrough, since) }
+            if let through = uploads?.sentThrough { onSentThrough?(through) }
             backup = (try? await uploader.backupStatus()) ?? backup
             if let uploads {
                 var failedJobs = 0

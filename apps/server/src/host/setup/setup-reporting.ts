@@ -16,7 +16,7 @@ import { hostPlatform } from "../platform/host-platform";
 import { isSetUp } from "./init";
 
 // Setup's progress, reported to Life's developer while setup is unfinished (`reporting.setup`, on until he refuses it on
-// setup's first screen or in Settings → General). Windows reports from the page server, Life.app through its helper.
+// setup's first screen or in Settings → Privacy → Usage and diagnostics). Windows reports from the page server, Life.app through its helper.
 
 /** The setup commands as reported: an allowlisted command's fixed first words, never its arguments. */
 const SETUP_REPORT_COMMANDS = [
@@ -81,7 +81,6 @@ const MacOperation = z.enum([
   "sign-in-codex",
   "sign-in-openrouter",
   "sources-save",
-  "voice-sign-in-chatgpt",
   "web-address-pick",
   "web-address-read",
   "whatsapp-qr",
@@ -236,7 +235,7 @@ const macReportEventOf = ([step, command, outcome, seconds]: MacReportData): [
 
 const reportMacEvent = (
   d: SetupReportingDeps,
-  emit: (event: SetupEvent, fields?: SetupProperties) => void,
+  emit: (event: SetupEvent, fields?: SetupProperties) => boolean,
   consent: SetupConsentData | undefined,
   data: MacReportData
 ): string => {
@@ -255,7 +254,7 @@ const reportMacEvent = (
 
 /**
  * Setup's reporter: a step he reached, a command's end and its silences, and setup's finish. Each sends only while
- * `reporting.setup` is on and setup unfinished; the first draws the switch's ID and says `setup_started`, the finish
+ * `reporting.setup` is on and setup unfinished; Start draws the switch's ID and says `setup_started`, the finish
  * says `setup_finished` and turns the switch off.
  */
 export function createSetupReporter(deps: Partial<SetupReportingDeps> = {}) {
@@ -263,21 +262,25 @@ export function createSetupReporter(deps: Partial<SetupReportingDeps> = {}) {
   let lastStep: SetupStep | undefined;
   const supervisorSaid = new Set<string>();
   // Privacy: only `setupCaptureOf`'s fixed fields and the switch's random ID, to PostHog EU (`sendToDeveloper`). Turn it off
-  // on setup's first screen or in Settings → General (`reporting.setup`); it stops itself once setup is finished.
-  const emit = (event: SetupEvent, fields: SetupProperties = {}): void => {
+  // on setup's first screen or in Settings → Privacy → Usage and diagnostics (`reporting.setup`); it stops itself once setup is finished.
+  // Nothing leaves before his Start: that press alone (the first page's step) draws the ID every other event needs.
+  const emit = (event: SetupEvent, fields: SetupProperties = {}): boolean => {
     try {
       const stored = d.read();
       if (stored === false || d.isFinished()) {
-        return;
+        return false;
       }
       let consent = SetupConsent.safeParse(stored).data;
       if (!consent) {
+        if (event !== "setup_step" || fields.step !== "computer") {
+          return false;
+        }
         const drawn = crypto.randomUUID();
         d.write([drawn, d.now()]);
         // Read back: his no, or another event's ID, may have landed first.
         consent = SetupConsent.safeParse(d.read()).data;
         if (!consent) {
-          return;
+          return false;
         }
         const started =
           consent[0] === drawn
@@ -291,8 +294,10 @@ export function createSetupReporter(deps: Partial<SetupReportingDeps> = {}) {
       if (payload) {
         d.send(payload);
       }
+      return payload !== undefined;
     } catch {
       // Optional reporting never breaks setup.
+      return false;
     }
   };
   return {
@@ -416,8 +421,9 @@ export function createSetupReporter(deps: Partial<SetupReportingDeps> = {}) {
       if (supervisorSaid.has(key)) {
         return;
       }
-      supervisorSaid.add(key);
-      emit(event, { stage });
+      if (emit(event, { stage })) {
+        supervisorSaid.add(key);
+      }
     },
     /** The page shows `step`: refused unless it is one of setup's pages. */
     step(step: unknown): boolean {

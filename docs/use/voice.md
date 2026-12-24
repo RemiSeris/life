@@ -33,27 +33,39 @@ Life keeps syncing on that version. Otherwise you can finish setup without pairi
 Omi CV1 versions 3.0.20 and 3.0.21 can sync and stream live audio. Life skips wireless updates on
 these versions because some units can’t install them.
 
-In **Settings → Diagnostics**, **Live audio** means your iPhone has opened the Omi audio stream.
+In **Settings → Phone → More → Diagnostics**, **Live audio** means your iPhone has opened the Omi audio stream.
 To check that recordings are reaching your computer, compare **Audio waiting on the phone** with the
 latest time in **Just heard** on the Pendant page. The time to catch up at the top covers only the
 transfer from the pendant to the phone.
 
 ## Help Life recognize your voice
 
-On the last iPhone setup screen, tap **Set up** under **Help Life recognize your voice**.
-If your computer is still getting ready, tap **Open Life** and use **Settings → Your voice** later.
-**Skip** hides the invitation for that computer. Pairing your first pendant can bring it back.
+Your iPhone asks for it during setup, on **Teach Life your voice**. Tap **Start reading**. **Later** leaves it for the
+end of setup, and **Hey Life** on the Pendant page or in **Settings → Pendant** opens it anytime, at the step still missing.
+
+You can also do it on your computer: choose **Teach Life your voice…** in Life's menu and read the sentence near your
+pendant, on your own. When it reaches the computer, usually in about a minute, play it and choose **That’s me**.
+**Not me** saves nothing and listens again.
+
 Life acts on “Hey Life” only in your voice, so until your voice is set up it answers each one with
-**Life hasn’t recognized your voice yet** and points you back to **Settings → Your voice**.
-Closing voice setup returns you to onboarding. You can try again if you haven’t saved a profile.
+**Life hasn’t recognized your voice yet** and says where to teach it: Life’s setup on your computer, or
+**Settings → Pendant → Hey Life** on iPhone.
+Closing it during setup returns you to the same page. You can try again if you haven’t saved a profile.
 
-1. Wear your pendant as usual. Tap **Start with pendant** and wait for **Speak now**. Life syncs first so older audio stays out of the sample.
-   You can also choose the iPhone microphone. In a quiet spot, read the whole phrase at your usual pace. Tap **Stop** or wait 20 seconds.
-2. Tap **Play sample**. If you hear someone else, choose **Record again**. **Cancel** discards the setup clip.
-3. Confirm **Only my voice**, then tap **Save voice**. Wait for **Your voice is set up**.
-   If your computer doesn’t confirm, open **Your voice** again to check.
+On your iPhone:
 
-The separate setup clip stays in memory on your phone until you save or leave. Only Save sends it to your paired computer.
+In **Voice recognition** you can record on the spot: tap **Record your voice**, talk for at least 10 seconds, then
+tap **Stop**. Play it back, and choose **That’s me** to send it to your computer, or **Delete recording**. If Life
+has clips to check, play each one and choose **That’s me** or **Not me**. **Record with your pendant** opens these steps:
+
+1. Wear your pendant as usual and tap **Start reading**. If it is still sending older recordings, reading starts by itself
+   after them. **Use my iPhone** records with your iPhone instead.
+2. In a quiet spot, read the lines aloud at your usual pace. It stops by itself after 20 seconds, or tap **I’ve read it all**.
+3. Play what Life heard. If it is only you, tap **Only me**: that saves it. **Read again** starts over.
+   If it wasn’t saved, tap **Save again**.
+4. With a pendant, say “Hey Life” once to try it. **Not now** skips it.
+
+The separate setup clip stays in memory on your phone until you save or leave. Only **Only me** sends it to your paired computer.
 Local speech recognition checks the clip and keeps a voice profile. The sample is never sent for cloud transcription
 or saved as a separate recording. The pendant still records, processes and backs up the exercise like any
 other audio, even if you cancel. If Life cannot verify the timing or gets only part of the recording,
@@ -62,10 +74,10 @@ Life skips the time of the phone recording and playback when transcribing pendan
 is off, it can still pick up some of those words. **No audio waiting** means the queues are empty. Check the
 time under **Just heard** to see when Life last transcribed speech.
 
-Say “Hey Life” once at each of three prompts. The recording stops automatically.
-Optional “Hey Life” training keeps a separate local clip on your paired computer when you save it.
-Phone detection starts off. Choose **Set up instant feedback** and save your voice with a paired pendant, or choose **Enable instant feedback** if your voice is already set up. Skipping keeps your current choice.
-To check it, go to **Settings → Pendant → Hear “Hey Life” on your phone**.
+**Practice “Hey Life”** is optional: say it once at each of three prompts, and the recording stops by itself.
+It keeps a separate local clip on your paired computer when you save it.
+Phone detection starts off. Saving your voice with a paired pendant turns it on. Leaving keeps your current choice.
+To turn it on or off, go to **Settings → Pendant → Hey Life**.
 Allow notifications for Life to see “Life is listening…”. That alert means the phone heard a possible wake phrase.
 Check the conversation for the result. Without the alert, the computer can still
 recognize a request later when the recording reaches it.
@@ -79,7 +91,7 @@ background speech), so an unprovisioned computer runs no training and downloads 
    If you choose cloud speech for other languages, Life uses OpenRouter and asks you to connect it if needed.
    Continue to start voice and turn on **Pendant**.
    Life.app runs voice on this Mac from then on, even while Life is closed. To bring recordings
-   from another Mac, choose **Imports** → **Voice recordings…** in Life’s menu.
+   from another Mac, open Life, choose **Pendant**, then **Import recordings**.
 2. Setup's last step shows a QR code (later: **Pair an app…** in Life's menu). Scan it with your iPhone's
    Camera: one scan pairs the phone with Life and with voice.
 

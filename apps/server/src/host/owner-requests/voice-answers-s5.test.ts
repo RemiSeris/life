@@ -3,14 +3,14 @@ import { afterAll, expect, test } from "bun:test";
 import { z } from "zod";
 
 import { STALE_OWNER_REQUEST } from "../../memory/owner-requests/owner-request-version";
-import type { NamingQueueItem } from "../../sources/voice-server/voice-server-speakers";
+import { voiceServer } from "../../test-data/store-fixtures";
+import type { NamingQueueItem } from "../../voice-server/voice-server-speakers";
 import {
   ownAnswerOf,
   readSpeakerVoices,
-} from "../../sources/voice-server/voice-server-speakers";
-import { voiceServer } from "../../test-data/store-fixtures";
+} from "../../voice-server/voice-server-speakers";
+import { readPendingOwnerRequests } from "../open-requests/open-requests";
 import { answerWithResult } from "./answer-result";
-import { readPendingOwnerRequests } from "./inbox";
 
 // Consumer-level regression proof for vertical 1 S5:
 // "A stranger", "TV or video", and "Don't ask again" surface with Rule 10 wording, stay distinct through
@@ -127,7 +127,7 @@ const call = (
 const readVoiceCards = async () => {
   const res = await readPendingOwnerRequests(20, { his: true });
   if ("unchanged" in res) {
-    throw new Error("expected full inbox response");
+    throw new Error("expected full read");
   }
   return res.requestsForOwner.filter((c) => c.group === "voice");
 };

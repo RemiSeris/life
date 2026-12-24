@@ -10,10 +10,12 @@ import {
   testDb,
 } from "../test-support/testing";
 import type { Heard } from "../transcribe/index";
+import { withDictationPriority } from "../transcribe/speech-service";
 import {
   hearVerifiedHeyLife,
   heyLifeCandidatesOf,
   heyLifeOwnerTextOf,
+  prepareVerifiedHeyLife,
 } from "./hey-life-verified";
 
 // Made-up voices: unit vectors on one axis each (192 dims, the identity service's).
@@ -59,13 +61,13 @@ const voices = (
     ],
   ]) as ProfilesByModel;
 
-const turn = (speaker: string, start: number, end: number) => ({
-  end,
-  language: "en",
-  scores: null,
-  speaker,
-  start,
-});
+const turn = (
+  speaker: string,
+  start: number,
+  end: number,
+  language = "en",
+  scores: Heard["turns"][number]["scores"] = null
+) => ({ end, language, scores, speaker, start });
 /** Words spaced 0.5 s apart from `at`, each 0.3 s long. */
 const said = (at: number, text: string) =>
   text.split(" ").map((w, i) => spokenWord(at + i * 0.5, w));
@@ -102,17 +104,9 @@ describe("hey-life-verified: candidate turns and boundary jitter", () => {
     ["a bare greeting", said(0, "Hey Life.")],
     ["a bare greeting after preamble", said(0, "see you tomorrow Hey Life.")],
     ["a clipped greeting missing Hey", said(0, "Life, add test oat milk")],
-    ["a clipped greeting missing H", said(0, "ey Life, add test oat milk")],
     ["a clipped greeting missing Life", said(0, "Hey, add test oat milk")],
     ["a clipped greeting partial name", said(0, "Hey Li, add test oat milk")],
-    [
-      "duplicate wake phrases",
-      said(0, "Hey Life, add milk. Hey Life, add bread"),
-    ],
-    [
-      "misheard wake beside a real wake",
-      said(0, "Hey live, sorry, Hey Life, add oat milk"),
-    ],
+    ["a greeting only repeated", said(0, "Hey Life. Hey Life.")],
   ] as const) {
     it(`gives no text for ${what}`, () => {
       expect(
@@ -203,6 +197,45 @@ describe("hey-life-verified: candidate turns and boundary jitter", () => {
       why: "no_speech",
     });
   });
+
+  it("ignores a lone mark no turn holds, and still refuses a word there, whoever's it may be", () => {
+    const tail = (...after: Heard["words"]) =>
+      heyLifeCandidatesOf(
+        heardOf([turn("0", 0, 4)], [...said(0, "Hey Life, add milk"), ...after])
+      );
+    const mark = { end: 5, start: 5, text: "?" };
+    const kept = tail(mark);
+    expect("words" in kept && kept.words.map((w) => w.text)).toEqual([
+      "Hey",
+      "Life,",
+      "add",
+      "milk",
+    ]);
+    // Someone else's short word in the quiet after him, with or without a mark after it.
+    const theirs = { end: 4.9, start: 4.7, text: "no" };
+    expect(tail(theirs)).toEqual({ why: "words_outside_turns" });
+    expect(tail(theirs, mark)).toEqual({ why: "words_outside_turns" });
+  });
+
+  it.each(["%", "€", "+", "&", "👍"])(
+    "never leaves out a spoken %p: outside every turn or between two voices, it refuses",
+    (text) => {
+      const words = said(0, "Hey Life, set heating to 50");
+      expect(
+        heyLifeCandidatesOf(
+          heardOf([turn("0", 0, 3)], [...words, { end: 3.9, start: 3.5, text }])
+        )
+      ).toEqual({ why: "words_outside_turns" });
+      expect(
+        heyLifeCandidatesOf(
+          heardOf(
+            [turn("0", 0, 3), turn("1", 3.2, 6)],
+            [...words, { end: 3.3, start: 2.9, text }]
+          )
+        )
+      ).toEqual({ why: "words_outside_turns" });
+    }
+  );
 
   it("absorbs 180 ms Parakeet-vs-Sortformer boundary jitter and expands the ECAPA sample range to verify it", () => {
     // Leading "Hey" ends 180 ms before Sortformer's turn onset (live observed jitter).
@@ -423,6 +456,361 @@ describe("hey-life-verified: owner filtering and voice verdict", () => {
   });
 });
 
+describe("hey-life-verified: who may speak in his request", () => {
+  const verdict = (
+    heard: Heard,
+    vectors: number[][],
+    options: Parameters<typeof heyLifeOwnerTextOf>[4] = {},
+    profiles = voices("him and clara", [STRANGER])
+  ) => {
+    const sampled = heyLifeCandidatesOf(heard, options);
+    if ("why" in sampled) return sampled;
+    return heyLifeOwnerTextOf(
+      heard.turns,
+      sampled,
+      vectors.map((v, i) => {
+        const [start, end] = sampled.candidates[i]?.range ?? [0, 0];
+        return embedding(v, end - start);
+      }),
+      profiles,
+      options
+    );
+  };
+  /** `h` like him and `s` like `other`, the rest like no one known. */
+  const mix = (h: number, s = 0, other = CLARA) => {
+    const rest = Math.sqrt(1 - h * h - s * s);
+    return HIS.map(
+      (x, i) => x * h + (other[i] ?? 0) * s + (i === 11 ? rest : 0)
+    );
+  };
+  // Neither his (0.5 for a short turn) nor clearly someone else's.
+  const UNSURE = mix(0.45);
+  /** His request in turn 0 (0 to 3 s), then another turn of `speaker`'s from 3.2 s. */
+  const then = (speaker: string, text: string, language = "en") =>
+    heardOf(
+      [turn("0", 0, 3), turn(speaker, 3.2, 6, language)],
+      [...said(0, "Hey Life, send the mail"), ...said(3.3, text)]
+    );
+
+  describe("a word in his own short pause", () => {
+    const paused = (second: string, word = { end: 3.35, start: 3.1 }) =>
+      heardOf(
+        [turn("0", 0, 3), turn(second, 3.45, 6)],
+        [
+          ...said(0, "Hey Life, send the mail"),
+          { ...word, text: "not" },
+          ...said(3.6, "today please"),
+        ]
+      );
+
+    it("is his when both turns are his, its audio in the voice sample", () => {
+      const heard = paused("0");
+      expect(rangesOf(heard)).toEqual([
+        [0, 3],
+        [3.1, 6],
+      ]);
+      expect(verdict(heard, [HIS, HIS])).toEqual({
+        text: "Hey Life, send the mail not today please",
+      });
+      // The same when the word touches both turns.
+      expect(
+        verdict(paused("0", { end: 3.5, start: 2.9 }), [HIS, HIS])
+      ).toEqual({ text: "Hey Life, send the mail not today please" });
+    });
+
+    it("refuses when either turn's voice is not his, or the turns are two speakers'", () => {
+      expect(verdict(paused("0"), [HIS, CLARA])).toEqual({
+        why: "words_outside_turns",
+      });
+      expect(verdict(paused("0"), [HIS, UNSURE])).toEqual({
+        why: "words_outside_turns",
+      });
+      expect(verdict(paused("1"), [HIS, HIS])).toEqual({
+        why: "words_outside_turns",
+      });
+    });
+
+    it("refuses when a turn is too short to check, or the sample leaves the word out", () => {
+      const short = heardOf(
+        [turn("0", 0, 3), turn("0", 3.45, 4.2)],
+        [
+          ...said(0, "Hey Life, send the mail"),
+          { end: 3.35, start: 3.1, text: "not" },
+        ]
+      );
+      expect(verdict(short, [HIS, HIS])).toEqual({
+        why: "no_clean_sample",
+      });
+      // The later turn opens on a word stretched over 3 s, so its sample starts after it.
+      const stretched = heardOf(
+        [turn("0", 0, 3), turn("0", 3.45, 10)],
+        [
+          ...said(0, "Hey Life, send the mail"),
+          { end: 3.35, start: 3.1, text: "not" },
+          { end: 7, start: 3.5, text: "today" },
+          ...said(7.2, "please do it now"),
+        ]
+      );
+      expect(verdict(stretched, [HIS, HIS])).toEqual({
+        why: "words_outside_turns",
+      });
+    });
+  });
+
+  describe("a greeting too short to check", () => {
+    it("refuses as its own reason, whoever said it", () => {
+      for (const speaker of ["0", "1"]) {
+        expect(
+          verdict(
+            heardOf(
+              [turn(speaker, 0, 0.8), turn("0", 2, 5)],
+              [...said(0, "Hey Life"), ...said(2.1, "add test oat milk")]
+            ),
+            [HIS]
+          )
+        ).toEqual({ why: "short_greeting" });
+      }
+    });
+
+    it("a greeting with no request stays no wake", () => {
+      expect(
+        verdict(heardOf([turn("0", 0, 2)], said(0, "Hey Life")), [HIS])
+      ).toEqual({ why: "no_wake" });
+    });
+  });
+
+  describe("another turn after his greeting", () => {
+    for (const [what, voice] of [
+      ["nothing like him", mix(0.2)],
+      ["another known person", mix(0.4, 0.7)],
+      ["more like the strangers", mix(0.5, 0.65, STRANGER)],
+    ] as const) {
+      it(`cuts one that is clearly someone else: ${what}`, () => {
+        expect(verdict(then("1", "no make it four"), [HIS, voice])).toEqual({
+          text: "Hey Life, send the mail",
+        });
+      });
+    }
+
+    for (const [what, voice] of [
+      ["a little like him", mix(0.21)],
+      ["below his bar", UNSURE],
+      ["near a known person without the lead", mix(0.55, 0.6)],
+      ["under the known person's bar", mix(0.4, 0.59)],
+      ["under the strangers' bar", mix(0.4, 0.59, STRANGER)],
+    ] as const) {
+      it(`refuses the whole request when unsure: ${what}`, () => {
+        expect(verdict(then("1", "don't send it"), [HIS, voice])).toEqual({
+          why: "unsure_voice",
+        });
+      });
+    }
+
+    it("cuts a bystander inside his request, and refuses an unsure voice there", () => {
+      const inside = heardOf(
+        [turn("0", 0, 3), turn("1", 3.2, 5), turn("0", 5.2, 8)],
+        [
+          ...said(0, "Hey Life, send the mail"),
+          ...said(3.3, "no way"),
+          ...said(5.3, "to the bank"),
+        ]
+      );
+      expect(verdict(inside, [HIS, CLARA, HIS])).toEqual({
+        text: "Hey Life, send the mail to the bank",
+      });
+      expect(verdict(inside, [HIS, UNSURE, HIS])).toEqual({
+        why: "unsure_voice",
+      });
+    });
+
+    it("leaves out any voice before his greeting", () => {
+      const before = heardOf(
+        [turn("1", 0, 2), turn("0", 2.5, 5.5)],
+        [...said(0, "see you later"), ...said(2.6, "Hey Life, add oat milk")]
+      );
+      expect(verdict(before, [UNSURE, HIS])).toEqual({
+        text: "Hey Life, add oat milk",
+      });
+    });
+
+    describe("an earlier greeting than his", () => {
+      /** `first` in turn 0 (0 s to `end`), then his own request. */
+      const earlier = (first: string, end = 3.5) =>
+        heardOf(
+          [turn("0", 0, end), turn("1", end + 0.2, end + 3.2)],
+          [...said(0, first), ...said(end + 0.3, "Hey Life, call Marc tonight")]
+        );
+
+      it("refuses it all when that greeting's voice is unsure", () => {
+        for (const first of [
+          "Hey Life, only if Anna says yes,",
+          "Hey live, only if Anna says yes,",
+        ]) {
+          expect(verdict(earlier(first), [UNSURE, HIS])).toEqual({
+            why: "unsure_voice",
+          });
+        }
+      });
+
+      it("refuses it all when that greeting is too short to check", () => {
+        expect(verdict(earlier("Hey Life, don't", 1.4), [HIS])).toEqual({
+          why: "no_clean_sample",
+        });
+      });
+
+      it("refuses it all when a word after that greeting is in no turn", () => {
+        const gap = heardOf(
+          [turn("0", 0, 3), turn("1", 5, 8)],
+          [
+            ...said(0, "Hey Life, order ten pizzas"),
+            spokenWord(3.8, "don't"),
+            ...said(5.1, "Hey Life, call Marc tonight"),
+          ]
+        );
+        expect(verdict(gap, [CLARA, HIS])).toEqual({
+          why: "words_outside_turns",
+        });
+      });
+
+      it("refuses it all when his own words came first, however that greeting was heard", () => {
+        for (const greeting of ["Hi Life", "Hey Leif", "Okay Life", "Life"]) {
+          expect(
+            verdict(earlier(`${greeting}, don't call Marc yet.`), [HIS, HIS])
+          ).toEqual({ why: "no_wake" });
+        }
+      });
+
+      it("refuses it all when an unsure voice came first, however that greeting was heard", () => {
+        expect(
+          verdict(earlier("Hi Life, only if Anna agrees"), [UNSURE, HIS])
+        ).toEqual({ why: "unsure_voice" });
+      });
+
+      it("leaves out his lead-in in the first second of audio", () => {
+        expect(
+          verdict(
+            heardOf([turn("0", 0, 4)], said(0, "okay so Hey Life, add milk")),
+            [HIS]
+          )
+        ).toEqual({ text: "Hey Life, add milk" });
+      });
+
+      it("cuts it when it is clearly someone else's", () => {
+        for (const first of [
+          "Hey Life, order ten pizzas",
+          "Hey live, order ten pizzas",
+          "Hi Life, order ten pizzas",
+        ]) {
+          expect(verdict(earlier(first), [CLARA, HIS])).toEqual({
+            text: "Hey Life, call Marc tonight",
+          });
+        }
+      });
+    });
+
+    it("holds a follow-up to the same rule from its first word", () => {
+      const followUp = heardOf(
+        [turn("0", 0, 2), turn("0", 2.2, 5)],
+        [...said(0, "please don't"), ...said(2.3, "send that mail")]
+      );
+      const options = { continuation: true };
+      expect(verdict(followUp, [UNSURE, HIS], options)).toEqual({
+        why: "unsure_voice",
+      });
+      expect(verdict(followUp, [CLARA, HIS], options)).toEqual({
+        text: "send that mail",
+      });
+    });
+  });
+
+  describe("the request's language", () => {
+    const THAI = { en: 0.1, fr: 0.05, th: 0.6 };
+
+    it("ignores the language of a turn that is not part of his request", () => {
+      expect(verdict(then("1", "no make it four", "th"), [HIS, CLARA])).toEqual(
+        { text: "Hey Life, send the mail" }
+      );
+      const before = heardOf(
+        [turn("1", 0, 2, "th"), turn("0", 2.5, 5.5)],
+        [...said(0, "see you later"), ...said(2.6, "Hey Life, add oat milk")]
+      );
+      expect(verdict(before, [CLARA, HIS])).toEqual({
+        text: "Hey Life, add oat milk",
+      });
+    });
+
+    it("refuses his own Thai, guessed or only scored above English and French", () => {
+      expect(verdict(then("0", "make it four", "th"), [HIS, HIS])).toEqual({
+        why: "language",
+      });
+      const scored = then("0", "make it four");
+      scored.turns[1] = turn("0", 3.2, 6, "cy", THAI);
+      expect(verdict(scored, [HIS, HIS])).toEqual({ why: "language" });
+    });
+
+    it("takes a heard language whose leftover Thai score beats English and French", () => {
+      // The service gives the best of 107 languages, and only these three scores.
+      const leftover = { en: 0.002, fr: 0.001, th: 0.005 };
+      for (const language of ["de", "es"]) {
+        const heard = then("0", "make it four");
+        heard.turns = [
+          turn("0", 0, 3, language, leftover),
+          turn("0", 3.2, 6, language, leftover),
+        ];
+        expect(verdict(heard, [HIS, HIS])).toEqual({
+          text: "Hey Life, send the mail make it four",
+        });
+      }
+    });
+
+    it("takes a wrong guess on a short turn only beside his verified turn in a heard language", () => {
+      expect(verdict(then("0", "make it four", "cy"), [HIS, HIS])).toEqual({
+        text: "Hey Life, send the mail make it four",
+      });
+      // Alone, or beside a turn whose language is not known.
+      for (const language of ["cy", "und"]) {
+        const heard = then("0", "make it four", "cy");
+        heard.turns[0] = turn("0", 0, 3, language);
+        expect(verdict(heard, [HIS, HIS])).toEqual({ why: "language" });
+      }
+      // The heard language was Clara's, not his.
+      const hers = then("1", "make it four");
+      hers.turns[0] = turn("0", 0, 3, "cy");
+      expect(verdict(hers, [HIS, CLARA])).toEqual({ why: "language" });
+      // From `shortTurnSeconds` on, a guess is believed.
+      const long = heardOf(
+        [turn("0", 0, 3), turn("0", 3.2, 9.5, "cy")],
+        [...said(0, "Hey Life, send the mail"), ...said(3.3, "make it four")]
+      );
+      expect(verdict(long, [HIS, HIS])).toEqual({ why: "language" });
+    });
+
+    it("refuses when a turn in another language gave no words, unless it is clearly someone else's", () => {
+      const silent = heardOf(
+        [turn("0", 0, 3), turn("0", 3.2, 6, "th")],
+        said(0, "Hey Life, send the mail")
+      );
+      expect(verdict(silent, [HIS, HIS])).toEqual({ why: "language" });
+      expect(verdict(silent, [HIS, UNSURE])).toEqual({ why: "language" });
+      expect(verdict(silent, [HIS, CLARA])).toEqual({
+        text: "Hey Life, send the mail",
+      });
+      // Too short to tell whose it is.
+      const brief = heardOf(
+        [turn("0", 0, 3), turn("0", 3.2, 4.4, "th")],
+        said(0, "Hey Life, send the mail")
+      );
+      expect(verdict(brief, [HIS])).toEqual({ why: "language" });
+    });
+
+    it("judges no language when everything is heard on this computer", () => {
+      expect(
+        verdict(then("0", "make it four", "nl"), [HIS, HIS], { mode: "local" })
+      ).toEqual({ text: "Hey Life, send the mail make it four" });
+    });
+  });
+});
+
 describe("hey-life-verified: heard on this computer", () => {
   const FROM = Date.parse("2026-01-05T10:00:00.000Z");
   const run = async (
@@ -471,6 +859,10 @@ describe("hey-life-verified: heard on this computer", () => {
     // Logs carry a verdict, counts and times, never words.
     expect(events).toHaveLength(1);
     expect(events[0]?.data).not.toMatch(/oat|milk|Life/i);
+    expect(JSON.parse(events[0]?.data ?? "{}")).toMatchObject({
+      from: FROM,
+      to: FROM + 4000,
+    });
   });
 
   it("never takes a bystander's Hey Life", async () => {
@@ -517,6 +909,41 @@ describe("hey-life-verified: heard on this computer", () => {
     expect(answer).toEqual({ text: "Hey Life, add test oat milk" });
     expect(speech.ranges).toEqual([[[0.05, 4]]]);
   });
+
+  for (const [what, words, text] of [
+    [
+      "a clipped greeting",
+      "ey Life, add test oat milk",
+      "ey Life, add test oat milk",
+    ],
+    [
+      "a greeting said again",
+      "Hey Life, add milk. Hey Life, add bread",
+      "Hey Life, add milk. Hey Life, add bread",
+    ],
+  ] as const) {
+    it(`sends his request from its first real greeting: ${what}`, async () => {
+      const { answer } = await run(
+        heardOf([turn("0", 0, 5)], said(0, words)),
+        () => HIS
+      );
+      expect(answer).toEqual({ text });
+    });
+  }
+
+  for (const words of [
+    "Hey live, sorry, Hey Life, add oat milk",
+    "Hey live, only if Anna says yes, Hey Life, book the table",
+    "Hey live, don't call Marc yet. Hey Life, call Marc tonight",
+  ]) {
+    it(`refuses a misheard greeting before the real one: ${words}`, async () => {
+      const { answer } = await run(
+        heardOf([turn("0", 0, 8)], said(0, words)),
+        () => HIS
+      );
+      expect(answer).toEqual({ why: "no_wake" });
+    });
+  }
 
   it("asks no voice of the identity service when the transcript already fails", async () => {
     const { answer, speech } = await run(
@@ -565,13 +992,24 @@ describe("hey-life-verified: heard on this computer", () => {
     }
   });
 
-  it("with no speech service, nothing is heard and nothing verified", async () => {
+  it.each([
+    ["no speech service", {}],
+    [
+      "one that only recognizes voices",
+      {
+        IDENTITY_SECRET: "speech-test-secret",
+        IDENTITY_TRANSCRIPTION: "off",
+        IDENTITY_URL: "http://localhost:1",
+      },
+    ],
+  ])("with %s, nothing is heard and nothing verified", async (_, identity) => {
     const env = testDb();
     const answer = await hearVerifiedHeyLife(
       {
         config: testConfig("http://localhost:1", {
           IDENTITY_SECRET: undefined,
           IDENTITY_URL: undefined,
+          ...identity,
         }),
         db: env.db,
       },
@@ -581,5 +1019,195 @@ describe("hey-life-verified: heard on this computer", () => {
       () => voices("him")
     );
     expect(answer).toEqual({ why: "no_speech_service" });
+  });
+});
+
+describe("hey-life-verified: comparing voices while he still talks", () => {
+  const FROM = Date.parse("2026-01-05T10:00:00Z");
+  const soFar = heardOf(
+    [turn("0", 0, 6), turn("0", 8, 14)],
+    [...said(0, "Hey Life, add oat milk"), ...said(8, "and the bread")]
+  );
+  const world = () => {
+    const env = testDb();
+    setSwitches(env.db, { heyLife: true });
+    const speech = fakeSpeechService();
+    speech.heard = soFar;
+    const config = testConfig("http://localhost:1", {
+      IDENTITY_SECRET: "speech-test-secret",
+      IDENTITY_URL: `http://localhost:${speech.server.port}`,
+    });
+    const at = { config, db: env.db };
+    const check = (cut: (range: [number, number]) => number[]) => {
+      speech.cut = (range) => ({
+        durationSeconds: range[1] - range[0],
+        embedding: cut(range),
+      });
+      return hearVerifiedHeyLife(
+        at,
+        pendantOgg(20),
+        [FROM, FROM + 20_000],
+        undefined,
+        () => voices("him and clara")
+      );
+    };
+    return { at, check, env, speech };
+  };
+
+  it("compares each finished turn once enough is heard, behind dictation, and leaves the one under way", async () => {
+    const { at, speech } = world();
+    try {
+      // Too short to be worth it.
+      await prepareVerifiedHeyLife(at, pendantOgg(5), [FROM, FROM + 5000], 5);
+      expect(speech.blocks).toBe(0);
+      // The live words hold dictation's priority; the early work still goes, as ordinary.
+      await withDictationPriority(() =>
+        prepareVerifiedHeyLife(at, pendantOgg(14), [FROM, FROM + 14_000], 14)
+      );
+      expect(speech.priorities).toEqual(["ordinary"]);
+      expect(speech.rangePriorities).toEqual(["ordinary"]);
+      expect(speech.ranges).toEqual([[[0, 6]]]);
+      // Not again before there is much more of it.
+      await prepareVerifiedHeyLife(
+        at,
+        pendantOgg(18),
+        [FROM, FROM + 18_000],
+        18
+      );
+      expect(speech.blocks).toBe(1);
+    } finally {
+      await speech.server.stop(true);
+    }
+  });
+
+  it("refuses a second voice in the last second, whatever was compared before", async () => {
+    const { at, check, env, speech } = world();
+    try {
+      const from = FROM + 1;
+      await prepareVerifiedHeyLife(
+        at,
+        pendantOgg(14),
+        [from, from + 14_000],
+        14
+      );
+      speech.heard = heardOf(
+        [...soFar.turns, turn("1", 18, 19.8)],
+        [...soFar.words, ...said(18.2, "no don't")]
+      );
+      const answer = await check(([start]) =>
+        start >= 18 ? axis(11).map((v, i) => (i === 5 ? 0.45 : v)) : HIS
+      );
+      expect(answer).toEqual({ why: "unsure_voice" });
+      // The check asked for every turn itself, the last one included.
+      expect(speech.ranges.at(-1)).toHaveLength(3);
+      const logged = env.db.$client
+        .query<{ data: string }, []>(
+          "select fields as data from events where name = 'hey_life.verified'"
+        )
+        .all();
+      expect(logged[0]?.data).toMatch(/"embedMs":\d+/);
+      expect(logged[0]?.data).toMatch(/"hearingMs":\d+/);
+    } finally {
+      await speech.server.stop(true);
+    }
+  });
+
+  it("is dropped by the check at his speech end, which never waits for it", async () => {
+    const { at, check, speech } = world();
+    try {
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      speech.meanwhile = () => (speech.blocks === 1 ? held : undefined);
+      const from = FROM + 2;
+      const preparing = prepareVerifiedHeyLife(
+        at,
+        pendantOgg(14),
+        [from, from + 14_000],
+        14
+      );
+      // Under way at the service before he stops.
+      while (speech.blocks === 0) {
+        await Bun.sleep(5);
+      }
+      expect(await check(() => HIS)).toEqual({
+        text: "Hey Life, add oat milk and the bread",
+      });
+      await preparing;
+      release();
+      // Only the check's own comparison.
+      expect(speech.ranges).toHaveLength(1);
+    } finally {
+      await speech.server.stop(true);
+    }
+  });
+
+  it("says a failed or busy early run, stops there, and leaves the check as it was", async () => {
+    const { at, check, env, speech } = world();
+    const prepared = () =>
+      env.db.$client
+        .query<{ data: string }, []>(
+          "select fields as data from events where name = 'hey_life.prepared' order by rowid desc limit 1"
+        )
+        .all()[0]?.data ?? "";
+    try {
+      speech.failing = true;
+      await prepareVerifiedHeyLife(
+        at,
+        pendantOgg(14),
+        [FROM + 3, FROM + 14_003],
+        14
+      );
+      expect(prepared()).toMatch(/"error":"identity_unavailable"/);
+      speech.failing = false;
+      speech.busy = true;
+      await prepareVerifiedHeyLife(
+        at,
+        pendantOgg(14),
+        [FROM + 4, FROM + 14_004],
+        14
+      );
+      expect(prepared()).toMatch(/"error":"identity_busy"/);
+      expect(speech.ranges).toEqual([]);
+      speech.busy = false;
+      expect(await check(() => HIS)).toEqual({
+        text: "Hey Life, add oat milk and the bread",
+      });
+    } finally {
+      await speech.server.stop(true);
+    }
+  });
+
+  it("starts nothing beside a check under way, and hears no ask again early for another in between", async () => {
+    const { at, check, speech } = world();
+    try {
+      let release = () => {};
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      speech.meanwhile = () => held;
+      const checking = check(() => HIS);
+      await prepareVerifiedHeyLife(
+        at,
+        pendantOgg(14),
+        [FROM + 5, FROM + 14_005],
+        14
+      );
+      release();
+      await checking;
+      expect(speech.blocks).toBe(1);
+      for (const from of [FROM + 6, FROM + 7, FROM + 6]) {
+        await prepareVerifiedHeyLife(
+          at,
+          pendantOgg(14),
+          [from, from + 14_000],
+          14
+        );
+      }
+      expect(speech.blocks).toBe(3);
+    } finally {
+      await speech.server.stop(true);
+    }
   });
 });

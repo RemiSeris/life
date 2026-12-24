@@ -16,37 +16,32 @@ extension LifeStore {
             .appending(path: name.isEmpty ? "file" : name)
     }
 
-    /// Keeps a photo's or file's bytes on Life's Mac, and optionally a copy here (`keepLocal`): the file his next ask
-    /// carries. Bound to the pairing active when picked (`target`) so a re-pair never uploads bytes to the new Mac or
-    /// caches an old response.
-    func upload(
-        _ data: Data, name: String, type: String, for target: PairedLife? = nil, keepLocal: Bool = true
-    ) async throws -> ThreadFile {
-        guard let life = target ?? pairedLife, life.generation == parties.generation.current else {
-            throw MCPError.notPaired
+    /// Starts sending an attachment to Life's Mac, bound to the pairing active when it was picked (`target`), so a re-pair
+    /// never uploads bytes to the new Mac. A chat's file then stays only on Life's Mac (SECURITY S1), and goes only if
+    /// `chat` takes it; his asks' files keep a copy here for the thread.
+    func upload(_ attachment: AskAttachment, for target: PairedLife?, isChat: Bool, chat: ChatRef?) {
+        let life = target ?? pairedLife
+        let (name, type, size) = (attachment.name, attachment.mime, attachment.upload.byteCount)
+        uploads.start(attachment.upload, keptAt: isChat ? nil : { Self.keptFile($0) }) { [weak self] file, sent in
+            guard let self, let life, life.generation == parties.generation.current else { throw MCPError.notPaired }
+            let id = try await api.uploadFile(file, type: type, chat: chat, for: life.target, sent: sent)
+            return ThreadFile(id: id, name: name, type: type, size: size)
         }
-        let id = try await api.uploadFile(data, type: type, for: life.target)
-        guard life.generation == parties.generation.current else { throw MCPError.notPaired }
-        let file = ThreadFile(id: id, name: name, type: type, size: data.count)
-        if keepLocal { keep(data, as: file) }
-        return file
     }
 
-    /// Writes the phone-local cache copy of an uploaded attachment once the composer tray accepts it.
-    func keepLocalCopy(_ data: Data, as file: ThreadFile) { keep(data, as: file) }
-
-    /// A file of his thread on the phone: the copy kept, else Life's bytes bound to the current pairing, then kept only
+    /// A file of his thread on the phone: the copy kept, else Life's, bound to the current pairing, then kept only
     /// if that pairing is still active. Nil when Life no longer has it or pairing changed mid-download.
     func fileOnPhone(_ file: ThreadFile) async -> URL? {
         guard let life = pairedLife else { return nil }
         let url = Self.keptFile(file)
         if FileManager.default.fileExists(atPath: url.path) { return url }
-        guard
-            let data = try? await api.readFile(file.id, for: life.target),
-            life.generation == parties.generation.current, thread.holdsFile(file)
-        else { return nil }
-        keep(data, as: file)
-        return url
+        guard let downloaded = try? await api.readFile(file.id, for: life.target) else { return nil }
+        // Moved below; still there only when it was not kept.
+        defer { try? FileManager.default.removeItem(at: downloaded) }
+        guard life.generation == parties.generation.current, thread.holdsFile(file) else { return nil }
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? FileManager.default.moveItem(at: downloaded, to: url)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
     /// Fetches and independently verifies one private artifact preview over the paired channel, bound to the current
@@ -72,11 +67,16 @@ extension LifeStore {
         case .ask(let file): return await fileOnPhone(file)
         case .card(let card, let index):
             guard let life = pairedLife else { return nil }
-            return try? await PageTempFiles.shared.file("\(card)/\(index)", named: presentation.name, page: pageID) {
-                let data = try await api.readCardFile(card, index: index, thumb: false, for: life.target)
-                guard life.generation == parties.generation.current else { throw CancellationError() }
-                return data
-            }
+            return try? await PageTempFiles.shared.file(
+                "\(card)/\(index)", named: presentation.name, page: pageID,
+                download: {
+                    let file = try await api.readCardFile(card, index: index, thumb: false, for: life.target)
+                    guard life.generation == parties.generation.current else {
+                        try? FileManager.default.removeItem(at: file)
+                        throw CancellationError()
+                    }
+                    return file
+                })
         case .chat(let token):
             let generation = parties.generation.current
             return try? await PageTempFiles.shared.file(token, named: presentation.name, page: pageID) {
@@ -93,14 +93,17 @@ extension LifeStore {
         DraftThumbnails { [weak self] source in
             guard let self, let life = pairedLife else { return nil }
             do {
-                let data =
-                    switch source {
-                    case .chatFile(let token): try await messaging.readChatFile(token: token, form: .thumb)
-                    case .draftFile(let card, let index):
-                        try await api.readCardFile(card, index: index, thumb: true, for: life.target)
-                    }
-                guard life.generation == parties.generation.current else { return nil }
-                return await ImageDecoding.image(data, maxPixels: 512)
+                switch source {
+                case .chatFile(let token):
+                    let data = try await messaging.readChatFile(token: token, form: .thumb)
+                    guard life.generation == parties.generation.current else { return nil }
+                    return await ImageDecoding.image(data, maxPixels: 512)
+                case .draftFile(let card, let index):
+                    let file = try await api.readCardFile(card, index: index, thumb: true, for: life.target)
+                    defer { try? FileManager.default.removeItem(at: file) }
+                    guard life.generation == parties.generation.current else { return nil }
+                    return await ImageDecoding.image(at: file, maxPixels: 512)
+                }
             } catch {
                 // No picture to give: the tile stays as it is drawn, waiting.
                 return nil
@@ -117,24 +120,15 @@ extension LifeStore {
         }
     }
 
-    private func keep(_ data: Data, as file: ThreadFile) {
-        let url = Self.keptFile(file)
-        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: url, options: .atomic)
-    }
-
     // MARK: Asks
 
-    /// Instant synchronous lookup for a notification card (cached inbox, held push, or notification payload).
-    func cachedNotifiedAsk(
-        pushId: String, kept: String?, origin: String?, client: String? = nil, clearNaming: Bool = true
-    ) -> RequestThreadItem? {
+    /// Opens a notification's card without a read (cached read, held push, or notification payload) and holds it.
+    func holdNotifiedAsk(pushId: String, kept: String?, origin: String?, client: String?) -> RequestThreadItem? {
         cards.notifiedAsk(
-            pushId: pushId, kept: kept, origin: origin, client: client,
-            pairedWith: pairedTarget, at: now(), clearNaming: clearNaming)
+            pushId: pushId, kept: kept, origin: origin, client: client, pairedWith: pairedTarget, at: now())
     }
 
-    /// Resolves a notification card from Life when not yet cached, refreshing the inbox and falling back to direct
+    /// Resolves a notification card from Life when not yet cached, refreshing the thread and falling back to direct
     /// fetch. Rejects an explicitly mismatched `(origin, client)` stamp before touching cache or network, and combines
     /// both reads' outcomes via `LifeLinkRead.combineNotificationMiss(targeted:thread:)` so a confirmed absence never
     /// promises reconnect while an offline failure retries on reconnect.
@@ -220,51 +214,6 @@ extension LifeStore {
             try await self.readNotingReach {
                 try await api.readPendingOwnerRequests(pushId: pushId, for: target)
             }
-        }
-    }
-
-    /// Resolves an exact-alert notification's `pushId` via `fetch` and routes directly to the matching message.
-    internal func openExactAlert(
-        pushId: String, stamp: PairingStamp,
-        allowsChat: Bool, door: OutsideThreadDoor, toThread: @MainActor () -> Void
-    ) async {
-        guard let paired = pairedLife, !stamp.isMismatched(paired) else {
-            toThread()
-            return
-        }
-        let match: ExactAlertTarget
-        do {
-            let text: String = try await readNotingReach { [api] in try await api.fetch(pushId, for: paired.target) }
-            guard paired.generation == parties.generation.current else { return }
-            match = try JSONDecoder.wire.decode(ExactAlertTarget.self, from: Data(text.utf8))
-        } catch {
-            guard paired.generation == parties.generation.current else { return }
-            door.replace(with: .ask(.evidence(pushId, origin: stamp.life, client: stamp.client)))
-            return
-        }
-        switch match.destination(allowsChat: allowsChat) {
-        case let .chat(target, around):
-            door.replace(with: .chatPage(ChatPagePresentation(target: target, around: around)))
-        case .message(let ref):
-            door.replace(with: .ask(.evidence(ref, origin: stamp.life, client: stamp.client)))
-        }
-    }
-
-    /// Resolves an appointment notification (falling back to a live read if the extension read failed) and opens
-    /// Calendar at that date, or shows why with a fallback action to open Calendar.
-    internal func openNotifiedAppointment(
-        pushId: String, kept: String?, origin: String?, client: String?, door: OutsideThreadDoor
-    ) async {
-        let result: Result<Appointment, MCPError> = await readNotifiedAppointment(
-            pushId: pushId, kept: kept, origin: origin, client: client)
-        switch AppointmentOpenResult.of(result) {
-        case .open(let url): await UIApplication.shared.open(url)
-        case let .fallback(title, message, calendarURL):
-            door.open(
-                .confirm(
-                    .init(title: title, message: message, action: "Open Calendar") {
-                        if let calendarURL { UIApplication.shared.open(calendarURL) }
-                    }))
         }
     }
 

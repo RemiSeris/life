@@ -10,8 +10,8 @@ import type { Photo, SourceEvent } from "../../records/source";
 import { readContactRecords } from "../contacts/contacts";
 import type { Plist } from "../formats/bplist";
 import { readKeyedArchive } from "../formats/bplist";
+import { addressBeyond, ocrText } from "../shared/activity-text";
 import type { Descriptor, Holding, Newest } from "../shared/contract";
-import { addressBeyond, ocrText } from "../shared/contract";
 import type { Contact } from "../shared/normalize";
 import { fromAppleS, toAppleS } from "../shared/normalize";
 import {
@@ -632,6 +632,14 @@ export const photosSource: Descriptor = {
   },
   kind: "photos",
   label: "Photos",
+  onMap: {
+    about: "What your photos show, described on this Mac.",
+    group: 2,
+    noun: "photo",
+    order: 3,
+  },
+  settingsLabel: "Apple Photos",
+  activity: { name: "your photos" },
   macOnly: true,
   missing: () =>
     unreadable(

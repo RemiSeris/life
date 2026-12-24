@@ -8,12 +8,16 @@ public struct Info: Decodable, Sendable {
         public let name: String
         public let email: String?
         public let phone: String?
+        /// The languages he saved, as setup names them; empty until he does.
+        public let languages: [String]?
     }
 
     public let started: Bool
+    /// His backup's key was made and he hasn't said he saved it: setup shows it until he does. Never the key itself.
+    public let backupKeyUnsaved: Bool?
     /// The owner's persisted name, email and phone from truth/people.yaml once started.
     public let owner: Owner?
-    /// No phone paired means setup never finished: the app opens its window.
+    /// Whether a phone is paired.
     public let phonePaired: Bool
     /// How often the nightly's due work runs, its helper command, and how long a stopped helper command waits before it starts again.
     public let nightlyCommand: [String]
@@ -30,6 +34,8 @@ public struct Info: Decodable, Sendable {
     public let settingsFingerprint: String?
     /// Changes restart only the gateway, preserving the configured issuer across pauses.
     public let gatewayFingerprint: String?
+    /// Whether a ChatGPT or Claude export is being imported now, whoever started it: an update waits for its end.
+    public let importRunning: Bool?
     /// Whether Sparkle looks for updates (the `updateChecks` setting), applied whenever it changes.
     public let updateChecks: Bool
     /// What setup draws: its pages, lists and words (`SETUP_CATALOG`).
@@ -45,7 +51,7 @@ public struct Info: Decodable, Sendable {
     public let transcriptionStatus: String?
 }
 
-/// What this computer is (`life computer`, `apps/server/src/host/setup/computer.ts`): its line for setup's first step, whether
+/// What this computer is (`life computer`, `apps/server/src/host/platform/computer.ts`): its line for setup's first step, whether
 /// it can hear his voice itself, and which languages local speech handles.
 public struct Computer: Decodable, Sendable {
     public let line: String

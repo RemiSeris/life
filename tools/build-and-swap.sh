@@ -3,16 +3,18 @@
 # swap with rollback.
 set -o pipefail
 : ${LIFE_SIGN_IDENTITY:=8FAFA5E5A85BE2903317DB3CB253478D856C37EE}
-SP=$(cd "$(dirname "$0")" && pwd); S=${LIFE_TOOLS_STATE:-/private/tmp/life-tools}; mkdir -p "$S"
+SP=$(cd "$(dirname "$0")" && pwd); S=${LIFE_TOOLS_STATE:-/private/tmp/life-tools}
 cd "${LIFE_RELEASE_REPO:-$HOME/Work/life}" || exit 1
 EXPECTED=${1:-$(git rev-parse origin/main)}
 [[ $(git rev-parse HEAD) == $EXPECTED ]] || { echo HEAD_CHANGED; exit 1; }
+mkdir -p "$S"
 bun install >/dev/null 2>&1 || { echo INSTALL_FAILED; exit 1; }
 rm -rf $S/life-build && mkdir -p $S/life-build
 # The owner's builds report error categories like release builds (his yes of 19 Dec 2026): the repo's public PostHog
 # ingestion token (SECURITY.md, developer reporting). An unreadable variable builds without it, as before.
 : ${POSTHOG_PROJECT_TOKEN:=$(gh variable get POSTHOG_PROJECT_TOKEN 2>/dev/null)}
-POSTHOG_PROJECT_TOKEN=$POSTHOG_PROJECT_TOKEN LIFE_SIGN_IDENTITY=$LIFE_SIGN_IDENTITY bun scripts/packaging/app.ts $S/life-build 2>&1 | bun scripts/gates/scrub-check.ts --mask > $S/build.log || { echo BUILD_BAD; exit 1; }
+# LIFE_MAIN_UPDATER: this build has no update feed, so its menu asks release-main.sh instead (MainUpdate.swift).
+POSTHOG_PROJECT_TOKEN=$POSTHOG_PROJECT_TOKEN LIFE_SIGN_IDENTITY=$LIFE_SIGN_IDENTITY LIFE_MAIN_UPDATER=$SP/release-main.sh bun scripts/packaging/app.ts $S/life-build 2>&1 | bun scripts/gates/scrub-check.ts --mask > $S/build.log || { echo BUILD_BAD; exit 1; }
 codesign --verify --deep --strict $S/life-build/Life.app || { echo BUILD_BAD; exit 1; }
 STATE="$HOME/Library/Application Support/Life/state"
 D="$STATE/agent-service/agent-service.sqlite"
@@ -28,9 +30,15 @@ if [[ -e "$D" ]] && pgrep -f "Life.app/Contents/Helpers/life agent-service([[:sp
 fi
 [[ "$n" = 0 ]] || { echo DRAIN_BUSY; exit 1; }
 echo "open turns: $n"
+# A hold placed during the build stops it here. The mark comes before the read: `release-main.sh hold mac` writes its
+# hold, then waits out a live mark, so one of the two always sees the other.
+R=${LIFE_RELEASE_STATE:-$HOME/.local/state/life-release}; mkdir -p "$R"
+print $$ >"$R/mac.swapping"; trap 'rm -f "${R:?}/mac.swapping"' EXIT
+[[ -s "$R/hold" || -s "$R/mac.hold" ]] && { echo SWAP_HELD; exit 1; }
+date +%s >"$R/mac.swap-at"
 swap_rc=0
 zsh "$SP/swap-life.sh" "$S/life-build/Life.app" 2>&1 | tail -5 || swap_rc=$?
-[ "$swap_rc" = "0" ] || sleep 20
+if [ "$swap_rc" = "0" ]; then print -r -- "${EXPECTED:0:9} at $(date '+%F %T')" >"$R/mac.swapped"; else sleep 20; fi
 pgrep -fl "Life.app/Contents/Helpers/life" | awk '{print $1,$3}' || true
 git log --oneline -1
 exit "$swap_rc"

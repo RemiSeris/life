@@ -10,7 +10,7 @@ import type {
   Effect,
   InstructionSubject,
   OwnerInstruction,
-} from "../ledger/instructions";
+} from "../matters/instructions";
 import {
   decidingOf,
   EFFECT_LABELS,
@@ -22,13 +22,14 @@ import {
   NO_EFFECT_LABEL,
   onMattersNow,
   readInstructions,
-} from "../ledger/instructions";
+} from "../matters/instructions";
+import { CARD_MAX_HOLD_HOURS } from "../matters/interruption-level";
 import { readMergedInto, readOpenMatters } from "../matters/matter-index-reads";
 
 // His instructions as he reads them (`read_instructions`, `bun life instructions list`): the lines in force grouped by
 // what their code effect is about (words alone under Everything), each with its effect in his words and whether it
 // decides, and, asked for, the lines replaced or ended. A read: nothing stored. Every deciding model reads them as
-// `standingInstructionsFor` (`memory/ledger/instructions.ts`) gives them.
+// `standingInstructionsFor` (`memory/matters/instructions.ts`) gives them.
 
 /** The grant and refusal pairs `effectOf` reads, grant first. */
 const PAIRS: readonly (readonly [Effect, Effect])[] = [
@@ -85,7 +86,7 @@ const DEFAULT_ROWS = [
       default:
         "Normal, so Life holds cards during calls, events, or Focus and delivers them once you are free.",
       effect:
-        "Choose Interrupt me to notify right away, Limit interruptions to leave cards silent in your inbox, or Group into one for a single daily bundle at 9:00.",
+        "Choose Interrupt me to notify right away, Limit interruptions to let cards wait quietly in Life (Life's notifications only, not other apps'), or Group into one for a single daily bundle at 9:00.",
       title: "Card alerts",
       what: "Controls how Life notifies you when a card needs your answer.",
     },
@@ -102,10 +103,7 @@ const DEFAULT_ROWS = [
 function defaultsOf(
   live: readonly OwnerInstruction[],
   decision: ReturnType<typeof decidingIn>,
-  holds: Pick<
-    Required<Preferences>,
-    "cardDeadlineMarginHours" | "cardMaxHoldHours"
-  >
+  holds: Pick<Required<Preferences>, "cardDeadlineMarginHours">
 ) {
   return DEFAULT_ROWS.map(({ choices, effects, nullLabel, ...row }) => {
     const line = live.findLast(
@@ -116,7 +114,7 @@ function defaultsOf(
     );
     return {
       ...row,
-      caption: `Cards wait until you are free, up to ${holds.cardMaxHoldHours} hours, and never past ${holds.cardDeadlineMarginHours} hours before due.`,
+      caption: `Cards wait until you are free, up to ${CARD_MAX_HOLD_HOURS} hours, and never past ${holds.cardDeadlineMarginHours} hours before due.`,
       choices: choices.map((effect) => ({
         effect,
         label: effect ? EFFECT_LABELS[effect] : nullLabel,
@@ -212,7 +210,7 @@ async function readScopeNames() {
 
 /**
  * His instructions: those in force, grouped by what their code effect is about (an empty group left out), each `{id,
- * scope (his words), about, name, label, effect, text, said, at, until, via, deciding, overriddenFor}`; `query` keeps
+ * scope (his words), about, name, label, effect, text, understood, said, at, until, via, deciding, overriddenFor}`; `query` keeps
  * the lines whose name or words hold it, `scope` those whose scope words or subject are it; `history` adds the lines
  * replaced or ended (`replacedBy`), newest first; `effects`, every effect he can pick, in his words; `defaults`, his
  * default on Everything as Settings draws it (`defaultsOf`). One he deleted is in neither.
@@ -227,7 +225,7 @@ export async function readInstructionsView(
   const decision = decidingIn(live);
   const needle = q.query?.trim().toLowerCase();
   const shown = (i: OwnerInstruction) => {
-    const name = i.effect ? names.get(i.effect.about) : undefined;
+    const name = names.get(i.effect?.about ?? i.scope);
     return {
       ...(i.effect ? { about: i.effect.about } : {}),
       at: i.at,
@@ -238,6 +236,7 @@ export async function readInstructionsView(
       said: i.said,
       scope: i.scope,
       text: i.text,
+      ...(i.understood === undefined ? {} : { understood: i.understood }),
       ...(i.until ? { until: i.until } : {}),
       ...(i.via ? { via: i.via } : {}),
     };
@@ -246,10 +245,11 @@ export async function readInstructionsView(
     (!q.scope || i.scope === q.scope || i.effect?.about === q.scope) &&
     (!needle ||
       [
-        (i.effect && names.get(i.effect.about)) ?? "",
+        names.get(i.effect?.about ?? i.scope) ?? "",
         i.scope,
         i.text,
         i.said,
+        i.understood ?? "",
       ].some((w) => w.toLowerCase().includes(needle)));
   const groups = GROUPS.flatMap(([kind, title]) => {
     const lines = live

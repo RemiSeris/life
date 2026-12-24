@@ -1,0 +1,237 @@
+package com.ericedouard.life.pendant
+
+import android.Manifest
+import android.app.ForegroundServiceStartNotAllowedException
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.PowerManager
+import com.ericedouard.life.R
+import com.ericedouard.life.Store
+import com.ericedouard.life.connection.ComputerReach
+import com.ericedouard.life.push.tellNews
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/**
+ * The one `connectedDevice` foreground service that owns the pendant's link, for as long as sync is on: it holds it
+ * while the pendant records all the same, else connects, copies and lets go (`RingDrain.Drained.recordsWhileHeld`).
+ * A partial wakelock is held only while a copy moves; between copies the phone may sleep.
+ */
+class SyncService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var running: Job? = null
+
+    override fun onBind(intent: Intent?) = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        try {
+            startForeground(1, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        } catch (_: SecurityException) { // Nearby devices was taken back.
+            Store.of(this).reach.forget()
+            return stop()
+        } catch (_: ForegroundServiceStartNotAllowedException) { // Restarted by Android out of the background.
+            return stop()
+        }
+        // Android may start it again after he turned sync off: never past his word.
+        if (!Store.of(this).pendant.isSyncOn) return stop()
+        if (running == null) {
+            running = scope.launch {
+                val store = Store.of(this@SyncService)
+                store.pendant.change { it.copy(syncing = true, queued = store.outbox.count) }
+                launch { keepLink(store) }
+                launch { keepTelling(store) }
+            }
+        }
+        return START_STICKY
+    }
+
+    private fun stop(): Int {
+        stopSelf()
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        // What is held is let go within its minute.
+        scope.cancel()
+        Store.of(this).pendant.change { it.copy(syncing = false, link = PendantLink.Away, apartSince = null, failure = null, catchUp = null) }
+    }
+
+    /** A service stopped and started again may still be letting go: they never overlap. */
+    private suspend fun keepLink(store: Store) = linkLock.withLock {
+        val awake = wakeLock()
+        followLink(isBluetoothOn(this), store.pendant, store.pendantAlerts) { omi ->
+            val kind = store.pendant.kind
+            pendantKeeper(
+                store.pendant, store.pendantAlerts,
+                // Awake already as it connects: the phone may sleep again before the link is set up.
+                open = { GattLink.open(this, omi, kind, onConnected = { awake.acquire(AWAKE_MILLIS) }) },
+                serve = { link, settled ->
+                    when (kind) {
+                        PendantKind.Omi -> serveOmi(store, link, omi, awake, settled)
+                        PendantKind.Limitless -> serveLimitless(store, link, omi, awake, settled)
+                    }
+                },
+                rest = awake::release,
+            ).hold()
+        }
+    }
+
+    private suspend fun serveOmi(store: Store, link: GattLink, address: String, awake: PowerManager.WakeLock, settled: () -> Unit) {
+        val omi = OmiLink(link)
+        val copies = OmiCopies(
+            address, store.pendant, store.outbox, store.pendantAlerts,
+            stayAwake = { awake.acquire(AWAKE_MILLIS) }, upload = { UploadWorker.start(this, now = it) }, phoneFree = filesDir::getUsableSpace,
+        )
+        omi.listen()
+        var hearsTaps = false
+        while (copies.copy(omi, settled)) {
+            // Only of one that is held: another drops its audio while the phone holds it, so a tap could ask nothing.
+            if (!hearsTaps) omi.hearTaps {
+                val now = System.currentTimeMillis()
+                val source = Uploader.sourceOf(address)
+                pressed(store, Press("$source-$now", source, now), isPaused = false)
+            }
+            hearsTaps = true
+            awake.release()
+            link.whileUp { store.pendant.nextCopy.pause(LinkKeeper.COPY_EVERY_MILLIS, watchedMillis = watchedMillis()) }
+        }
+    }
+
+    private suspend fun serveLimitless(store: Store, link: GattLink, address: String, awake: PowerManager.WakeLock, settled: () -> Unit) {
+        val limitless = LimitlessLink(link)
+        limitless.listen()
+        LimitlessCopies(
+            address, store.pendant, store.outbox, store.pendantAlerts,
+            stayAwake = { awake.acquire(AWAKE_MILLIS) }, rest = awake::release, upload = { UploadWorker.start(this, now = it) },
+            pressed = { press, isPaused -> pressed(store, press, isPaused) }, phoneFree = filesDir::getUsableSpace, watchedMillis = ::watchedMillis,
+        ).serve(limitless, settled)
+    }
+
+    /** Said at once, sent at once, then what he said before it is copied as it lands on the pendant. Never waits: Android's own
+     * thread may call it. */
+    private fun pressed(store: Store, press: Press, isPaused: Boolean) {
+        // Its own: a copy that ends lets go of the link's.
+        wakeLock().acquire(PRESS_LOOKS.sum() + PRESS_REST_MILLIS)
+        scope.launch {
+            store.pendant.presses.add(press)
+            SystemPendantNotices(this@SyncService).pressed(press.at)
+            UploadWorker.start(this@SyncService, now = true)
+            // Paused, it recorded nothing to bring.
+            if (!isPaused) for (wait in PRESS_LOOKS) {
+                delay(wait)
+                store.pendant.nextCopy.ask()
+            }
+        }
+    }
+
+    /** What he looks at stays current, less often in battery saver. */
+    private fun watchedMillis() =
+        if (getSystemService(PowerManager::class.java).isPowerSaveMode) WATCHED_SAVER_MILLIS else WATCHED_MILLIS
+
+    /** Reads his thread every few minutes, beside Google's push: a push may be lost, or this phone may have no Play services, and only
+     * this hears a computer gone silent, told once (`ReachStore`). Unreachable or unpaired, the next turn looks again. */
+    private suspend fun keepTelling(store: Store) {
+        val awake = wakeLock()
+        while (true) {
+            var next = LinkKeeper.COPY_EVERY_MILLIS
+            store.api()?.let { api ->
+                awake.acquire(AWAKE_MILLIS)
+                val read = store.tellNews(api)
+                val isInDoubt = store.reach.heard(api.pairingId, read.exceptionOrNull(), store.network.isThere, System.currentTimeMillis())
+                if (isInDoubt) next = ComputerReach.DOWN_AFTER_MILLIS
+                awake.release()
+            }
+            delay(next)
+        }
+    }
+
+    /** Not reference-counted: released once is released, held or past its time. */
+    private fun wakeLock() = getSystemService(PowerManager::class.java)
+        .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "life:pendant").apply { setReferenceCounted(false) }
+
+    private fun notification(): Notification {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel("sync", "Sync", NotificationManager.IMPORTANCE_LOW))
+        return Notification.Builder(this, "sync")
+            .setSmallIcon(R.drawable.ic_mark)
+            .setContentTitle("Life")
+            .setContentText("Pendant sync is on")
+            .setContentIntent(pendantPage(this))
+            .setOngoing(true)
+            .build()
+    }
+
+    companion object {
+        private val linkLock = Mutex()
+        private const val AWAKE_MILLIS = 60_000L
+
+        /** The iPhone's looks after a press, and one more: the server hears a recording up to 3 s before its newest
+         * audio (`MARGIN_MS` in `apps/voice-server/src/thin-phone/page-processing.ts`). */
+        private val PRESS_LOOKS = listOf(0L, 1_800L, 1_600L, 2_600L)
+
+        /** For the last look's copy to begin: it keeps the phone awake itself. */
+        private const val PRESS_REST_MILLIS = 4_000L
+        private const val WATCHED_MILLIS = 10_000L
+        private const val WATCHED_SAVER_MILLIS = 30_000L
+
+        /** The one way in, from the app, a restart, an update or the pendant coming in range: only while the owner left sync on and
+         * Nearby devices is still granted. Started twice, it goes on as it was. */
+        fun start(context: Context) {
+            if (!mayRun(context)) return
+            try {
+                context.startForegroundService(Intent(context, SyncService::class.java))
+            } catch (_: ForegroundServiceStartNotAllowedException) {
+                // Out of the background without an exemption: opening the app starts it.
+            }
+        }
+
+        /** He asks: the copy due next comes now, and what waits goes up. */
+        fun syncNow(context: Context) {
+            start(context)
+            Store.of(context).pendant.nextCopy.ask()
+            UploadWorker.start(context, now = true)
+        }
+
+        fun mayRun(context: Context) =
+            mayRun(Store.of(context).pendant.isSyncOn) { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+
+        internal fun mayRun(isSyncOn: Boolean, isGranted: (String) -> Boolean) =
+            isSyncOn && isGranted(Manifest.permission.BLUETOOTH_SCAN) && isGranted(Manifest.permission.BLUETOOTH_CONNECT)
+    }
+}
+
+/** This phone forgets its pendant: never anything on it, and what the phone holds of it still uploads. */
+fun forgetPendant(context: Context, store: Store) {
+    store.pendant.recorder = null
+    store.pendantAlerts.forget()
+    PendantPresence.forget(context)
+    // What waited for its next recording goes now, on the pendant's own clock: that one may never come here.
+    UploadWorker.start(context, now = true)
+}
+
+/** Whether the phone couldn't store what came, whatever the pendant did. */
+internal fun LinkState.isPhones() = this is LinkState.Failed && (cause is IOException || cause is PhoneFull)
+
+/**
+ * A failed step, for the screen. A timeout inside it (itself a `CancellationException`) is a failure; the caller being
+ * stopped is not: it stops.
+ */
+internal suspend inline fun <T> attempt(block: () -> T): Result<T> =
+    runCatching(block).onFailure { if (it is CancellationException) currentCoroutineContext().ensureActive() }

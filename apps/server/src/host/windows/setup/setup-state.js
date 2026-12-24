@@ -1,10 +1,22 @@
 // The Windows setup page's state (`S`) and everything read off it alone: the steps, which are skipped, the sources,
 // the AI's picks and the command a pick runs. Its lists are the setup catalog's (`SETUP_CATALOG`). No drawing and no request here: `setup.js` does both.
 
+import { isAddressAnswerOff } from "./setup-address.js";
 import SETUP_CATALOG from "./setup-catalog.js";
-import { cleanPhone, E164, pageNow } from "./setup-steps.js";
+import {
+  cleanPhone,
+  E164,
+  invalidPhone,
+  isBackupSet,
+  pageNow,
+} from "./setup-steps.js";
 
-const MAC_ONLY = new Set(["full_disk_access", "messaging", "power", "unlock"]);
+/** The Mac's pages Windows has none of, each with why: any other page of the catalog must be here too. */
+export const MAC_ONLY = new Map([
+  ["full_disk_access", "Windows asks no permission to read his own files."],
+  ["power", "On Windows, Always on is on the About you page."],
+  ["unlock", "Unlocking from iPhone needs a macOS plug-in."],
+]);
 
 /** First-run pages on Windows in catalog order (`pair` follows `ai`; `address` and `agents` are outside-only). */
 export const FIRST_RUN_STEPS = SETUP_CATALOG.firstRunPages.filter(
@@ -39,17 +51,23 @@ export const S = {
   aiInterrupted: "",
   app: null,
   backupKey: null,
+  // The last read of a key he hasn't saved failed: the page says so, and asks again.
+  isKeyReadFailed: false,
   backupWhy: "",
   checkedFolders: false,
   checkingComputer: false,
+  checkingFar: false,
   checkingFolders: false,
   checkingPair: false,
   confirmingDeepSeek: false,
   web: null,
   webName: "",
-  webMessage: "",
+  webCheck: null,
+  webOwn: false,
+  webPassed: [],
+  webPhase: "picking",
+  webRefused: "",
   webState: "",
-  checkedName: "",
   // The foot's running answer (`busy()` in `setup.js`): null when none runs.
   busy: null,
   code: "",
@@ -77,16 +95,26 @@ export const S = {
   folder: null,
   folders: [],
   hasBackup: false,
+  // `backup check` answered: until then "not ready" is not known.
+  checkedBackup: false,
   ints: [],
   keepsAwake: storage?.getItem("keepsAwake") !== "false",
   key: "",
   langs: {},
+  // The pills started from his saved languages, or from this PC's when none are saved.
+  langsRead: false,
+  // His choice to send the languages this PC doesn't cover to the cloud, beside `speechChoice`'s model.
+  isCloudForOthers: false,
+  // The Messaging page was reached from Sources, so Back leads there.
+  isAfterSources: storage?.getItem("afterSources") === "true",
   link: "",
   loadingCode: false,
   lost: false,
   markSvg: "",
   name: "",
   needsAI: false,
+  // Life has an AI already: the new pick is saved only once its sign-in worked, so a cancel or a quit keeps the old one.
+  keepsAI: false,
   openedUrl: "",
   origin: "",
   originWhy: "",
@@ -101,6 +129,10 @@ export const S = {
   qrFailed: false,
   reportWanted: null,
   returnStep: "",
+  // "Let your computer reach you": what Windows allows, and the parts asked on this visit, in order, and whether he turned it on in it.
+  screenAccess: null,
+  screenAsked: [],
+  screenTurnedOn: false,
   rowWhy: {},
   saveWhy: "",
   settings: {},
@@ -177,25 +209,22 @@ export const started = () => S.app?.started === true;
 
 /** Where his words go, and what each costs: the AI's picks from the latest `/app` refresh, falling back to the initial catalog. */
 export const AI_PICKS = SETUP_CATALOG.aiPicks;
-// Only offer standalone memory accounts on Windows. The combined plan requires a separate agent route.
 export const aiPicks = () =>
-  (S.app?.setup?.aiPicks ?? AI_PICKS)
-    .filter((pick) => ["claude", "codex", "openrouter"].includes(pick.id))
-    .map((pick) => {
-      if (pick.id === "claude") {
-        return {
-          ...pick,
-          line: "Use your Claude Pro or Max plan. Your words go to Anthropic.",
-        };
-      }
-      if (pick.id === "codex") {
-        return {
-          ...pick,
-          line: "Use your ChatGPT plan. Your words go to OpenAI.",
-        };
-      }
-      return pick;
-    });
+  (S.app?.setup?.aiPicks ?? AI_PICKS).map((pick) => {
+    if (pick.id === "claude") {
+      return {
+        ...pick,
+        line: "Use your Claude Pro or Max plan. Your words go to Anthropic.",
+      };
+    }
+    if (pick.id === "codex") {
+      return {
+        ...pick,
+        line: "Use your ChatGPT plan. Your words go to OpenAI.",
+      };
+    }
+    return pick;
+  });
 
 /** The PC's own language, named in English: what `init --language` writes his memory in. */
 export function memoryLanguage() {
@@ -219,6 +248,7 @@ export function isKnown(id) {
     case "far": {
       return aiIntegration()?.howFarBack?.picked !== undefined;
     }
+    case "computer_screen":
     case "you": {
       return started();
     }
@@ -251,11 +281,14 @@ export const live = () => {
 };
 
 /** Saving an answer can remove the current page before the next page is selected. Returns null past the last step.
- * `far` stays inline inside the deferred source-connection flow (`sources -> far`) when sources are enabled and no
+ * `far` stays inline inside the deferred source-connection flow (`sources -> messaging -> far`) when sources are enabled and no
  * historical range has been picked yet. */
 export function nextStep() {
   const current = stepNow();
-  if (current === "sources" && hasEnabledSources() && !isKnown("far")) {
+  if (current === "sources") {
+    return "messaging";
+  }
+  if (current === "messaging" && hasEnabledSources() && !isKnown("far")) {
     return "far";
   }
   const at = FIRST_RUN_STEPS.indexOf(current);
@@ -269,6 +302,7 @@ export function nextStep() {
  * Before initialization (`started === false`), AI cannot be reached before YouStep has disclosed Always On power. */
 export function stepNow() {
   const all = live();
+  /** @type {string} */
   let candidate;
   if (
     S.explicitStep !== "" &&
@@ -286,25 +320,82 @@ export function stepNow() {
   return candidate;
 }
 
+/** Whether the foot's one answer can't be pressed: one runs, Life stopped answering (closing the finished page needs no
+ * answer from it), his details aren't complete, or he picked no folder for the copy yet. */
+export function isAnswerOff() {
+  const { backupKey, busy, done, folder, lost, name, phone } =
+    /** @type {{ backupKey: string | null, busy: object | null, done: boolean, folder: object | null, lost: boolean, name: string, phone: string }} */ (
+      /** @type {unknown} */ (S)
+    );
+  return (
+    busy !== null ||
+    (lost && !done) ||
+    (stepNow() === "backup" &&
+      !done &&
+      (backupKey ?? "") === "" &&
+      folder === null &&
+      !isBackupSet(S)) ||
+    (stepNow() === "address" &&
+      !done &&
+      isAddressAnswerOff(
+        /** @type {Parameters<typeof isAddressAnswerOff>[0]} */ (
+          /** @type {unknown} */ (S)
+        )
+      )) ||
+    (stepNow() === "you" && (name.trim() === "" || invalidPhone(phone)))
+  );
+}
+
 /** The step's place among the ones he still has to answer. */
 export const stepAt = () => live().indexOf(String(stepNow()));
 
-/** Progress dots shown in the footer: first-run steps during initial setup, `sources -> far` during deferred source
+const sourceFlow = /** @type {{ isAfterSources: boolean }} */ (
+  /** @type {unknown} */ (S)
+);
+
+/** Kept through a reload, as the step is. @param {boolean} isAfterSources */
+export function keepAfterSources(isAfterSources) {
+  sourceFlow.isAfterSources = isAfterSources;
+  storage?.setItem("afterSources", String(isAfterSources));
+}
+
+/** The Messaging page reached from Sources: it has a Back and the flow's dots; opened by itself it has neither. */
+export const isInSourceFlow = () =>
+  stepNow() === "messaging" && sourceFlow.isAfterSources;
+
+/** A page opened by itself (the closing screen, the tray, a Mac step): Back has nowhere to go, and its answer closes it. The
+ * computer's screen is one of setup's pages too: alone once Life is set up. */
+export const isAlone = () => {
+  const { explicitStep } = /** @type {{ explicitStep: string }} */ (S);
+  return (
+    explicitStep !== "" &&
+    explicitStep === stepNow() &&
+    explicitStep !== "far" &&
+    !isInSourceFlow() &&
+    (!FIRST_RUN_STEPS.some((step) => step === explicitStep) ||
+      (explicitStep === "computer_screen" && started()))
+  );
+};
+
+/** Progress dots shown in the footer: first-run steps during initial setup, `sources -> messaging -> far` during deferred source
  * connection, and empty on standalone outside pages (backup, langs, address, agents). */
 export function progressSteps() {
   const current = String(stepNow());
   if (
     !FIRST_RUN_STEPS.some((id) => id === "sources") &&
-    (current === "sources" || current === "far")
+    (current === "sources" || current === "far" || isInSourceFlow())
   ) {
     return isKnown("far") || !hasEnabledSources()
-      ? ["sources"]
-      : ["sources", "far"];
+      ? ["sources", "messaging"]
+      : ["sources", "messaging", "far"];
   }
   const { explicitStep } = /** @type {{ explicitStep: string }} */ (
     /** @type {unknown} */ (S)
   );
-  if (explicitStep !== "" && !FIRST_RUN_STEPS.some((id) => id === current)) {
+  if (
+    isAlone() ||
+    (explicitStep !== "" && !FIRST_RUN_STEPS.some((id) => id === current))
+  ) {
     return [];
   }
   return live();
@@ -325,18 +416,31 @@ export function sources() {
   ];
 }
 
+/** The messaging networks setup signs in through a bridge. */
+export function messagingApps() {
+  const { ints } =
+    /** @type {{ ints: { group?: string, id: string, state?: string }[] }} */ (
+      /** @type {unknown} */ (S)
+    );
+  return ints.filter((x) => x.group === "messaging");
+}
+
 export const hasEnabledSources = () => {
   const { settings } = /** @type {{ settings?: { sources?: string[] } }} */ (
     /** @type {unknown} */ (S)
   );
   return (
     (settings?.sources?.includes("whatsapp") ?? false) ||
-    sources().some((x) => x.state !== "off")
+    sources().some((x) => x.state !== "off") ||
+    messagingApps().some((x) => x.state !== "off")
   );
 };
 
 /** The cloud a copy would go to, by the folder's first name: what may never read his key. */
-export const provider = () => S.folder?.name?.split(" ")[0] ?? "Life";
+export const provider = () => {
+  const { folder } = /** @type {{ folder: { name?: string } | null }} */ (S);
+  return folder?.name?.split(" ")[0] ?? "your cloud";
+};
 
 /** The range "How far back" would read from: Life's pick from the server until he picks another. */
 export function picked() {
@@ -390,6 +494,23 @@ export function aiCommand() {
 export const creditsDone = () =>
   aiIntegration()?.requirements.some((r) => r.kind === "credits" && r.done) ===
   true;
+
+/** Whether Life has an AI to keep until a new one is signed in: one that waits on him was never signed in, unless all
+ * it lacks is a balance nobody could read. */
+export const hasAiToKeep = () => {
+  const ai =
+    /** @type {{ requirements?: { isUnread?: boolean, kind: string }[], state?: string } | undefined} */ (
+      /** @type {unknown} */ (aiIntegration())
+    );
+  return (
+    started() &&
+    ai?.state !== "off" &&
+    (ai?.state !== "waiting_on_user" ||
+      ai.requirements?.some(
+        (r) => r.kind === "credits" && r.isUnread === true
+      ) === true)
+  );
+};
 
 /** Why Windows cannot show a phone pairing QR yet, as computed by the setup server (`phonePairProblemOf`). */
 export function phoneOriginProblem() {

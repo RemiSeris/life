@@ -1,0 +1,715 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+
+import { Hono } from "hono";
+import { z } from "zod";
+
+import type { Admitted } from "./auth";
+import type { ComputerScreenDeps } from "./computer-screen";
+import { createComputerScreen } from "./computer-screen";
+import { computerScreenRoutes } from "./computer-screen-routes";
+import type { PipeStream } from "./mac-link";
+import { pipe } from "./mac-link";
+import { createPromotableGateway } from "./minimal-gateway";
+
+// His computer on his phone, over the real `pipe` and a real listener, with a made-up `life-screen`: it writes what it
+// is told to a file, shows two pictures, and leaves as its first line says.
+
+const secondsIn = (path: string, limit: RegExp) => {
+  const found = limit.exec(
+    readFileSync(join(import.meta.dir, "../../../../..", path), "utf8")
+  )?.[1];
+  if (found === undefined) {
+    throw new Error(`${path} no longer says its limit as ${limit}`);
+  }
+  return Number(found);
+};
+/** How long the real helpers wait for a word before they end a view themselves: the shorter of the two. */
+const HELPER_SILENCE_MS =
+  1000 *
+  Math.min(
+    secondsIn(
+      "apps/windows-screen/src/view.rs",
+      /LONGEST_SILENCE: f64 = ([\d.]+)/u
+    ),
+    secondsIn(
+      "apps/mac/Sources/LifeScreen/ScreenView.swift",
+      /longestSilence = ([\d.]+)/u
+    )
+  );
+
+const HELPER = `
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+const [log, verb] = process.argv.slice(2);
+const say = (line) => appendFileSync(log, line + "\\n");
+const frame = (kind, content) => {
+  const head = Buffer.alloc(5);
+  head.writeUInt32BE(content.length + 1);
+  head[4] = kind;
+  process.stdout.write(Buffer.concat([head, content]));
+};
+const picture = (seq, bytes = 8) => {
+  const content = Buffer.alloc(4 + bytes);
+  content.writeUInt32BE(seq);
+  frame(seq === 1 ? 3 : 4, content);
+};
+process.stdout.on("error", () => undefined);
+if (verb === "release") { say("release"); process.exit(0); }
+if (verb === "still") { say("still"); frame(7, Buffer.from("a small picture")); process.exit(0); }
+const clock = () => (existsSync(log + ".now") ? Number(readFileSync(log + ".now", "utf8")) : 0);
+let heard = clock();
+say("start");
+const silence = setInterval(() => {
+  const now = clock();
+  if (now - heard > ${HELPER_SILENCE_MS}) {
+    frame(5, Buffer.from('{"why":"closed"}'));
+    clearInterval(silence);
+  }
+  writeFileSync(log + ".seen", String(now));
+}, 5);
+silence.unref();
+while (existsSync(log + ".late")) { await Bun.sleep(5); }
+picture(1);
+let rest = "";
+for await (const chunk of process.stdin) {
+  rest += chunk;
+  const lines = rest.split("\\n");
+  rest = lines.pop();
+  for (const line of lines) {
+    say(line);
+    heard = clock();
+    const { display } = JSON.parse(line);
+    if (display === 66) { frame(5, Buffer.from('{"why":"stopped"}')); }
+    if (display === 77) { process.exit(3); }
+    if (display === 88) { process.stdout.write(Buffer.from([0xff, 0xff, 0xff, 0xff, 1])); }
+    if (display === 99) { for (let i = 2; i < 12; i += 1) { picture(i, 1_000_000); } }
+  }
+}
+say("let go");
+`;
+
+const PHONE = { clientId: "phone", extra: { phone: true } };
+
+type Extra = Record<string, unknown>;
+
+const Who = z.object({
+  clientId: z.string(),
+  expiresAt: z.number().optional(),
+  extra: z.record(z.string(), z.unknown()).optional(),
+});
+const End = z.object({ why: z.string() });
+
+/** The end of `got`'s head, then its whole frames. */
+const framesIn = (got: Buffer) => {
+  const [head = ""] = got.toString("latin1").split("\r\n\r\n", 1);
+  const found: { content: Buffer; kind: number }[] = [];
+  let from = head.length + 4;
+  while (got.length >= from + 5) {
+    const size = got.readUInt32BE(from);
+    found.push({
+      content: got.subarray(from + 5, from + 4 + size),
+      kind: got[from + 4] ?? 0,
+    });
+    from += 4 + size;
+  }
+  return found;
+};
+
+/** The routes behind a made-up admission on a real listener, and a phone reaching them through the real `pipe`. */
+function rig(change: Partial<ComputerScreenDeps> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "life-screen-"));
+  const log = join(dir, "log");
+  const helper = join(dir, "life-screen.mjs");
+  writeFileSync(log, "");
+  writeFileSync(helper, HELPER);
+  const at = { now: 0 };
+  let check = () => undefined as void;
+  const recorded: string[] = [];
+  const screen = createComputerScreen({
+    command: () => [process.execPath, helper, log],
+    every: (_, run) => {
+      check = run;
+      return () => {
+        check = () => undefined;
+      };
+    },
+    isLocked: () => Promise.resolve(false),
+    isOn: () => true,
+    isPaired: () => true,
+    now: () => at.now,
+    record: (what: string) => {
+      recorded.push(what);
+    },
+    ...change,
+  });
+  const routes = new Hono<Admitted>()
+    .use((c, next) => {
+      const who = Who.parse(JSON.parse(c.req.header("x-who") ?? ""));
+      c.set("auth", { scopes: [], token: "t", ...who });
+      return next();
+    })
+    .route("/", computerScreenRoutes(screen));
+  const gateway = createPromotableGateway(new Hono().route("/", routes), 0);
+  const port = gateway.port ?? 0;
+  open.push(gateway);
+
+  /** One exchange over the Mac link: its status, headers and frames as they come, and how its stream ended. */
+  const exchange = (
+    method: string,
+    path: string,
+    who: Extra = PHONE,
+    body?: unknown
+  ) => {
+    const payload = body === undefined ? "" : JSON.stringify(body);
+    const request = Buffer.from(
+      `${method} ${path} HTTP/1.0\r\nHost: life\r\nConnection: close\r\nX-Who: ${JSON.stringify(who)}\r\nContent-Length: ${payload.length}\r\n\r\n${payload}`
+    );
+    const answer = new PassThrough({ highWaterMark: 64 * 1024 * 1024 });
+    let isSent = false;
+    let isLost = false;
+    const ends: string[] = [];
+    const stream: PipeStream = {
+      recv: {
+        read: () => {
+          const piece = isSent ? [] : [...request];
+          isSent = true;
+          return Promise.resolve(piece);
+        },
+        stop: () => Promise.resolve(),
+      },
+      send: {
+        finish: () => {
+          ends.push("finish");
+          answer.end();
+          return Promise.resolve();
+        },
+        reset: () => {
+          ends.push("reset");
+          answer.end();
+          return Promise.resolve();
+        },
+        writeAll: (bytes) => {
+          if (isLost) {
+            return Promise.reject(new Error("the phone is gone"));
+          }
+          answer.write(Buffer.from(bytes));
+          return Promise.resolve();
+        },
+      },
+    };
+    const done = pipe(stream, port);
+    return {
+      done,
+      ends,
+      lose: () => {
+        isLost = true;
+      },
+      reader: answer[Symbol.asyncIterator](),
+    };
+  };
+  /** One still: its status and what it says. */
+  const still = async (who: Extra = PHONE) => {
+    const sent = exchange("GET", "/computer-screen/still", who);
+    let all = "";
+    for await (const chunk of { [Symbol.asyncIterator]: () => sent.reader }) {
+      all += String(chunk);
+    }
+    const [head = "", body = ""] = all.split("\r\n\r\n");
+    return {
+      body,
+      head: head.toLowerCase(),
+      status: Number(all.split(" ")[1]),
+    };
+  };
+  const post = async (batch: Extra, who: Extra = PHONE) => {
+    const sent = exchange("POST", "/computer-screen/input", who, batch);
+    let all = "";
+    for await (const chunk of { [Symbol.asyncIterator]: () => sent.reader }) {
+      all += String(chunk);
+    }
+    return Number(all.split(" ")[1]);
+  };
+  /** A view opened, once its first picture came. */
+  const view = async (who: Extra = PHONE) => {
+    const opened = exchange("GET", "/computer-screen", who);
+    const got: Buffer[] = [];
+    const more = async () => {
+      const next: IteratorResult<unknown> = await opened.reader.next();
+      if (next.value instanceof Buffer) {
+        got.push(next.value);
+      }
+      return next.done !== true;
+    };
+    const frames = () => framesIn(Buffer.concat(got));
+    while (frames().length === 0 && (await more())) {
+      // The first frame is on its way.
+    }
+    const id =
+      /x-life-view: (\S+)/iu.exec(Buffer.concat(got).toString("latin1"))?.[1] ??
+      "";
+    return {
+      ...opened,
+      id,
+      /** The view's last word, once its stream ended. */
+      why: async () => {
+        while (await more()) {
+          // Read to its end.
+        }
+        const last = frames().at(-1);
+        return last?.kind === 5
+          ? End.parse(JSON.parse(last.content.toString())).why
+          : undefined;
+      },
+    };
+  };
+  return {
+    at,
+    exchange,
+    helper: () => readFileSync(log, "utf8").trim().split("\n"),
+    /** The clock moves on, and the helper acts on it before the host does. */
+    isNow: async (now: number) => {
+      at.now = now;
+      writeFileSync(`${log}.now`, String(now));
+      while (
+        !existsSync(`${log}.seen`) ||
+        readFileSync(`${log}.seen`, "utf8") !== String(now)
+      ) {
+        await Bun.sleep(5);
+      }
+      // What it said then is on its way to the host.
+      await Bun.sleep(20);
+      check();
+    },
+    /** Its helper holds its first picture back, until `false`. */
+    isLate: (is: boolean) =>
+      is ? writeFileSync(`${log}.late`, "") : rmSync(`${log}.late`),
+    port,
+    post,
+    recorded,
+    screen,
+    still,
+    tick: () => check(),
+    view,
+  };
+}
+
+const open: { stop: () => void }[] = [];
+afterEach(() => {
+  for (const gateway of open.splice(0)) {
+    gateway.stop();
+  }
+});
+
+/** Waits for the helper of the view that just ended: a new view starts only once it is gone. */
+const helperGone = async (r: ReturnType<typeof rig>) => {
+  const next = r.screen.open({ clientId: "after" });
+  next.close("closed");
+  await next.gone;
+};
+
+test("computer-screen-callers: an agent, another paired app, and his phone's own token off the Mac link reach no route", async () => {
+  const r = rig();
+  const callers = [
+    { clientId: "agent", extra: { agent: "coder" } },
+    { clientId: "agent", extra: { agent: "coder", phone: true } },
+    { clientId: "app", extra: {} },
+    { clientId: "app" },
+  ];
+  for (const who of callers) {
+    for (const [method, path] of [
+      ["GET", "/computer-screen"],
+      ["GET", "/computer-screen/still"],
+      ["POST", "/computer-screen/input"],
+    ] as const) {
+      const sent = r.exchange(method, path, who, {});
+      const first: IteratorResult<unknown> = await sent.reader.next();
+      expect(String(first.value)).toStartWith("HTTP/1.1 403");
+    }
+  }
+  // The tunnel, or anyone on this computer, holding his phone's own token.
+  const headers = { "x-who": JSON.stringify(PHONE) };
+  const url = `http://127.0.0.1:${r.port}/computer-screen`;
+  expect((await fetch(url, { headers })).status).toBe(403);
+  expect((await fetch(`${url}/still`, { headers })).status).toBe(403);
+  expect(
+    (await fetch(`${url}/input`, { body: "{}", headers, method: "POST" }))
+      .status
+  ).toBe(403);
+  expect(r.helper()).toEqual([""]);
+});
+
+test("computer-screen-batches: numbered batches act once and in order, for the open view alone", async () => {
+  const r = rig();
+  const view = await r.view();
+  const click = {
+    button: "left",
+    clicks: 1,
+    isDown: true,
+    kind: "button",
+    x: 0.5,
+    y: 0.25,
+  };
+  expect(await r.post({ batch: 2, inputs: [click], view: view.id })).toBe(409);
+  const first = {
+    ack: 1,
+    batch: 1,
+    display: 1,
+    inputs: [click],
+    view: view.id,
+  };
+  // The same batch twice at once, as a phone retrying a lost answer sends it.
+  expect(await Promise.all([r.post(first), r.post(first)])).toEqual([200, 200]);
+  expect(
+    await r.post({
+      batch: 2,
+      inputs: [{ key: "c", kind: "key", modifiers: ["command"] }],
+      view: view.id,
+    })
+  ).toBe(200);
+  expect(await r.post(first)).toBe(200);
+
+  for (const refused of [
+    { batch: 3, view: "another-view" },
+    { batch: 3, inputs: [{ kind: "shell", text: "x" }], view: view.id },
+    { batch: 3, inputs: [{ kind: "move", x: 2, y: 0 }], view: view.id },
+    { batch: 3, extra: 1, view: view.id },
+    { batch: 0, view: view.id },
+  ]) {
+    expect([400, 409]).toContain(await r.post(refused));
+  }
+  // Another phone of his does not drive this one's view.
+  expect(
+    await r.post({ batch: 3, view: view.id }, { ...PHONE, clientId: "other" })
+  ).toBe(409);
+
+  expect(await r.post({ batch: 9, end: true, view: view.id })).toBe(200);
+  expect(await view.why()).toBe("closed");
+  expect(view.ends).toEqual(["finish"]);
+  expect(await r.post({ batch: 3, view: view.id })).toBe(409);
+  await helperGone(r);
+  expect(
+    r.helper().map((l): unknown => (l.startsWith("{") ? JSON.parse(l) : l))
+  ).toEqual([
+    "start",
+    { ack: 1, display: 1, inputs: [click] },
+    { inputs: [{ key: "c", kind: "key", modifiers: ["command"] }] },
+    "let go",
+  ]);
+  expect(r.recorded).toEqual([
+    "saw and controlled the computer from his phone for under a minute (closed)",
+  ]);
+});
+
+describe("computer-screen-ends: every way a view ends ends its helper, and the phone hears why", () => {
+  const cases: {
+    act: (
+      r: ReturnType<typeof rig>,
+      view: Awaited<ReturnType<ReturnType<typeof rig>["view"]>>
+    ) => unknown;
+    change?: Partial<ComputerScreenDeps>;
+    name: string;
+    who?: Extra;
+    why: string | undefined;
+  }[] = [
+    {
+      act: (r) => {
+        r.at.now = 9000;
+        r.tick();
+        r.at.now = 10_001;
+        r.tick();
+      },
+      name: "no word from the phone for ten seconds",
+      why: "closed",
+    },
+    {
+      act: (r) => r.tick(),
+      name: "the token's end",
+      who: { ...PHONE, expiresAt: 1 },
+      why: "expired",
+    },
+    {
+      act: (r) => r.tick(),
+      change: { isPaired: () => false },
+      name: "a revoked phone",
+      why: "revoked",
+    },
+    {
+      act: (r) => r.tick(),
+      change: {
+        isPaired: () => {
+          throw new Error("unreadable");
+        },
+      },
+      name: "sign-in state that can't be read",
+      why: "failed",
+    },
+    {
+      act: (r, view) => r.post({ batch: 1, display: 66, view: view.id }),
+      name: "Stop on the computer",
+      why: "stopped",
+    },
+    {
+      act: (r, view) => r.post({ batch: 1, display: 88, view: view.id }),
+      name: "a frame too large",
+      why: "failed",
+    },
+    {
+      act: (r, view) => r.post({ batch: 1, display: 99, view: view.id }),
+      name: "pictures past what the phone takes",
+      why: "failed",
+    },
+  ];
+  for (const { act, change, name, who, why } of cases) {
+    test(name, async () => {
+      const r = rig(change);
+      const view = await r.view(who);
+      await act(r, view);
+      expect(await view.why()).toBe(why);
+      expect(view.ends).toEqual(["finish"]);
+      await helperGone(r);
+      expect(r.helper().at(-1)).toBe("let go");
+      expect(r.recorded).toHaveLength(1);
+    });
+  }
+
+  test("a second viewer: the first helper is gone before the next starts", async () => {
+    const r = rig();
+    const first = await r.view();
+    const second = await r.view({ ...PHONE, clientId: "other" });
+    expect(await first.why()).toBe("another");
+    expect(r.helper()).toEqual(["start", "let go", "start"]);
+    expect(
+      await r.post(
+        { batch: 1, end: true, view: second.id },
+        {
+          ...PHONE,
+          clientId: "other",
+        }
+      )
+    ).toBe(200);
+    expect(await second.why()).toBe("closed");
+    await helperGone(r);
+  });
+
+  test("a dropped phone", async () => {
+    const r = rig();
+    const view = await r.view();
+    view.lose();
+    // The next picture finds the phone gone.
+    await r.post({ batch: 1, display: 99, view: view.id });
+    await view.done;
+    await helperGone(r);
+    expect(r.helper().at(-1)).toBe("let go");
+  });
+
+  test("a helper that died: what it held is let go for it", async () => {
+    const r = rig();
+    const view = await r.view();
+    await r.post({ batch: 1, display: 77, view: view.id });
+    expect(await view.why()).toBe("failed");
+    await helperGone(r);
+    expect(r.helper().at(-1)).toBe("release");
+  });
+});
+
+test("computer-screen-opening: the phone's ten seconds don't start before the helper, and the wait before it has its own end", async () => {
+  const lock = Promise.withResolvers<boolean>();
+  const asked = Promise.withResolvers<void>();
+  const isLocked = () => {
+    asked.resolve();
+    return lock.promise;
+  };
+  const r = rig({ isLocked });
+  const opening = r.view();
+  await asked.promise;
+  // The view before it took its longest to leave.
+  r.at.now = 11_000;
+  r.tick();
+  lock.resolve(false);
+  const view = await opening;
+  r.at.now = 20_900;
+  r.tick();
+  expect(await r.post({ batch: 1, view: view.id })).toBe(200);
+  r.at.now = 30_901;
+  r.tick();
+  expect(await view.why()).toBe("closed");
+  await helperGone(r);
+
+  const stuck = Promise.withResolvers<boolean>();
+  const reached = Promise.withResolvers<void>();
+  const never = rig({
+    isLocked: () => {
+      reached.resolve();
+      return stuck.promise;
+    },
+  });
+  const waiting = never.view();
+  await reached.promise;
+  never.at.now = 15_001;
+  never.tick();
+  expect(await (await waiting).why()).toBe("failed");
+  stuck.resolve(false);
+  await helperGone(never);
+  expect(never.helper()).toEqual([""]);
+});
+
+const hasStarted = async (r: ReturnType<typeof rig>) => {
+  while (r.helper()[0] !== "start") {
+    await Bun.sleep(5);
+  }
+};
+
+test("computer-screen-slow-start: a computer slow to its first picture is waited for, then the phone has its ten seconds", async () => {
+  const slow = rig();
+  slow.isLate(true);
+  const opening = slow.view();
+  await hasStarted(slow);
+  await slow.isNow(14_900);
+  slow.isLate(false);
+  const view = await opening;
+  // The phone's ten seconds start with that picture, the helper's own limit notwithstanding.
+  await slow.isNow(24_800);
+  expect(await slow.post({ ack: 1, batch: 1, view: view.id })).toBe(200);
+  await slow.isNow(34_801);
+  expect(await view.why()).toBe("closed");
+});
+
+test("computer-screen-no-picture: a computer that gives no picture says it failed, never that he closed it", async () => {
+  const none = rig();
+  none.isLate(true);
+  const waiting = none.view();
+  await hasStarted(none);
+  // The host looks once a second: at its latest, and after the helper did.
+  await none.isNow(16_000);
+  expect(await (await waiting).why()).toBe("failed");
+  none.isLate(false);
+  await helperGone(none);
+});
+
+test("computer-screen-no-capture: a locked screen, one that can't be read, and a computer with no helper start nothing", async () => {
+  for (const [change, why] of [
+    [{ isLocked: () => Promise.resolve(true) }, "locked"],
+    [{ isLocked: () => Promise.resolve(null) }, "locked"],
+    [{ isLocked: () => Promise.reject(new Error("no ioreg")) }, "failed"],
+    [{ command: () => undefined }, "unsupported"],
+    [{ command: () => ["/nowhere/life-screen"] }, "failed"],
+  ] as const) {
+    const r = rig(change);
+    const view = await r.view();
+    expect(await view.why()).toBe(why);
+    expect(r.helper()).toEqual([""]);
+    expect(r.recorded).toEqual([]);
+  }
+});
+
+test("computer-screen-off: turned off, nothing starts; turned off while he looks, the view ends", async () => {
+  let isOn = false;
+  const r = rig({ isOn: () => isOn });
+  expect(await (await r.view()).why()).toBe("off");
+  expect(r.helper()).toEqual([""]);
+  expect(r.recorded).toEqual([]);
+
+  isOn = true;
+  const view = await r.view();
+  isOn = false;
+  r.tick();
+  expect(await view.why()).toBe("off");
+  await helperGone(r);
+});
+
+test("computer-still-beside-a-view: stills leave an open view alone, are taken one at a time and write no line", async () => {
+  const r = rig();
+  const view = await r.view();
+  const stills = await Promise.all([r.still(), r.still()]);
+  for (const { body, head, status } of stills) {
+    expect(status).toBe(200);
+    expect(body).toContain("a small picture");
+    expect(head).toContain("content-type: image/jpeg");
+    expect(head).toContain("cache-control: no-store");
+  }
+  // Asked twice at once, taken once; the view still takes his hands.
+  expect(r.helper()).toEqual(["start", "still"]);
+  expect(await r.post({ batch: 1, view: view.id })).toBe(200);
+  expect(r.recorded).toEqual([]);
+
+  expect(await r.post({ batch: 2, end: true, view: view.id })).toBe(200);
+  expect(await view.why()).toBe("closed");
+  await helperGone(r);
+  expect(r.recorded).toHaveLength(1);
+});
+
+test("computer-still-refused: off, locked, a lock that can't be read and no helper take no picture, and say why", async () => {
+  for (const [change, why] of [
+    [{ isOn: () => false }, "off"],
+    [{ isLocked: () => Promise.resolve(true) }, "locked"],
+    [{ isLocked: () => Promise.resolve(null) }, "locked"],
+    [{ isLocked: () => Promise.reject(new Error("no ioreg")) }, "failed"],
+    [{ command: () => undefined }, "unsupported"],
+    [{ command: () => ["/nowhere/life-screen"] }, "failed"],
+  ] as const) {
+    const r = rig(change);
+    const { body, status } = await r.still();
+    expect(status).toBe(409);
+    expect(body).toContain(why);
+    expect(r.helper()).toEqual([""]);
+    expect(r.recorded).toEqual([]);
+  }
+
+  // Turned off while it was being taken: the picture goes nowhere.
+  const asked = [true, false];
+  const r = rig({ isOn: () => asked.shift() ?? false });
+  expect(await r.still()).toMatchObject({ status: 409 });
+  expect(r.helper()).toEqual(["still"]);
+});
+
+test("computer-still-lapsed: a phone revoked, or whose token ran out, while the picture is taken gets nothing of it", async () => {
+  let isPaired = true;
+  const revoked = rig({
+    // Revoked once the taking began.
+    isLocked: () => {
+      isPaired = false;
+      return Promise.resolve(false);
+    },
+    isPaired: () => isPaired,
+  });
+  const unreadable = rig({
+    isPaired: () => {
+      throw new Error("unreadable");
+    },
+  });
+  for (const [r, who, why] of [
+    [revoked, PHONE, "revoked"],
+    [rig(), { ...PHONE, expiresAt: 1 }, "expired"],
+    [unreadable, PHONE, "failed"],
+  ] as const) {
+    const { body, status } = await r.still(who);
+    expect(status).toBe(409);
+    expect(body).toContain(why);
+    expect(body).not.toContain("picture");
+    expect(r.helper()).toEqual(["still"]);
+  }
+});
+
+test("computer-still-hung: a helper that never answers is killed at its limit, and the next still is taken", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "life-still-"));
+  const helper = join(dir, "life-screen.mjs");
+  writeFileSync(helper, HELPER);
+  let command = [process.execPath, "-e", "setInterval(() => undefined, 1000)"];
+  // Long enough for the real one to start on a busy computer.
+  const r = rig({ command: () => command, stillMs: 3000 });
+  const hung = await r.still();
+  expect(hung.status).toBe(409);
+  expect(hung.body).toContain("failed");
+
+  command = [process.execPath, helper, join(dir, "log")];
+  expect((await r.still()).status).toBe(200);
+}, 20_000);

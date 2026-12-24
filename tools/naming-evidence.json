@@ -168,7 +168,7 @@
     },
     "sha256": "f994f84cd4e8a58e8dfa2e8c8cbc68e82a807b489ceb8692aa0811011cac8101"
   },
-  "apps/server/src/host/owner-requests/life-thread.ts": {
+  "apps/server/src/host/life-thread/life-thread.ts": {
     "contracts": {
       "n4-network-reach-ok": "non-network-status"
     },
@@ -192,7 +192,7 @@
     },
     "sha256": "c9a3a3ace7cced5d95886aafa9b4538962e25ecb5b1f32fdec10fb1666b9c3f1"
   },
-  "apps/server/src/host/watcher/job-status.test.ts": {
+  "apps/server/src/host/health/job-status.test.ts": {
     "contracts": {
       "n4-cost-fields": "ordinary-language-or-other-field"
     },
@@ -246,7 +246,7 @@
     },
     "sha256": "e7d070e299dfc8a1c8991935d3b623e127cc45de5636a13d50b4cff3b47d589c"
   },
-  "apps/server/src/sources/voice-server/voice-server-spending.ts": {
+  "apps/server/src/voice-server/voice-server-spending.ts": {
     "contracts": {
       "n4-cost-fields": "speech-billing-outcome"
     },
@@ -257,12 +257,6 @@
       "d33-notification": "frozen-record"
     },
     "sha256": "7250bf39b7cfa515629b080e20e8a4bcbcdbb1cfd868a7c33ab841be4276c853"
-  },
-  "apps/voice-quiet/Sources/QuietCore/Helper.swift": {
-    "contracts": {
-      "n4-cost-fields": "ordinary-language-or-other-field"
-    },
-    "sha256": "54a2e945b94233ec22da0fae4314ddcc9244d2e7c6bb89772007d0d283616047"
   },
   "apps/voice-server/openapi.json": {
     "contracts": {

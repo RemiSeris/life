@@ -1,3 +1,4 @@
+import { SECOND } from "../../core/clock";
 import { log } from "../../core/log";
 import { errorOf } from "../../core/log-line";
 import { isOn } from "../../core/outputs";
@@ -12,7 +13,6 @@ import { pickIcons } from "../../memory/ledger/pick-icons";
 import { endStepsOnRecords } from "../../memory/matters/matter-controls";
 import { isOpenMatter } from "../../memory/matters/matter-events";
 import { readMattersSince } from "../../memory/matters/matter-index-reads";
-import { openAgentQuestions } from "../../memory/matters/matter-list";
 import { isOpenAndNotDormant } from "../../memory/matters/matter-steps";
 import type { MatterView } from "../../memory/matters/matters";
 import {
@@ -20,12 +20,13 @@ import {
   nextStepNow,
   readMatterRecords,
 } from "../../memory/matters/matters";
-import { extract } from "../../memory/observations/extract";
-import { sentDraftsNow } from "../../memory/owner-requests/submitted-requests";
+import { openAgentQuestions } from "../../memory/needs-owner/matter-list";
 import {
   shownClipsForQueueOf,
   shownClipsOf,
-} from "../../memory/owner-requests/voice-owner-requests";
+} from "../../memory/needs-owner/voice-owner-requests";
+import { extract } from "../../memory/observations/extract";
+import { sentDraftsNow } from "../../memory/owner-requests/submitted-requests";
 import { pages } from "../../memory/pages/pages";
 import { projectSituations } from "../../memory/pages/project-situations";
 import { situations } from "../../memory/pages/situations";
@@ -44,12 +45,13 @@ import {
   voiceNaming,
 } from "../../memory/people/voice-naming";
 import { dayRecords } from "../../memory/reads/day-records";
+import { withCallsAlone } from "../../memory/runs/run";
 import { reindex } from "../../memory/search/index-writer";
 import { unlockedFor } from "../../memory/store/memory-lock";
 import { dayNow, lastDays } from "../../memory/time/zone-store";
 import { isDay } from "../../memory/time/zone-time";
 import type { Evidence } from "../../memory/units/gather";
-import { DAYS, hearChatVoiceNotes } from "../../memory/units/gather";
+import { DAYS, gather, hearChatVoiceNotes } from "../../memory/units/gather";
 import { rebuildPassages } from "../../memory/units/passage-rebuild";
 import { writeRecordedDays } from "../../memory/units/recorded-days-writer";
 import { listening } from "../../memory/units/sources";
@@ -58,7 +60,12 @@ import {
   ADD_ON_STEPS,
   situationReadingsNow,
 } from "../../personal/personal-add-ons";
-import { openMattersForIcons, runNightlyMatterSweep } from "./matter-night";
+import { prepareFirstMessage } from "../life-thread/first-message";
+import {
+  openMattersForIcons,
+  runNightlyMatterSweep,
+  showDayToMatters,
+} from "./matter-night";
 import { readRequestsForNightReport, whatIsNew } from "./night-reads";
 import type {
   NightProcessingContext,
@@ -98,11 +105,13 @@ interface ProcessingStepResults extends AddOnStepResults {
     | { calls: number; exchanges: number; failed: number }
     | { failed: number };
   extract: Awaited<ReturnType<typeof extract>>;
+  "first-message": Awaited<ReturnType<typeof prepareFirstMessage>>;
   gather: Evidence;
   "hear-voice-notes": Awaited<ReturnType<typeof hearChatVoiceNotes>>;
   "historical-units": Awaited<ReturnType<typeof collectHistorical>>;
   icons: { failed: number };
   index: { failed: number };
+  "matter-episodes": { failed: number };
   "matter-records": { failed: number };
   matters: { failed: number };
   mentions: ReturnType<typeof writeMentions>;
@@ -245,7 +254,7 @@ const PROCESSING_STEPS: readonly ProcessingStep[] = [
     inNight: true,
     name: "matters",
     perNight:
-      "The last 30 days of unscreened arrivals in at most 25 bounded passes, then the open matter index.",
+      "The owner steps new or changed since their last look (a digest each), in at most 10 groups, the last 30 days of unscreened arrivals in at most 25 bounded passes, then the open matter index.",
     run: async (ctx) => {
       await unlockedFor(() => runNightlyMatterSweep(ctx.now));
       return { failed: 0 };
@@ -539,6 +548,33 @@ const PROCESSING_STEPS: readonly ProcessingStep[] = [
   }),
   defineStep({
     inNight: true,
+    // No `logStep`, as for `matters`: a lock not taken back stops the night, never the night going on without it.
+    // After the index: a look opens the episodes' words through it.
+    name: "matter-episodes",
+    nightName: "matter episodes",
+    perNight:
+      "The window's episodes and the open matters: one call per 20 matters, then one look at each matter behind.",
+    run: async (ctx, opts = {}) => {
+      const people = await peopleIn(ctx);
+      const window = opts.window ?? ctx.window ?? lastDays(ctx.now, DAYS);
+      const isWhole = ctx.isNight === true;
+      const show = () =>
+        showDayToMatters(window, people, { isWhole, now: ctx.now });
+      await (isWhole
+        ? unlockedFor(() =>
+            show().catch((error: unknown) => {
+              log("run.error", {
+                ...errorOf(error),
+                step: "memory.matter-episodes",
+              });
+            })
+          )
+        : show());
+      return { failed: 0 };
+    },
+  }),
+  defineStep({
+    inNight: true,
     logStep: "memory.day-records",
     name: "day-records",
     nightWhen: (ctx) => Boolean(ctx.closedDays?.length),
@@ -552,6 +588,16 @@ const PROCESSING_STEPS: readonly ProcessingStep[] = [
             records: ctx.records,
           })
         : { failed: 0 },
+  }),
+  defineStep({
+    inNight: true,
+    logStep: "memory.first-message",
+    enrichment: true,
+    name: "first-message",
+    nightName: "first message",
+    perNight:
+      "The open matters, his agents' open cards, what he owes on none, two days' unheld observations and a month of Life's own first messages: one call.",
+    run: () => prepareFirstMessage(),
   }),
   defineStep({
     name: "hear-voice-notes",
@@ -667,6 +713,58 @@ async function runNightProcessing(
   return results;
 }
 
+/** What the day pass runs, in order: from what arrived to the index, then the situations, which readers check against it, and Life's first message. */
+const DAY_STEPS = [
+  "units",
+  "episodes",
+  "extract",
+  // Before the situations: a reader shows a part once the episodes it cites are in the index.
+  "index",
+  "project-situations",
+  "situations",
+  // After the pages: its calls are slow, and none waits for them.
+  "matter-episodes",
+  // Last: it is shown his situation and the matters as this pass left them, those just made true included.
+  "first-message",
+] as const satisfies readonly ProcessingStepName[];
+
+/**
+ * The steps of the day pass, over one gathering of its window. No file is described here (the watcher describes today's
+ * on arrival), so its units are gathered and published under one hold of the lock. One failing is logged and the rest
+ * run: a day that can't be read never freezes the pages. Memory's lock is let go for each model call, one at a time,
+ * waiting as long as it takes to have it back.
+ */
+async function runDayProcessing(
+  steps: Pick<NightStepTracker, "step">,
+  ctx: NightProcessingContext & Required<Pick<NightProcessingContext, "window">>
+) {
+  return await withCallsAlone(
+    (call) =>
+      unlockedFor(call, {
+        everyMs: SECOND,
+        waitMs: Number.POSITIVE_INFINITY,
+      }),
+    async () => {
+      ctx.evidence = await gather(ctx.window, await peopleIn(ctx), {
+        files: false,
+      });
+      let failed = 0;
+      for (const name of DAY_STEPS) {
+        try {
+          await steps.step(
+            name,
+            () => processingStepOf(name).run(ctx) as Promise<{ failed: number }>
+          );
+        } catch (error) {
+          failed += 1;
+          log("run.error", { ...errorOf(error), step: `memory.day.${name}` });
+        }
+      }
+      return { failed };
+    }
+  );
+}
+
 export type {
   NightOutcome,
   ProcessingStep,
@@ -682,5 +780,6 @@ export {
   PROCESSING_STEPS,
   prepareYearWork,
   processingStepOf,
+  runDayProcessing,
   runNightProcessing,
 };

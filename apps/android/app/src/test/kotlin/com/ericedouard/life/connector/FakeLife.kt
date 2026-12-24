@@ -8,9 +8,15 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.net.InetSocketAddress
 import java.net.URLDecoder
+import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 
 /** A made-up Life on the loopback, answering as `oauth.ts` and `/mcp` do. Tests swap `mcp` and `token` to misbehave. */
 class FakeLife : AutoCloseable {
+    private val threads = Executors.newCachedThreadPool()
+    private val ending = CountDownLatch(1)
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
     val origin = "http://127.0.0.1:${server.address.port}"
     var accessToken = "access-1"
@@ -19,15 +25,24 @@ class FakeLife : AutoCloseable {
     @Volatile var approval: Map<String, String> = emptyMap()
 
     /** Each `/mcp` body received, in order. */
-    val bodies = mutableListOf<String>()
+    val bodies: MutableList<String> = Collections.synchronizedList(mutableListOf())
 
-    /** What a tool answers (its text); `mcp` replaces the whole exchange. */
+    /** What a tool answers (its text), or a poll of an event (its result); `mcp` replaces the whole exchange. */
     var answer: (tool: String) -> String = { """{"ok":true}""" }
     var mcp: ((HttpExchange, String) -> Unit)? = null
     var token: ((HttpExchange, Map<String, String>) -> Unit)? = null
     var discovery: String? = null
+    var newestVersion: String? = null
+    /** What `/host-update` answers to a read (null) or to his answer: its code and text. */
+    var hostUpdate: (answer: String?) -> Pair<Int, String> = { 204 to "" }
+    /** What a step of a site's sign-in, or 1Password's page, gets: its code and text. */
+    var signIn: (path: String, body: String) -> Pair<Int, String> = { _, _ -> 404 to "" }
 
-    class Memory(var held: LifeCredentials? = null) : TokenStore, MemoryAnswerKeys() {
+    /** Each file received, in order; `files` replaces the whole exchange with `/files`. */
+    val uploads: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    @Volatile var files: ((HttpExchange) -> Unit)? = null
+
+    class Memory(var held: LifeCredentials? = null) : TokenStore {
         override fun load() = held
         override fun save(credentials: LifeCredentials) { held = credentials }
         override fun swap(pairingId: String, credentials: LifeCredentials?): Boolean {
@@ -71,11 +86,33 @@ class FakeLife : AutoCloseable {
                 }
             }
         }
+        server.createContext("/host-update") {
+            if (it.requestHeaders.getFirst("authorization") != "Bearer $accessToken") return@createContext it.answer(401)
+            if (it.requestURI.query == "phone=android") newestVersion?.let { version -> it.responseHeaders.add("Life-Android-Version", version) }
+            it.responseHeaders.add("Life-Protocol", "1-1")
+            val (code, text) = hostUpdate(it.requestBody.readBytes().decodeToString().ifEmpty { null })
+            it.answer(code, text)
+        }
+        server.createContext("/files") {
+            if (it.requestHeaders.getFirst("authorization") != "Bearer $accessToken") return@createContext it.answer(401)
+            files?.let { custom -> return@createContext custom(it) }
+            if (it.requestMethod == "GET") return@createContext it.answer(200, "the bytes", "image/jpeg")
+            val body = it.requestBody.readBytes().decodeToString().also(uploads::add)
+            it.answer(200, """{"id":"${idOf(body)}","size":${body.length}}""")
+        }
+        for (path in listOf("/sign-in", "/vault")) server.createContext(path) {
+            if (it.requestHeaders.getFirst("authorization") != "Bearer $accessToken") return@createContext it.answer(401)
+            val (code, text) = signIn(it.requestURI.path, it.requestBody.readBytes().decodeToString())
+            it.answer(code, text)
+        }
         server.createContext("/mcp") {
             if (it.requestHeaders.getFirst("authorization") != "Bearer $accessToken") return@createContext it.answer(401)
             val body = it.requestBody.readBytes().decodeToString().also(bodies::add)
             mcp?.let { custom -> return@createContext custom(it, body) }
             val params = Json.parseToJsonElement(body).jsonObject["params"]!!.jsonObject
+            if (it.requestHeaders.getFirst("mcp-method") == "events/poll") {
+                return@createContext it.answer(200, """{"jsonrpc":"2.0","id":1,"result":${answer(params["name"]!!.jsonPrimitive.content)}}""")
+            }
             val text = Json.encodeToString(answer(params["name"]!!.jsonPrimitive.content))
             val result = """{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":$text}]}}"""
             val token = params["_meta"]!!.jsonObject["progressToken"]?.jsonPrimitive?.content
@@ -83,15 +120,36 @@ class FakeLife : AutoCloseable {
             val progress = """{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"$token","message":"{\"kind\":\"thinking\"}"}}"""
             it.answer(200, ": hi\n\ndata: $progress\n\ndata: $result\n\n", "text/event-stream")
         }
+        // One thread per call: a call left hanging never hides the next one.
+        server.executor = threads
         server.start()
     }
 
     /** The `_meta` of the `index`th `/mcp` call. */
     fun meta(index: Int) = Json.parseToJsonElement(bodies[index]).jsonObject["params"]!!.jsonObject["_meta"]!!.jsonObject
 
-    override fun close() = server.stop(0)
+    /** Holds the exchange with no byte until the test ends, `first` sent before (none: not even its headers). */
+    fun HttpExchange.hang(first: String? = null) {
+        if (first != null) {
+            responseHeaders.add("content-type", "text/event-stream")
+            sendResponseHeaders(200, 0)
+            responseBody.write(first.toByteArray())
+            responseBody.flush()
+        }
+        ending.await()
+        close()
+    }
+
+    override fun close() {
+        ending.countDown()
+        server.stop(0)
+        threads.shutdown()
+    }
 
     companion object {
+        /** Life's id for a file: its bytes' own. */
+        fun idOf(body: String) = "file_" + MessageDigest.getInstance("SHA-256").digest(body.toByteArray()).joinToString("") { "%02x".format(it) }
+
         fun HttpExchange.answer(code: Int, body: String = "", type: String = "application/json") {
             responseHeaders.add("content-type", type)
             sendResponseHeaders(code, if (body.isEmpty()) -1 else body.toByteArray().size.toLong())
@@ -113,12 +171,4 @@ class FakeLife : AutoCloseable {
             k to URLDecoder.decode(v, "UTF-8")
         }
     }
-}
-
-/** Answer keys in memory, as `Store` keeps them on disk. */
-open class MemoryAnswerKeys : com.ericedouard.life.AnswerKeys {
-    val keys = mutableMapOf<String, String>()
-    override fun keyOf(pairingId: String, ref: String, option: String) =
-        keys.getOrPut("$pairingId/$ref/$option") { java.util.UUID.randomUUID().toString() }
-    override fun forget(pairingId: String, ref: String, option: String) { keys.remove("$pairingId/$ref/$option") }
 }

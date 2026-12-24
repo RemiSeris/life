@@ -22,7 +22,9 @@ import {
   HANDED_KINDS,
   READS_SESSION,
 } from "../../agent-service-reads/agent-service-turn-reads";
+import type { HandedRecord } from "../../agent-service-reads/handed-work-reads";
 import { handedRecordName } from "../../agent-service-reads/handed-work-reads";
+import type { WakeEventName } from "../../agent-service-reads/wake-policy";
 import { clock } from "../../core/clock";
 import type { Embedder } from "../../core/embedder";
 import { log } from "../../core/log";
@@ -32,6 +34,7 @@ import { openWritable } from "../../core/sqlite";
 import type { EventChannel } from "../../events/event-channels";
 import type { ListenedSource } from "../../events/events";
 import { ASK_TOLD, requestAnswerEventMatchOf } from "../../events/events";
+import type { MatterRow } from "../../memory/needs-owner/matter-list";
 import type { LedgerEntry } from "../../records/ledger-entry";
 import type { AgentWait, QuietLine } from "../../records/registered-agent";
 import type { Runtime } from "../runtimes/contract";
@@ -39,6 +42,18 @@ import type { Runtime } from "../runtimes/contract";
 // The agent service's writes to its store (schema: `agent-service-reads/agent-service-schema.ts`), and its one opener: only the store writes it.
 // The connection `openAgentServiceStore` hands out is query-only (`pragma query_only`): a write anywhere but inside `writing` throws
 // "attempt to write a readonly database", so no caller holds a writable handle.
+
+/** What the main session is told of a running matter. */
+export type RunningMatter = Pick<
+  MatterRow,
+  | "id"
+  | "lastStep"
+  | "lastStepAt"
+  | "lastWords"
+  | "name"
+  | "nextStep"
+  | "status"
+> & { needsYou: boolean };
 
 /** The agent service: its store, the runtimes it drives by name, and the message sources it polls (all that are on, unless a test gives its own). */
 export interface AgentService {
@@ -55,6 +70,10 @@ export interface AgentService {
     refreshChoices: () => Promise<unknown>;
     runtime: (instanceId: string) => Runtime;
   };
+  /** The running matters the main session is told of; none given: the gateway's (`callRunningMatters`). */
+  runningMatters?: () => Promise<{ matters: RunningMatter[] }>;
+  /** His situation the main session is told of; none given: the gateway's (`callOwnerSituation`). */
+  ownerSituation?: () => Promise<{ built: string; text: string }>;
   /** Runtimes by instance id that answer before `instances` (a test's fakes). */
   runtimes: Record<string, Runtime>;
   sources?: ListenedSource[];
@@ -272,7 +291,7 @@ export const markTurnHeard = (
  */
 export function queue(
   db: AgentService["db"],
-  name: string,
+  name: WakeEventName,
   wakes: { assignment: string; eventId: string; payload: unknown }[]
 ) {
   for (const w of wakes) {
@@ -378,19 +397,44 @@ export const endWhenIdle = (
     [status, clock().toISOString(), outcome, agent]
   );
 
-/** Work handed on from his thread entry `entry` to assignment `assignment` (`handed_work`), its `kind`, at `at`: once per entry and assignment. The one writer of `handed_work`. */
+/**
+ * Work handed on from his thread entry `entry` to `assignment` (`handed_work`) and the record of its result, both kept
+ * by its told ask `ask`: the same ask again changes nothing, and nothing is owed on an entry he deleted. The one
+ * writer of `handed_work`.
+ */
 export const recordHandedWork = (
   db: Database,
-  entry: number,
-  assignment: string,
-  kind: HandedKind,
-  at: string
-) =>
-  runWrite(
-    db,
-    "insert or ignore into handed_work (entry_id, assignment_id, kind, handed_at) values (?, ?, ?, ?)",
-    [entry, assignment, kind, at]
-  );
+  {
+    ask,
+    assignment,
+    at,
+    entry,
+    kind,
+    reportsTo,
+  }: {
+    ask: string;
+    assignment: string;
+    at: string;
+    entry: number;
+    kind: HandedKind;
+    reportsTo?: string;
+  }
+): void =>
+  writing(db, () => {
+    const { changes } = runWrite(
+      db,
+      `insert or ignore into handed_work (ask, entry_id, assignment_id, kind, handed_at) select ?1, ?2, ?3, ?4, ?5
+        where not exists (select 1 from thread_entry where id = ?2 and deleted_at is not null)`,
+      [ask, entry, assignment, kind, at]
+    );
+    if (changes > 0) {
+      const record: HandedRecord = {
+        ask,
+        ...(reportsTo !== undefined && { reportsTo }),
+      };
+      saveCursor(db, handedRecordName(entry, ask), JSON.stringify(record));
+    }
+  });
 
 /**
  * The work told ask `a` handed on (`forward_owner_ask_to_agent`: his thread entry and its kind, `after.entry` and `after.kind`, kept with
@@ -398,20 +442,16 @@ export const recordHandedWork = (
  * and the store loses nothing. An ask from before they were kept writes nothing.
  */
 export function recordToldWork(db: Database, a: LedgerEntry) {
-  const { entry, kind, to } = a.after;
+  const { entry, kind, reportsTo, to } = a.after;
   if (typeof entry === "number" && typeof to === "string") {
-    const k = HANDED_KINDS.find((x) => x === kind) ?? "other";
-    if (recordHandedWork(db, entry, to, k, a.at).changes > 0) {
-      const { reportsTo } = a.after;
-      saveCursor(
-        db,
-        handedRecordName(entry, to),
-        JSON.stringify({
-          ask: a.id,
-          ...(typeof reportsTo === "string" && { reportsTo }),
-        })
-      );
-    }
+    recordHandedWork(db, {
+      ask: a.id,
+      assignment: to,
+      at: a.at,
+      entry,
+      kind: HANDED_KINDS.find((x) => x === kind) ?? "other",
+      ...(typeof reportsTo === "string" && { reportsTo }),
+    });
   }
 }
 

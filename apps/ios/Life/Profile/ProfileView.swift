@@ -1,3 +1,4 @@
+import LifeReadState
 import LifeThreadState
 import LifeWire
 import LifeUI
@@ -10,61 +11,130 @@ struct ProfilePresentation: Identifiable {
     let name: String?
     var origin: String? = nil
     var client: String? = nil
+    /// The chat whose head opened it: its own settings are one tap from here.
+    var chat: ChatPageTarget? = nil
 }
 
-/// Full-screen Person profile wrapped in `PageShell`.
-
-/// Someone's profile: their face and what they are to him; pending requests about them and their open matters;
-/// Life's reading of them (their situation, as the night wrote it); their details and how to reach them.
+/// Someone's profile: their face and what they are to him; how to reach them (an organization with no way in shows its
+/// people there); pending requests about them; where things stand and the last days (`PersonNow.Top`), their portrait
+/// (`PersonNow.Portrait`), then their open matters; their details. With no top yet, their matters and Life's reading of
+/// them (their situation) as text, then the portrait. Opened from their chat, that
+/// chat's settings last.
 struct ProfileView: View {
     let ref: String
     var name: String? = nil
     var origin: String? = nil
     var client: String? = nil
+    var chat: ChatPageTarget? = nil
     @Environment(LifeStore.self) private var life
-    @Environment(\.openURL) private var openURL
+    @Environment(OutsideThreadDoor.self) private var door
+    @Environment(ThreadRequests.self) private var cards
+    @Environment(PartyBook.self) private var parties
+    @Environment(ReadStore<PersonNow>.self) private var person
 
-    private var read: PersonNow? { life.person[ref]?.value }
+    /// Whether this opening showed the situation as text: it then stays text, so a top written meanwhile never moves what
+    /// he reads. A top no longer valid goes at once.
+    @State private var opensOnText = false
+    @State private var portraits = PortraitOpening()
 
-    private var isUnreachable: Bool { life.person[ref]?.phase == .unreachable }
+    private var read: PersonNow? { person[ref].value }
+    private var hasNoTop: Bool { read.map { $0.top == nil } ?? false }
+
+    /// The room above where things stand, and between sections.
+    private static let leadRoom = Metrics.Spacing.xl + Metrics.Spacing.s
+    private static let sectionRoom = Metrics.Spacing.xxl - Metrics.Spacing.xs
+
+    /// Who it is, as far as the phone knows before the read.
+    private var party: Party? { read?.row.party ?? parties.byRef[ref] }
+
+    private var isLoading: Bool { person[ref].isAwaitingFirstValue && !life.isOutOfReach }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metrics.Spacing.l) {
+            if isLoading || party != nil || name != nil { head }
             if let read {
-                VStack(spacing: Metrics.Spacing.s) {
-                    Face(party: read.row.party, size: Metrics.profileFace)
-                    Text(read.row.party.name).font(.profileName).multilineTextAlignment(.center)
-                    if let line = read.row.party.line {
-                        Text(line).foregroundStyle(Palette.muted).multilineTextAlignment(.center)
+                let top = opensOnText ? nil : read.top
+                VStack(alignment: .leading, spacing: top == nil ? Metrics.Spacing.l : Self.leadRoom) {
+                    ReachRow(reach: read.reach, members: read.members, name: read.row.party.name)
+                    if !read.asks.isEmpty { CardList(rows: CardRow.rows(of: read.asks, ask: cards.ask)) }
+                    if let top {
+                        VStack(alignment: .leading, spacing: Self.sectionRoom) {
+                            WhereThingsStand(top: top)
+                            RecentDays(top: top)
+                            portrait(read)
+                            matters(read.openShown(isAll: false, all: nil))
+                        }
+                    } else {
+                        matters(read.openShown(isAll: false, all: nil))
+                        SituationView(parts: read.situation)
+                        portrait(read).padding(.top, Self.sectionRoom - Metrics.Spacing.l)
                     }
                 }
-                .frame(maxWidth: .infinity)
-                if !read.asks.isEmpty { CardList(rows: CardRow.rows(of: read.asks, ask: life.cards.ask)) }
-                matters(read.openShown(isAll: false, all: nil))
-                SituationView(parts: read.situation)
-                details(read.details)
-                reach(read.reach)
-                if read.row.party.ref != "person:me" {
-                    HowLifeHandles(
-                        title: "How Life handles this", subject: read.instructionSubject, name: read.row.party.name)
+                .arrivesAfterLoading(1)
+                VStack(alignment: .leading, spacing: top == nil ? Metrics.Spacing.l : Self.sectionRoom) {
+                    details([read.row.party.lineBelow].compactMap(\.self) + read.detailsBelow.map(\.text))
+                    if read.row.party.ref != "person:me" {
+                        HowLifeHandles(
+                            title: "How Life handles this", subject: read.instructionSubject, name: read.row.party.name)
+                    }
                 }
-            } else if isUnreachable {
-                PageLoadNotice.unreachable { refreshProfile() }
-            } else if case .failed(let message)? = life.person[ref]?.phase {
+                .padding(.top, top == nil ? Metrics.Spacing.zero : Self.sectionRoom - Metrics.Spacing.l)
+                .arrivesAfterLoading(2)
+            } else if case .failed(let message) = person[ref].phase {
                 PageLoadNotice.failed(message) { refreshProfile() }
-            } else {
-                PageLoadingSkeleton(kind: .profile(title: name, party: life.parties.byRef[ref]))
+            } else if !isLoading {
+                PageLoadNotice.unreachable { refreshProfile() }
+            }
+            // Last, and only once what stands above it is there, so it never moves.
+            if let chat, !isLoading {
+                SettingsRowButton(title: "Chat settings", detail: "Notifications, mute, archive, hidden messages") {
+                    door.open(.chatInfo(chat))
+                }
+                .arrivesAfterLoading(2)
             }
         }
-        .motion(Motion.standard, value: read != nil)
+        .onChange(of: hasNoTop, initial: true) { if hasNoTop { opensOnText = true } }
+        // Doubly optional: a page read with no portrait is an opening too, a page not read yet is not.
+        .onChange(of: read.map(\.portrait), initial: true) { _, served in
+            if let served { portraits.take(served) }
+        }
         .task { await refresh() }
         .onChange(of: life.isOutOfReach) { _, isOutOfReach in
             if !isOutOfReach, read == nil { refreshProfile() }
         }
     }
 
+    @ViewBuilder private func portrait(_ read: PersonNow) -> some View {
+        if let shown = portraits.showing(read.portrait) {
+            PersonPortrait(portrait: shown, person: read, sectionRoom: Self.sectionRoom)
+        }
+    }
+
+    /// The face, the name and what they are to him: what is known stands from the first frame and never moves (a face
+    /// not known yet has its room kept), the rest fades in with the read.
+    private var head: some View {
+        VStack(spacing: Metrics.Spacing.s) {
+            ZStack {
+                if let party { Face(party: party, size: Metrics.profileFace).transition(Motion.replaces) }
+            }
+            .frame(width: Metrics.profileFace, height: Metrics.profileFace)
+            if let name = party?.name ?? name {
+                Text(name).font(.profileName).multilineTextAlignment(.center).transition(Motion.replaces)
+            }
+            if let line = party?.shortLine {
+                Text(line).foregroundStyle(Palette.muted).multilineTextAlignment(.center).transition(Motion.replaces)
+            }
+            if let facts = read?.facts() {
+                Text(facts).font(.line).foregroundStyle(Palette.muted).multilineTextAlignment(.center)
+                    .transition(Motion.replaces)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
     private func refresh() async {
-        let target = origin.flatMap(URL.init(string:)).map { PairingTarget(origin: $0, clientID: client) }
+        let named = origin.flatMap(URL.init(string:)).map { PairingTarget(origin: $0, clientID: client) }
+        guard let target = named ?? life.pairedTarget else { return }
         await life.refreshPerson(ref, for: target)
     }
 
@@ -72,47 +142,26 @@ struct ProfileView: View {
     @ViewBuilder private func matters(_ open: [MatterRow]) -> some View {
         if !open.isEmpty {
             VStack(alignment: .leading, spacing: Metrics.Spacing.xs) {
-                Text("Active matters").font(.rowTitle)
+                Text("Active matters").font(.header).accessibilityAddTraits(.isHeader)
                 Text("Quiet matters aren’t shown.").font(.line).foregroundStyle(Palette.muted)
                 ForEach(open, id: \.id) { MatterLinkRow(matter: $0, origin: origin, client: client) }
             }
         }
     }
 
-    /// Their birthday, home, work, family and handles, as his directory and Contacts give them.
-    @ViewBuilder private func details(_ details: [PersonNow.Detail]) -> some View {
+    /// Their work, family, handles and home's whole address (`detailsBelow`: the facts line has the rest), as his directory and
+    /// Contacts give them.
+    @ViewBuilder private func details(_ details: [String]) -> some View {
         if !details.isEmpty {
             VStack(alignment: .leading, spacing: Metrics.Spacing.xs) {
                 ForEach(Array(details.enumerated()), id: \.offset) { _, detail in
-                    Text(detail.text).font(.line).foregroundStyle(Palette.muted)
+                    Text(detail).font(.line).foregroundStyle(Palette.muted)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    /// How to reach them: a round button per account, its app's mark, no words (VoiceOver says which app and account).
-    @ViewBuilder private func reach(_ reach: [PersonNow.Reach]) -> some View {
-        let accounts = reach.flatMap { page in page.accounts.map { (page, $0) } }
-        if !accounts.isEmpty {
-            HStack(spacing: Metrics.Spacing.m) {
-                ForEach(Array(accounts.enumerated()), id: \.offset) { _, entry in
-                    if let url = URL(string: entry.1.open.url) {
-                        Button {
-                            openURL(url)
-                        } label: {
-                            NetworkMark(network: entry.0.network, size: Metrics.Spacing.xl)
-                                .frame(width: Metrics.disc, height: Metrics.disc).background(Palette.tint, in: .circle)
-                                .frame(minWidth: Metrics.tapTarget, minHeight: Metrics.tapTarget)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("\(entry.0.label), \(entry.1.title ?? entry.1.handle)")
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity)
-        }
-    }
     private func refreshProfile() { Task { await refresh() } }
 
 }

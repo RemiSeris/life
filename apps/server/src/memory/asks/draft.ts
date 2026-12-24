@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { digest } from "../../core/hash";
+import { sizeWords } from "../../core/size-words";
 import { isoDateTime } from "../../records/fields";
 import type { SourceEvent } from "../../records/source";
 import { shownChatNameOf } from "../../sources/archive/archived";
@@ -11,8 +12,6 @@ import { Party } from "../identity/party";
 // the card is asked (`StoredDraft`), and the rules both go by. Resolving it is `draft-ask.ts`; sending it is `draft-send.ts`.
 
 const ONE_LINE = /^[^\n]*$/;
-/** The most files a draft carries. */
-export const MAX_FILES = 10;
 const EMOJI = /^\p{RGI_Emoji}$/v;
 /** Whether a reaction is one emoji (a joined one counts as one): the rule for a new draft, and for any send. */
 export const isOneEmoji = (s: string) => EMOJI.test(s);
@@ -27,7 +26,7 @@ const ABSOLUTE_PATH = /^(?:\/|[A-Za-z]:[\\/]|\\\\)/;
 /**
  * The exact message he approves, shown in full on his card (`resolveDraft`). Chat: `to`, then `text` (or `bubbles`),
  * `files`, or a `reaction` (an emoji on `onMessage`, nothing else); `onMessage` alone is a reply; each `mentions` name
- * is an `@name` of the first bubble, in its order; `forwards` and `replacesMessage` are his typed card's alone
+ * is an `@name` of the first bubble, in its order, and a name of its `sender` (`mentionProblemOf`); `forwards` is his typed card's alone
  * (`request-submission.ts`). Mail only: `from`, `subject`, `cc` (`to` then holds addresses).
  */
 export const MessageDraft = z
@@ -37,11 +36,10 @@ export const MessageDraft = z
     cc: oneLine(400).optional(),
     /** The source it goes through (`whatsapp`, `instagram`…). */
     channel: z.string().min(1).max(40).optional(),
-    /** Absolute paths, sent in this order: Life sends the bytes it read when the card was asked (`StoredDraft.files`). */
+    /** Absolute paths, sent in this order: Life sends the bytes it hashed when the card was asked (`StoredDraft.files`). */
     files: z
       .array(z.string().regex(ABSOLUTE_PATH, "an absolute path").max(1000))
       .min(1)
-      .max(MAX_FILES)
       .optional(),
     /** A forward: the message `msg:<source>|<id>` whose words and files Life copies when the card is asked, only while their digest (`forwardDigestOf`) is still the one his preview showed. Nothing else of words goes with it. */
     forwards: z
@@ -122,10 +120,10 @@ const StampedFile = z
 /** What Life stamps on an `asked` line: the chat it resolved, the files as it read them, the message quoted, the chat's last messages. A card asked before has none and sends nothing. */
 export const StoredDraft = MessageDraft.extend({
   chat: z.string().optional(),
-  files: z.array(StampedFile).min(1).max(MAX_FILES).optional(),
-  /** How many people the chat holds, him included, when it is a group (the head's "N people"); absent for a 1:1 chat, one its network can't count, and cards asked before 21 Nov 2026. */
-  people: z.int().min(3).optional(),
-  /** The message `onMessage` names: its sender, its first 300 characters (a reaction's whole), a chat's first file and, for mail, its subject. */
+  files: z.array(StampedFile).min(1).optional(),
+  /** How many people the chat holds, him included, when it is a group, however few are left in it (the head's "N people"); absent for a 1:1 chat, one its network can't count, and cards asked before 21 Nov 2026. */
+  people: z.int().min(1).optional(),
+  /** The original of an edit (whole) or the message `onMessage` names: its sender, its first 300 characters (a reaction's whole), a chat's first file and, for mail, its subject. */
   quoted: z
     .object({
       file: RecentMessage.shape.file,
@@ -160,9 +158,12 @@ const OPAQUE_FILE_NAME =
 // Life's refs are lowercase before the colon; a filename like "Re:Budget.pdf" is not one.
 const SOURCE_REF_FILE_NAME = /^[a-z]+:[^/\s]+/;
 
+/** The kinds shown as what they are, never by a file's name. */
+const MEDIA_KINDS = new Set(["audio", "photo", "video"]);
+
 /**
- * A chat file's readable name as his card and file page show it: a real filename when present, else its kind
- * ("Photo", "Video", "Audio", "PDF", "File") rather than a UUID, hash, or raw internal source ref. Pure.
+ * A chat file's readable name as his card and file page show it: a document's real filename when present, else its kind
+ * ("Photo", "Video", "Audio", "PDF", "File") rather than a media file's name, a UUID, hash, or raw internal source ref. Pure.
  */
 export const shownRecentFileNameOf = (
   name: string | null | undefined,
@@ -171,6 +172,7 @@ export const shownRecentFileNameOf = (
   const trimmed = name?.trim();
   if (
     trimmed &&
+    !MEDIA_KINDS.has(kind) &&
     !OPAQUE_FILE_NAME.test(trimmed) &&
     !SOURCE_REF_FILE_NAME.test(trimmed)
   ) {
@@ -193,13 +195,13 @@ export const isNewMessageDraft = (
 ) => !(d?.reaction || d?.replacesMessage);
 
 /**
- * Whether a card's send checks "someone wrote since": every agent's card, and his typed new message. Only his typed
- * reaction or edit skips it. Withdrawing the chat's other cards and holding it go by `isNewMessageDraft` alone.
+ * Whether a card's send checks "someone wrote since": edits check their target instead. His typed
+ * reaction also skips it. Withdrawing the chat's other cards and holding it go by `isNewMessageDraft` alone.
  */
 export const isChatCheckedOf = (
   d: Pick<MessageDraft, "reaction" | "replacesMessage"> | undefined,
   isTyped: boolean | undefined
-) => !isTyped || isNewMessageDraft(d);
+) => d?.replacesMessage === undefined && (!isTyped || isNewMessageDraft(d));
 
 /**
  * Where "someone wrote since" counts from (glossary "send cursor"): a second, and the messages seen stamped in it, `id`
@@ -316,9 +318,6 @@ export function draftProblemOf(d: MessageDraft, kind: "chat" | "mail") {
   );
 }
 
-export const sizeWords = (n: number) =>
-  n < 1e6 ? `${Math.ceil(n / 1e3)} kB` : `${(n / 1e6).toFixed(1)} MB`;
-
 /** The draft as lines of words, for the nightly report: to and text first, then each other part it holds. */
 /** A quoted message's words, or its file's name when it is a file alone. */
 export const quotedWordsOf = (q: NonNullable<StoredDraft["quoted"]>) =>
@@ -339,7 +338,7 @@ export const draftWords = (d: StoredDraft) => [
   ...(d.files ?? []).map((f) => `File ${f.name} (${sizeWords(f.size)})`),
   ...(d.quoted
     ? [
-        `${d.reaction ? `Reaction ${d.reaction} to` : "Reply to"} ${d.quoted.sender}: "${quotedWordsOf(d.quoted)}"`,
+        `${d.replacesMessage !== undefined ? "Original by" : d.reaction ? `Reaction ${d.reaction} to` : "Reply to"} ${d.quoted.sender}: "${quotedWordsOf(d.quoted)}"`,
       ]
     : []),
   ...(d.mentions
@@ -360,27 +359,5 @@ export function refuseGoneTarget(
     throw new Error(
       `Not done: \`onMessage\` ${found.id} was ${found.deleted ? "deleted for everyone" : "sent after this card"}: pick a message still in ${name}.`
     );
-  }
-}
-
-/** An edit stands only on his own message still in the chat, within the chat's edit window (`windowOf`, by its time). */
-export function refuseNotHisMessage(
-  id: string | undefined,
-  there: SourceEvent[],
-  name: string,
-  windowOf: (at: string) => string | undefined
-) {
-  if (id === undefined) {
-    return;
-  }
-  const edited = there.find((e) => e.id === id);
-  if (!(edited?.fromMe && !edited.deleted)) {
-    throw new Error(
-      `Not asked: \`replacesMessage\` ${id} isn't a message of his still in ${name}.`
-    );
-  }
-  const problem = windowOf(edited.at);
-  if (problem) {
-    throw new Error(`Not asked: ${problem}.`);
   }
 }

@@ -3,14 +3,34 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { isMac } from "../../core/platform";
 import { readSystemResourceSamples } from "../../memory/runs/run-log";
+import { readProcessFootprint } from "../platform/process-footprint";
+import { voiceServerLaunchOf } from "../processes/voice";
 import {
+  cpuSince,
   envTargetsOf,
+  footprintGroupsOf,
   parseEnvs,
   parsePs,
   resourceGroupsOf,
   systemOf,
 } from "./resource-sample";
+
+const CONTENTS = "/Applications/Life.app/Contents";
+/** The voice server's own command line, from the code that launches it: its group and its launch never drift apart. */
+const voiceServer = voiceServerLaunchOf(
+  {
+    helpers: `${CONTENTS}/Helpers`,
+    resources: `${CONTENTS}/Resources`,
+    serverEnv: "",
+    support: "",
+  },
+  false,
+  [],
+  {}
+);
+const VOICE_SERVER = [voiceServer.binary, ...voiceServer.args].join(" ");
 
 // As `ps -axww` shows them: each command line.
 const PS = `
@@ -35,8 +55,7 @@ const PS = `
   404     1   9.0  10240 /usr/bin/grep build/Life.app/Contents/Helpers/life example
   405   100   1.0  10240 /Applications/Life.app/Contents/Helpers/life example
   406   100   3.0  30720 /Applications/Life.app/Contents/Helpers/life chat-sync
-  500     1   2.0  20480 /Applications/Life.app/Contents/Helpers/life --config=/Applications/Life.app/Contents/Resources/voice-server/bunfig.toml --no-env-file --no-install /Applications/Life.app/Contents/Resources/voice-server/index.js
-  501     1   1.0  10240 /Applications/Life.app/Contents/Helpers/voice-quiet
+  500     1   2.0  20480 ${VOICE_SERVER}
   502     1  10.0 102400 /Applications/Life.app/Contents/Helpers/llama/llama-server --embedding --port 47615
 `;
 const procs = parsePs(PS);
@@ -58,9 +77,44 @@ test("a process counts under its nearest named program, every agent's runtime an
     "life.other": [1, 10],
     "life.watch": [15, 120],
     "voice.identity": [6, 80],
-    "voice.quiet": [1, 10],
     "voice.server": [2, 20],
   });
+});
+
+test("resource-sample-footprint: each group's real footprint beside its RSS; a process that can't be read adds nothing, a group with none is absent", () => {
+  const MB = 2 ** 20;
+  const bytes = new Map([
+    [101, 900 * MB],
+    [102, 30 * MB],
+    [301, 25 * MB],
+    [400, 5000 * MB],
+  ]);
+  expect(footprintGroupsOf(procs, ENVS, (pid) => bytes.get(pid))).toEqual({
+    "bridge.whatsapp": 25,
+    "life.watch": 930,
+  });
+});
+
+test("resource-sample-cpu: CPU is the time spent since the last sample, never ps's own moment; a new process or a reused pid counts all of its own", () => {
+  const before = parsePs(`
+  101 1 461:36.80 1000 life watch
+  102 1   9:00.00 1000 git status`);
+  const now = parsePs(`
+  101 1 461:42.80 1000 life watch
+  102 1   0:03.00 1000 git log
+  103 1 1:00:30.00 1000 life archive`);
+  expect(
+    cpuSince(now, before, 60).map((p) => [p.pid, Math.round(p.cpu)])
+  ).toEqual([
+    [101, 10],
+    [102, 5],
+    [103, 6050],
+  ]);
+});
+
+test("a live process's footprint is read on macOS; a pid with no process, or another system, gives undefined", () => {
+  expect((readProcessFootprint(process.pid) ?? 0) > 2 ** 20).toBe(isMac);
+  expect(readProcessFootprint(2 ** 30)).toBeUndefined();
 });
 
 test("resource-sample-env-targets: the environment is read for the bridges alone, never the agents' tree or the whole Mac", () => {

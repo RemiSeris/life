@@ -35,8 +35,8 @@ if (problems.length > 0) {
 /** Whether its app is on this system: a Mac-only one only on the Mac. */
 export const appHere = (s: Descriptor) => !(s.macOnly && WINDOWS);
 
-/** The registry (`source-registry.ts`) with each archived source's holding and missing told by its archive. */
-export const SOURCES = REGISTERED.map((s): Descriptor => {
+/** One registered source, an archived one's holding and missing told by its archive. */
+export const withArchive = (s: Descriptor): Descriptor => {
   if (!(s.store || appHere(s))) {
     return { ...s, missing: () => "macOS only" };
   }
@@ -51,7 +51,9 @@ export const SOURCES = REGISTERED.map((s): Descriptor => {
           (() => unreadable(archiveDb(s.name), `${s.label} not archived yet`)),
       }
     : s;
-});
+};
+/** The registry (`source-registry.ts`) as every reader takes it. */
+export const SOURCES = REGISTERED.map(withArchive);
 
 /** The sources he turned on (the `sources` setting), in cut order: no other is read, searched or shown. */
 export const enabledSources = <T extends Descriptor>(
@@ -104,10 +106,10 @@ export const kindOf = (name: SourceName) => sourceOf(name).kind;
 /** Where he writes with people: a chat or mail. Only such a unit's reading is continued (`continuedFrom`). */
 export const isWithPeople = (kind: Descriptor["kind"]) =>
   kind === "chat" || kind === "mail";
-/** Whether a chat is 1:1: not a group by its id (its source's `group`), or, for a source that cannot tell, one other sender at most. */
+/** Whether a chat is 1:1: not a group by its id (its source's `group`), or, for a source that cannot tell, one other sender at most and no bridge record of a group. */
 export const isDirect = (name: SourceName, chat: string, others: number) => {
-  const { group } = sourceOf(name);
-  return group ? !group(chat) : others <= 1;
+  const { group, isPortalGroup } = sourceOf(name);
+  return group ? !group(chat) : others <= 1 && isPortalGroup?.(chat) !== true;
 };
 /** The link that opens a chat in its network's app: the first of `handles` (the chat's own, then a sender's) its network opens (`chatLinkOf`; a WhatsApp `@lid` opens nothing); none when none does. */
 export const chatOpenUrlOf = (

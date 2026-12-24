@@ -13,6 +13,7 @@ import { PI_FLASH } from "./model-selection";
 import { Preferences } from "./preferences";
 import {
   migrateSettingsFile,
+  needsSettingsMigration,
   readBackfillEngine,
   readMessagingSignals,
   readSettings,
@@ -92,6 +93,18 @@ test("the historical engine is optional and strict, independent of the ordinary 
   ).toBe(false);
 });
 
+test("the engine of the portraits is optional and only one that can draw them", () => {
+  expect(
+    Settings.parse({ engine: "openrouter" }).portraitEngine
+  ).toBeUndefined();
+  expect(
+    Settings.parse({ engine: "openrouter", portraitEngine: "claude" })
+  ).toMatchObject({ engine: "openrouter", portraitEngine: "claude" });
+  for (const portraitEngine of ["codex", "openrouter", "unknown"]) {
+    expect(Settings.safeParse({ portraitEngine }).success).toBe(false);
+  }
+});
+
 test("the renamed settings parse, and the old names are refused", () => {
   const renamed = {
     appointmentsCalendar: { account: "a@example.com", calendar: "Life" },
@@ -156,27 +169,19 @@ test("settings-cross-process-freshness: a process reads changes without invalida
 
 test("preferences-safety-not-settable: his preferences are only Life's pacing; no safety rule is a setting or a preference", () => {
   expect(Object.keys(Preferences.shape).toSorted()).toEqual([
-    "askWithinDays",
-    "autoAddDaily",
     "calendarReminderMinutes",
     "callsPastSpendingStop",
     "cardDeadlineMarginHours",
-    "cardMaxHoldHours",
-    "eventWakeGapMinutes",
     "importantWorkStopTimes",
     "minInterruptImpact",
-    "notNowHoldHours",
-    "ownPromiseWaitHours",
     "pastMonthWakeDelayMinutes",
-    "urgentWithinHours",
-    "wakeSettleSeconds",
     "workSpendingStopPercent",
   ]);
   for (const safety of [
     { sendGuard: false },
     { preferences: { sendGuard: false } },
     { preferences: { exactDraftSend: false } },
-    { preferences: { askWithinDays: 31 } },
+    { preferences: { calendarReminderMinutes: 1441 } },
     { preferences: { minInterruptImpact: "none" } },
   ]) {
     expect(Settings.safeParse(safety).success).toBe(false);
@@ -271,7 +276,7 @@ test("convert saved OpenRouter pins just once, keep other accounts and reject un
     });
     expect(readSettings(file)).toEqual(converted);
     const backups = readdirSync(dir).filter((name) =>
-      name.startsWith("settings.json.before-flash-")
+      name.startsWith("settings.json.before-conversion-")
     );
     expect(backups).toHaveLength(1);
     const [backupName] = backups;
@@ -285,3 +290,97 @@ test("convert saved OpenRouter pins just once, keep other accounts and reject un
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// What `init` wrote until v0.12, and full picks of that time: every later Life refused them at its start. With no default
+// runtime, agents ran on the memory engine's own.
+const CODEX_PICK = {
+  model: "sample-model",
+  options: [{ id: "reasoningEffort", value: "high" }],
+};
+const PI_PICK = {
+  model: PI_FLASH,
+  options: [{ id: "thinking", value: "low" }],
+};
+const OLD_RUNTIMES = {
+  claude: {},
+  codex: { effort: "high", model: "sample-model" },
+  pi: { effort: "low", model: "openrouter/other/sample" },
+};
+test.each([
+  [
+    "claude",
+    { runtimes: {} },
+    { defaultSelection: { instanceId: "claudeAgent" } },
+  ],
+  ["codex", { runtimes: {} }, { defaultSelection: { instanceId: "codex" } }],
+  ["openrouter", { runtimes: {} }, { defaultSelection: { instanceId: "pi" } }],
+  ["allmodels", { runtimes: {} }, { defaultSelection: { instanceId: "pi" } }],
+  [undefined, { runtimes: {} }, { defaultSelection: { instanceId: "pi" } }],
+  [
+    "codex",
+    { runtimes: { codex: OLD_RUNTIMES.codex } },
+    {
+      defaultSelection: { instanceId: "codex", ...CODEX_PICK },
+      instanceDefaults: { codex: CODEX_PICK },
+    },
+  ],
+  [
+    "openrouter",
+    { defaultRuntime: "claude", runtimes: {} },
+    { defaultSelection: { instanceId: "claudeAgent" } },
+  ],
+  [
+    "claude",
+    {
+      claudeApp: "/Applications/Sample.app",
+      defaultRuntime: "codex",
+      off: true,
+      roleRuntimes: { main: "pi", siri: "claude" },
+      runtimes: OLD_RUNTIMES,
+      webSearch: ["exa"],
+    },
+    {
+      defaultSelection: { instanceId: "codex", ...CODEX_PICK },
+      instanceDefaults: { codex: CODEX_PICK, pi: PI_PICK },
+      off: true,
+      roleSelections: { main: { instanceId: "pi", ...PI_PICK } },
+    },
+  ],
+  // Choices made since stand beside the old keys.
+  [
+    "codex",
+    {
+      defaultRuntime: "claude",
+      defaultSelection: { instanceId: "codex" },
+      instanceDefaults: { codex: { model: "newer-model" } },
+      roleRuntimes: { main: "claude" },
+      roleSelections: { main: { instanceId: "codex" } },
+      runtimes: OLD_RUNTIMES,
+    },
+    {
+      defaultSelection: { instanceId: "codex" },
+      instanceDefaults: { codex: { model: "newer-model" }, pi: PI_PICK },
+      roleSelections: { main: { instanceId: "codex" } },
+    },
+  ],
+  ["codex", { runtimes: {}, setupProvider: "none" }, { setupProvider: "none" }],
+])(
+  "agents kept by runtime name until v0.12 become T3 selections, once: %s %j",
+  (engine, agentService, expected) => {
+    const dir = mkdtempSync(join(tmpdir(), "life-settings-"));
+    const file = join(dir, "settings.json");
+    try {
+      writeFileSync(file, JSON.stringify({ agentService, engine }));
+      expect(needsSettingsMigration(file)).toBe(true);
+      const migrated = migrateSettingsFile(file, dir);
+      const converted: Record<string, unknown> = migrated.settings;
+      expect(converted.agentService).toEqual(expected);
+      expect(converted.engine).toBe(engine);
+      expect(readSettings(file)).toEqual(migrated.settings);
+      expect(migrateSettingsFile(file, dir).changed).toBe(false);
+      expect(readdirSync(dir)).toHaveLength(2);
+    } finally {
+      rmSync(dir, { force: true, recursive: true });
+    }
+  }
+);

@@ -5,7 +5,11 @@ POST /embed-ranges  body: Ogg Opus (any rate or channels, up to 16 MB). Headers 
               -> {embeddings: one {embedding: 192 floats (MECT-B2), L2-normalized, durationSeconds} or null
                   per range (null when it lies outside the file or holds under 0.5 s; one over
                   30 s is cut to its first 30 s), modelId, modelRevision}
+              Optional X-Early: 1: each embedding is kept in memory, by a digest of its samples, for 60 s after
+              its last use (at most 32), so the same audio asked for again isn't compared again.
 POST /transcribe    body: one block's audio, as above. Header X-Identity-Secret.
+              Optional X-Early: 1 (a "Hey Life" heard while he still talks): no language or scores, which it
+              doesn't use.
               -> {durationSeconds, turns: [{start, end, speaker, language, scores}], words: [{start, end,
                   text}], models: {name: "id@revision"}}
                   turns: Nemotron 3's speaker turns in time order, one speaker's joined across a
@@ -14,11 +18,17 @@ POST /transcribe    body: one block's audio, as above. Header X-Identity-Secret.
                   "0", "1"…; language VoxLingua107's top code ("en", "th"…) and scores its
                   probabilities of en, fr and th, for a turn of a second or more, else null.
                   words: Parakeet Ultra's over the whole block. Routing them is the caller's.
-POST /dictate       body: one composer dictation's audio, as above. Header X-Identity-Secret, optional X-Preview: 1.
-              -> {durationSeconds, language, words: [{start, end, text}], models: {name: "id@revision"}}
+POST /dictate       body: one composer dictation's audio, as above. Header X-Identity-Secret, optional X-Preview: 1,
+              optional X-Resumable: 1 (the composer's own previews: the next request of the same recording goes on
+              from this one).
+              -> {durationSeconds, phrases: [{language, scores, worded}], words: [{start, end, text}],
+                  models: {name: "id@revision"}}
                   Runs directly on the HTTP handler thread with full priority over background /transcribe and
-                  /embed-ranges work: previews run Parakeet Ultra alone; finals add single-pass clip-level
-                  VoxLingua107 (no Nemotron diarization).
+                  /embed-ranges work: previews run Parakeet Ultra alone; finals add for each phrase VoxLingua107's top
+                  code, its probabilities by code and whether Parakeet wrote words for it (no Nemotron diarization). Of a resumable recording only the
+                  words settled so far and a digest of their audio wait in memory, about a minute at most, never audio.
+POST /warm          no body. Header X-Identity-Secret. Loads every model /transcribe and /embed-ranges use that an idle
+              stretch unloaded, on the handler thread, and hears nothing. -> {ok: true} once they are loaded
 GET /owner-voice and POST /owner-voice: authenticated speaker pin and single-speaker setup embedding.
 GET  /health  -> {ok: true}
 
@@ -39,16 +49,22 @@ LIFE_SPEECH_MODEL (onnx only) chooses the recognition model: "ultra" (Parakeet U
 0.6b v3), each fp32 in MODEL_DIR/parakeet-<id>-<revision>; unset keeps the runtime's default in MODEL_DIR/parakeet.
 The speaker, language and turn models are shared by every choice; the answers' shape never changes.
 
+LIFE_SPEECH_MODE=recognition runs voice recognition alone, for a computer whose transcription is in the cloud: every
+command below handles only the speaker model, and what needs another model (/transcribe, /dictate, /warm and
+POST /owner-voice, whose one-speaker check is Nemotron's) answers 409. Unset runs everything.
+
   python app.py download   fetch the pinned models into MODEL_DIR (once; the server's volume)
   python app.py verify     offline setup: check installed files and CPU runtime without loading weights
   python app.py check      offline: every pinned file present, self-check, and fixtures/two-voices.ogg heard as
-                           its two voices, languages and words in valid time; prints outcomes only, exits 1 on failure
+                           its two voices, languages and words in valid time (recognition alone: its two voices told
+                           apart); prints outcomes only, exits 1 on failure
   python app.py            load, self-check, serve on HOST (default "::", every address) and PORT
 """
 
 from __future__ import annotations
 
 import gc
+import hashlib
 import hmac
 import io
 import json
@@ -64,10 +80,15 @@ from concurrent.futures import CancelledError, Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
 
 MODEL_DIR = os.environ.get("MODEL_DIR", "/models")
 RUNTIME = os.environ.get("SPEECH_RUNTIME", "mlx" if sys.platform == "darwin" else "onnx")
 THREADS = int(os.environ.get("THREADS", "0")) or os.cpu_count() or 1
+if os.environ.get("LIFE_SPEECH_MODE", "") not in ("", "recognition"):
+    raise ValueError("LIFE_SPEECH_MODE must be recognition or unset")
+# False when it runs voice recognition alone: the speaker model is then the only one it knows.
+TRANSCRIBES = os.environ.get("LIFE_SPEECH_MODE", "") == ""
 # name: (Hugging Face repo, pinned revision, the files used; None for all)
 # MECT-B2's code: AntSpeaker is no package, so `download` unpacks this commit of it beside the weights.
 ANTSPEAKER = ("ant-research/AntSpeaker", "976f462d7af33a36b5dc2f0d6d75d6f044220d27")
@@ -117,6 +138,8 @@ def parakeet_pin(runtime: str, choice: str) -> tuple[tuple, str]:
 
 SPEECH_MODEL = os.environ.get("LIFE_SPEECH_MODEL", "")
 MODELS["parakeet"], PARAKEET_FOLDER = parakeet_pin(RUNTIME, SPEECH_MODEL)
+if not TRANSCRIBES:
+    MODELS = {"mect-b2": MODELS["mect-b2"]}
 SAMPLE_RATE = 16_000
 DIMENSIONS = 192
 MIN_SECONDS, MAX_SECONDS = 0.5, 30.0
@@ -131,8 +154,34 @@ PARAKEET_CHUNK_SECONDS = 600
 # Background /transcribe slices audio into bounded windows so interactive /dictate gets Parakeet within ~0.5 s.
 PARAKEET_SLICE_SECONDS = 30.0
 PARAKEET_OVERLAP_SECONDS = 2.0
-# Single-pass clip-level language check on /dictate finals caps at 30 s so long dictations stay fast.
-LANGUAGE_MAX_SECONDS = 30.0
+# A /dictate final's language checks: one per phrase, its sound up to JOIN_GAP_SECONDS of quiet, at most this much of
+# it at once. A phrase under PHRASE_MIN_SECONDS is judged with its neighbor: alone, the check mostly guesses wrong.
+# But one Parakeet wrote no words for is always judged: that is what it does with many languages it doesn't have.
+LANGUAGE_PIECE_SECONDS = 15.0
+PHRASE_MIN_SECONDS = 2.0
+# Loudness is read in frames this long; under this share of the way from the room's own noise (its quietest
+# NOISE_SHARE of frames) to his words' usual loudness is quiet.
+LEVEL_SECONDS = 0.1
+QUIET_LEVEL = 0.25
+NOISE_SHARE = 0.05
+# A resumable dictation settles its words once more than this is unsettled, at the widest pause that leaves at least
+# SETTLE_LEAST_SECONDS before it and SETTLE_TAIL_SECONDS after it; the next request hears SETTLE_CONTEXT_SECONDS before that pause again, for context.
+SETTLE_SECONDS = 20.0
+SETTLE_TAIL_SECONDS = 5.0
+SETTLE_LEAST_SECONDS = 8.0
+# How far a word's time may move between two hearings of it.
+WORD_DRIFT_SECONDS = 0.3
+SETTLE_CONTEXT_SECONDS = 2.0
+# How long an unfinished dictation's settled words wait for its next request.
+SETTLED_KEPT_SECONDS = 60.0
+# Composer dictation used within this long keeps its models loaded: a reload costs seconds as he starts speaking.
+DICTATION_WARM_SECONDS = 24 * 3600.0
+DICTATION_MODELS = ("parakeet", "voxlingua")
+# Its last use, across restarts: an empty file, only its time matters.
+DICTATED_AT = os.path.join(MODEL_DIR, ".dictated")
+# macOS takes an idle model's GPU memory back within seconds, and the next request waits about 600 ms for it: while
+# composer dictation is in use, a one-number sum this often keeps the wired model ready for his first words.
+READY_SECONDS = 1.0
 QUEUE_SIZE = int(os.environ.get("QUEUE_SIZE", "8"))
 RETRY_AFTER = "5"
 WAIT_SECONDS = 120
@@ -171,6 +220,8 @@ SLOT_LOCKS = {
     "nemotron": nemotron_lock,
     "parakeet": parakeet_lock,
 }
+if not TRANSCRIBES:
+    SLOT_LOCKS = {"speaker": speaker_lock}
 _torch_threads_lock = threading.Lock()
 _torch_threads_set = False
 
@@ -257,7 +308,7 @@ def download(names=tuple(MODELS)):
         snapshot_download(repo, revision=revision, local_dir=model_path(name), allow_patterns=files)
     if "mect-b2" in names and not os.path.exists(antspeaker_path()):
         repo, commit = ANTSPEAKER
-        with urllib.request.urlopen(f"https://github.com/{repo}/archive/{commit}.tar.gz") as archive:
+        with urllib.request.urlopen(f"https://github.com/{repo}/archive/{commit}.tar.gz", timeout=120) as archive:
             # The archive's one folder is AntSpeaker-<commit>; renamed into place, so a cut download is fetched again.
             with tempfile.TemporaryDirectory(dir=model_path("mect-b2")) as part:
                 tarfile.open(fileobj=archive, mode="r|gz").extractall(part, filter="data")
@@ -370,6 +421,21 @@ def _default_loaders(runtime: str):
     }
 
 
+def note_dictation():
+    """Composer dictation is in use: its models stay loaded."""
+    try:
+        Path(DICTATED_AT).touch()
+    except OSError:
+        pass  # only a slower first dictation after an idle stretch
+
+
+def dictates_lately() -> bool:
+    try:
+        return time.time() - os.path.getmtime(DICTATED_AT) < DICTATION_WARM_SECONDS
+    except OSError:
+        return False
+
+
 class Models:
     """Every model, loaded at startup for self-check, unloaded after idle stretches, and reloaded on demand."""
 
@@ -417,6 +483,12 @@ class Models:
     def parakeet(self):
         return self._get("parakeet")
 
+    def warm(self):
+        """Loads what an idle stretch unloaded, one model at a time under its own lock alone: a dictation meanwhile waits
+        at most for a model it needs itself. Parakeet first: the live words need it soonest."""
+        for name in ("parakeet", "nemotron", "speaker", "voxlingua"):
+            self._get(name)
+
     def loaded_names(self) -> set[str]:
         return set(self._slots)
 
@@ -427,7 +499,10 @@ class Models:
             return []
         at = time.monotonic() if now is None else now
         unloaded: list[str] = []
+        warm = DICTATION_MODELS if dictates_lately() else ()
         for name, lock in self._locks.items():
+            if name in warm:
+                continue
             if not lock.acquire(blocking=False):
                 continue
             try:
@@ -443,11 +518,34 @@ class Models:
                 _clear_mlx_cache()
         return unloaded
 
+    def stay_ready(self):
+        """Keeps a loaded Parakeet's GPU memory resident while composer dictation is in use. A busy one needs nothing."""
+        lock = self._locks.get("parakeet")
+        if lock is None or not dictates_lately() or not lock.acquire(blocking=False):
+            return
+        try:
+            stay = getattr(self._slots.get("parakeet"), "stay_ready", None)
+            if stay is not None:
+                stay()
+        finally:
+            lock.release()
+
+
+def load_onnxruntime():
+    """ONNX Runtime with its usage reports to Microsoft off. Before anything else imports it: the Linux build sends them
+    itself, over HTTPS, and reads the variable as it loads; the Windows build hands them to Windows, which can turn
+    them back on after the call (SECURITY.md)."""
+    os.environ["ORT_DISABLE_TELEMETRY"] = "1"
+    import onnxruntime
+
+    onnxruntime.disable_telemetry_events()
+    return onnxruntime
+
 
 class OnnxParakeet:
     def __init__(self, path: str):
+        onnxruntime = load_onnxruntime()
         import onnx_asr
-        import onnxruntime
 
         options = onnxruntime.SessionOptions()
         options.intra_op_num_threads = THREADS
@@ -466,11 +564,24 @@ class OnnxParakeet:
         ]
 
 
+# Room beside the model for a short request's own buffers.
+MLX_WIRED_SPARE_BYTES = 256 * 1024 * 1024
+
+
 class MlxParakeet:
     def __init__(self, path: str):
+        import mlx.core as mx
         from mlx_audio.stt.utils import load_model
 
         self.model = load_model(path)
+        # Its memory may stay resident, and does while `stay_ready` runs. Neither is enough alone.
+        limit = mx.get_active_memory() + MLX_WIRED_SPARE_BYTES
+        mx.set_wired_limit(min(limit, mx.device_info()["max_recommended_working_set_size"]))
+
+    def stay_ready(self):
+        import mlx.core as mx
+
+        mx.eval(mx.array(1.0) + 1.0)
 
     def tokens(self, samples) -> list[tuple[str, float, float]]:
         import mlx.core as mx
@@ -549,8 +660,8 @@ def embed(models: Models, samples) -> list[float]:
 SCORED = ("en", "fr", "th")
 
 
-def language(models: Models, samples) -> tuple[str, dict[str, float]]:
-    """VoxLingua107's top code, and its probabilities of the SCORED languages."""
+def language_scores(models: Models, samples) -> dict[str, float]:
+    """VoxLingua107's probability of each of its languages, by code."""
     import torch
 
     with voxlingua_lock, torch.inference_mode():
@@ -558,9 +669,13 @@ def language(models: Models, samples) -> tuple[str, dict[str, float]]:
         log_probs = vox.classify_batch(torch.from_numpy(samples)[None])[0][0]
         labels = vox.hparams.label_encoder.ind2lab
         _touch(models, "voxlingua")
-    codes = [labels[i].split(":")[0] for i in range(len(labels))]
-    probs = log_probs.exp().tolist()
-    return codes[int(log_probs.argmax())], {c: probs[codes.index(c)] for c in SCORED}
+    return {labels[i].split(":")[0]: p for i, p in enumerate(log_probs.exp().tolist())}
+
+
+def language(models: Models, samples) -> tuple[str, dict[str, float]]:
+    """VoxLingua107's top code, and its probabilities of the SCORED languages."""
+    scores = language_scores(models, samples)
+    return max(scores, key=scores.get), {c: scores[c] for c in SCORED}
 
 
 def stitch_tokens(
@@ -572,8 +687,18 @@ def stitch_tokens(
     return [t for t in previous if t[1] < midpoint] + [t for t in incoming if t[1] >= midpoint]
 
 
+class CallerGone(Exception):
+    """Background work nobody waits for any more, left at its next step so what is behind it goes."""
+
+
+def stop_if(gone):
+    if gone():
+        raise CallerGone
+
+
 def parakeet_tokens_sliced(
-    models: Models, samples, *, yield_to_interactive: bool = False, yield_to_dictation: bool = False
+    models: Models, samples, *, yield_to_interactive: bool = False, yield_to_dictation: bool = False,
+    gone=lambda: False
 ) -> list[tuple[str, float, float]]:
     """Decodes `samples` with Parakeet in bounded slices, yielding to interactive work (or to dictation alone)
     between slices."""
@@ -581,6 +706,7 @@ def parakeet_tokens_sliced(
     def pause():
         if yield_to_interactive or yield_to_dictation:
             wait_for_interactive_clear(dictation_only=not yield_to_interactive)
+        stop_if(gone)
 
     total_samples = len(samples)
     slice_samples = int(PARAKEET_SLICE_SECONDS * SAMPLE_RATE)
@@ -612,44 +738,221 @@ def parakeet_tokens_sliced(
     return stitched
 
 
-def dictate(models: Models, samples, *, preview: bool = False, gone=lambda: False) -> dict | None:
-    """Fast composer dictation: Parakeet Ultra directly under full priority, plus clip-level language on finals."""
+class Settled(NamedTuple):
+    """The start of one dictation whose words no longer change."""
+
+    samples: int = 0  # how much of its audio they cover
+    digest: bytes = b""  # of that audio: the next request goes on from here only if it starts with the same
+    words: tuple = ()
+    judged: int = 0  # how much of its audio `phrases` covers: up to the last settled word, never into the pause
+    phrases: tuple = ()  # what `judged_phrases` says of each
+    at: float = 0.0
+
+
+# ponytail: one dictation at a time; a second one meanwhile only hears its whole recording again.
+settled = Settled()  # guarded by parakeet_lock
+
+
+def digest_of(samples) -> bytes:
+    return hashlib.sha256(memoryview(samples).cast("B")).digest()
+
+
+def settled_for(samples) -> Settled:
+    """What is settled of the dictation `samples` belongs to; nothing for any other recording."""
+    fresh = time.monotonic() - settled.at < SETTLED_KEPT_SECONDS
+    if fresh and 0 < settled.samples <= len(samples) and digest_of(samples[: settled.samples]) == settled.digest:
+        return settled
+    return Settled()
+
+
+def drop_settled(older_than: float = 0.0):
+    global settled
+    with parakeet_lock:
+        if time.monotonic() - settled.at >= older_than:
+            settled = Settled()
+
+
+# Voices already compared, by their exact samples: a "Hey Life" check embeds his finished turns while he still talks,
+# and the same audio gives the same embedding. In memory only, dropped EMBEDDED_KEPT_SECONDS after its last use.
+EMBEDDED_KEPT_SECONDS = 60.0
+EMBEDDED_MOST = 32
+embedded: dict[bytes, tuple[float, list[float]]] = {}
+embedded_lock = threading.Lock()
+
+
+def drop_embedded(older_than: float = 0.0):
+    with embedded_lock:
+        for key in [k for k, (at, _) in embedded.items() if time.monotonic() - at >= older_than]:
+            del embedded[key]
+
+
+def embed_once(models: Models, clip, *, keep: bool) -> list[float]:
+    """The clip's embedding, the one already kept for it when there is one; kept only when `keep`."""
+    key = digest_of(clip)
+    drop_embedded(EMBEDDED_KEPT_SECONDS)
+    with embedded_lock:
+        found = embedded.pop(key, None)
+    vector = found[1] if found else embed(models, clip)
+    with embedded_lock:
+        if not (keep or found):
+            return vector
+        embedded[key] = (time.monotonic(), vector)
+        while len(embedded) > EMBEDDED_MOST:
+            del embedded[next(iter(embedded))]
+    return vector
+
+
+def settle_at(words: list[dict], start: float, end: float) -> float | None:
+    """The middle of the widest pause between two words of `start`..`end`, the latest of equals; None without one."""
+    pauses = [
+        (after["start"] - before["end"], (before["end"] + after["start"]) / 2)
+        for before, after in zip(words, words[1:])
+        if start < before["end"] <= after["start"] <= end
+    ]
+    return max(pauses)[1] if pauses else None
+
+
+def words_after(before: Settled, heard: list[dict]) -> list[dict]:
+    """The words of `heard` after the settled ones: after the last of them, heard again in its context; when it isn't,
+    after its pause."""
+    spelling = lambda w: re.sub(r"\W", "", w["text"]).lower()
+    last = before.words[-1] if before.words else None
+    again = [
+        (abs(w["start"] - last["start"]), i)
+        for i, w in enumerate(heard)
+        if last and spelling(w) == spelling(last) and abs(w["start"] - last["start"]) <= WORD_DRIFT_SECONDS
+    ]
+    return heard[min(again)[1] + 1 :] if again else [w for w in heard if w["start"] >= before.samples / SAMPLE_RATE]
+
+
+def levels_of(samples) -> list[float]:
+    """The loudness (root mean square) of each whole LEVEL_SECONDS."""
+    import numpy as np
+
+    size = int(LEVEL_SECONDS * SAMPLE_RATE)
+    frames = np.asarray(samples[: len(samples) // size * size]).reshape(-1, size)
+    return np.sqrt((frames**2).mean(axis=1)).tolist()
+
+
+def phrases_of(samples, words: list[dict], start: float, end: float) -> list[list[float]]:
+    """The [start, end] of each phrase of `start`..`end`, by its sound: a word's time can run over a pause."""
+    levels = levels_of(samples[int(start * SAMPLE_RATE) : int(end * SAMPLE_RATE)])
+    at = lambda second: int((second - start) / LEVEL_SECONDS)
+    spoken = sorted(x for w in words for x in levels[at(w["start"]) : at(w["end"]) + 1])
+    noise = sorted(levels)[int(len(levels) * NOISE_SHARE)] if levels else 0.0
+    least = noise + (spoken[len(spoken) // 2] - noise) * QUIET_LEVEL if spoken else 0.0
+    sounds: list[list[float]] = []
+    for i, level in enumerate(levels):
+        a, b = start + i * LEVEL_SECONDS, start + (i + 1) * LEVEL_SECONDS
+        if level < least:
+            continue
+        if sounds and a - sounds[-1][1] < JOIN_GAP_SECONDS:
+            sounds[-1][1] = b
+        else:
+            sounds.append([a, b])
+    phrases: list[list[float]] = []
+    joins = alone = last_unheard = False  # the last phrase takes the next one; the one before it takes none
+    for a, b in sounds:
+        unheard = b - a >= LANGUAGE_MIN_SECONDS and not any(a <= w["start"] < b for w in words)
+        if joins and not unheard:
+            phrases[-1][1] = b
+        else:
+            phrases.append([a, b])
+            alone, last_unheard = last_unheard, unheard
+        joins = not unheard and phrases[-1][1] - phrases[-1][0] < PHRASE_MIN_SECONDS
+    if joins and len(phrases) > 1 and not alone:
+        last = phrases.pop()
+        phrases[-1][1] = last[1]
+    return phrases
+
+
+def judged_phrases(models: Models, samples, words: list[dict], start: int, end: int) -> list[dict]:
+    """Each phrase of `start`..`end`: its top language, its scores and whether it has words. Audio under
+    LANGUAGE_MIN_SECONDS is not judged."""
+    size = int(LANGUAGE_PIECE_SECONDS * SAMPLE_RATE)
+    begins, ends = start / SAMPLE_RATE, end / SAMPLE_RATE
+    within = [w for w in words if begins <= w["start"] < ends]
+    pieces = []
+    for a, b in phrases_of(samples, within, begins, ends):
+        a, b = max(start, int(a * SAMPLE_RATE)), min(end, int(b * SAMPLE_RATE))
+        # A shorter last piece is heard with what came before it.
+        pieces += [(max(a, min(at, b - size)), min(at + size, b)) for at in range(a, b, size)]
+    judged = []
+    for a, b in pieces:
+        if b - a < LANGUAGE_MIN_SECONDS * SAMPLE_RATE:
+            continue
+        scores = language_scores(models, samples[a:b])
+        judged.append(
+            {
+                "language": max(scores, key=scores.get),
+                "scores": scores,
+                "worded": any(a <= w["start"] * SAMPLE_RATE < b for w in within),
+            }
+        )
+    return judged
+
+
+def dictate(
+    models: Models, samples, *, preview: bool = False, resumable: bool = False, gone=lambda: False
+) -> dict | None:
+    """Fast composer dictation: Parakeet Ultra directly under full priority, plus the languages spoken on finals.
+    Only what follows the words already settled for this same recording is heard."""
+    global settled
     with interactive_gate(dictation=True):
         if gone():
             return None
         with parakeet_lock:
             if gone():
                 return None
-            tokens = models.parakeet.tokens(samples)
+            before = settled_for(samples) if resumable or not preview else Settled()
+            origin = max(0, before.samples - int(SETTLE_CONTEXT_SECONDS * SAMPLE_RATE))
+            tokens = models.parakeet.tokens(samples[origin:])
             _touch(models, "parakeet")
-        duration = len(samples) / SAMPLE_RATE
-        words = words_of(tokens)
-        if preview:
-            return {
-                "durationSeconds": duration,
-                "language": None,
-                "models": {"parakeet": provenance("parakeet")},
-                "words": words,
-            }
-        lang_code = None
-        if duration >= LANGUAGE_MIN_SECONDS:
+            offset, begins = origin / SAMPLE_RATE, before.samples / SAMPLE_RATE
+            heard = [{**w, "end": w["end"] + offset, "start": w["start"] + offset} for w in words_of(tokens)]
+            words = [*before.words, *words_after(before, heard)]
+            duration = len(samples) / SAMPLE_RATE
+            if not preview:
+                settled = Settled()
+            elif resumable:
+                pause = (
+                    settle_at(heard, begins + SETTLE_LEAST_SECONDS, duration - SETTLE_TAIL_SECONDS)
+                    if duration - begins > SETTLE_SECONDS
+                    else None
+                )
+                if pause is not None:
+                    upto = int(pause * SAMPLE_RATE)
+                    done = [w for w in words if w["start"] < pause]
+                    judged = int(done[-1]["end"] * SAMPLE_RATE)
+                    settled = Settled(
+                        samples=upto,
+                        digest=digest_of(samples[:upto]),
+                        words=tuple(done),
+                        judged=judged,
+                        phrases=(*before.phrases, *judged_phrases(models, samples, done, before.judged, judged)),
+                        at=time.monotonic(),
+                    )
+                elif before.samples:
+                    settled = before._replace(at=time.monotonic())
+        phrases = []
+        if not preview:
             if gone():
                 return None
-            cap = int(LANGUAGE_MAX_SECONDS * SAMPLE_RATE)
-            lang_code, _ = language(models, samples[:cap])
+            phrases = [*before.phrases, *judged_phrases(models, samples, words, before.judged, len(samples))]
         return {
             "durationSeconds": duration,
-            "language": lang_code,
-            "models": {name: provenance(name) for name in ("parakeet", "voxlingua")},
+            "phrases": phrases,
+            "models": {name: provenance(name) for name in (("parakeet",) if preview else DICTATION_MODELS)},
             "words": words,
         }
 
 
-def speaker_segments(models, samples, preemptible=True, yield_to_dictation=False):
+def speaker_segments(models, samples, preemptible=True, yield_to_dictation=False, gone=lambda: False):
     import torch
 
     if preemptible or yield_to_dictation:
         wait_for_interactive_clear(dictation_only=not preemptible)
+    stop_if(gone)
     with nemotron_lock, torch.inference_mode():
         processor = models.processor
         nemotron = models.nemotron
@@ -691,14 +994,19 @@ def owner_voice(models, samples):
     return {**speaker_info(), "durationSeconds": speech.size / SAMPLE_RATE, "embedding": embed(models, speech)}
 
 
-def transcribe(models: Models, samples, *, preemptible: bool = True) -> dict:
+def transcribe(
+    models: Models, samples, *, preemptible: bool = True, languages: bool = True, gone=lambda: False
+) -> dict:
     """Background (`preemptible`) yields to every interactive request between steps; interactive yields to
     dictation alone."""
-    turns = exclusive(speaker_segments(models, samples, preemptible, yield_to_dictation=not preemptible))
+    turns = exclusive(
+        speaker_segments(models, samples, preemptible, yield_to_dictation=not preemptible, gone=gone)
+    )
     for turn in turns:
         wait_for_interactive_clear(dictation_only=not preemptible)
+        stop_if(gone)
         piece = samples[int(turn["start"] * SAMPLE_RATE) : int(turn["end"] * SAMPLE_RATE)]
-        judged = piece.size >= LANGUAGE_MIN_SECONDS * SAMPLE_RATE
+        judged = languages and piece.size >= LANGUAGE_MIN_SECONDS * SAMPLE_RATE
         turn["language"], turn["scores"] = language(models, piece) if judged else (None, None)
     return {
         "durationSeconds": samples.size / SAMPLE_RATE,
@@ -706,7 +1014,8 @@ def transcribe(models: Models, samples, *, preemptible: bool = True) -> dict:
         "turns": turns,
         "words": words_of(
             parakeet_tokens_sliced(
-                models, samples, yield_to_interactive=preemptible, yield_to_dictation=not preemptible
+                models, samples, yield_to_interactive=preemptible, yield_to_dictation=not preemptible,
+                gone=gone,
             )
         ),
     }
@@ -773,6 +1082,8 @@ def self_check(models: Models):
     assert first.shape == (DIMENSIONS,), first.shape
     assert abs(np.linalg.norm(first) - 1) < 1e-6
     assert np.allclose(first, embed(models, synthetic_clip()), atol=1e-5), "not deterministic"
+    if not TRANSCRIBES:
+        return
     heard = transcribe(models, synthetic_clip(5.0))
     assert set(heard) == {"durationSeconds", "models", "turns", "words"}, heard.keys()
 
@@ -814,8 +1125,14 @@ def verify():
     """Setup only. No weights loaded and no audio processed."""
     if missing := missing_models():
         sys.exit(f"Missing speech files for {', '.join(missing)}")
+    if not TRANSCRIBES:
+        import soundfile  # noqa: F401  (an import that fails is the runtime missing)
+        import torch  # noqa: F401
+        import torchaudio  # noqa: F401
+
+        return
+    onnxruntime = load_onnxruntime()
     import onnx_asr
-    import onnxruntime
 
     if not callable(onnx_asr.load_model) or "CPUExecutionProvider" not in onnxruntime.get_available_providers():
         sys.exit("Speech CPU runtime unavailable")
@@ -869,6 +1186,13 @@ def fixture_problems(heard: dict) -> list[str]:
     return problems
 
 
+def voice_problems(models: Models, samples) -> list[str]:
+    """What recognition gets wrong on the fixture: its first voice must sound more like itself than like its second."""
+    first, again, other = (embed(models, samples[a * SAMPLE_RATE : b * SAMPLE_RATE]) for a, b in ((0, 2), (2, 4), (6, 10)))
+    same, apart = (sum(x * y for x, y in zip(first, v)) for v in (again, other))
+    return [] if same > apart else [f"its two voices not told apart (same {same:.2f}, other {apart:.2f})"]
+
+
 def check(*, load=None) -> int:
     """Offline proof of an install: every pinned file present, the models' self-check, and the bundled fixture
     heard as its two voices, languages and words in valid time. Prints only outcomes (never a word or any audio);
@@ -876,8 +1200,8 @@ def check(*, load=None) -> int:
     # Inference never reaches the network: a missing file is a failure here, never a download.
     for flag in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
         os.environ[flag] = "1"
-    parakeet = f"{provenance('parakeet')} in {PARAKEET_FOLDER}"
-    print(f"check: {RUNTIME}, parakeet {parakeet}", flush=True)
+    what = f"{RUNTIME}, parakeet {provenance('parakeet')} in {PARAKEET_FOLDER}" if TRANSCRIBES else "recognition only"
+    print(f"check: {what}", flush=True)
 
     def fail(reason: str) -> int:
         print(f"check failed: {reason}", file=sys.stderr, flush=True)
@@ -892,7 +1216,13 @@ def check(*, load=None) -> int:
         models = (load or Models)()
         self_check(models)
         loaded = time.monotonic()
-        heard = transcribe(models, read_audio(FIXTURE.read_bytes()))
+        samples = read_audio(FIXTURE.read_bytes())
+        if not TRANSCRIBES:
+            if problems := voice_problems(models, samples):
+                return fail("; ".join(problems))
+            print(f"check passed: load and self-check {loaded - began:.1f} s, two voices told apart", flush=True)
+            return 0
+        heard = transcribe(models, samples)
         heard_at = time.monotonic()
     except Exception as error:  # noqa: BLE001  any failure is the check's answer, without its traceback's locals
         return fail(type(error).__name__)
@@ -937,8 +1267,8 @@ def run_next(models: Models):
     elif future.set_running_or_notify_cancel():
         try:
             future.set_result(work(models))
-        except Exception as error:  # reported to the waiting request
-            future.set_exception(error)
+        except Exception as error:  # reported to the waiting request, without its traceback's locals (the samples)
+            future.set_exception(error.with_traceback(None))
 
 
 def worker(models: Models):
@@ -951,10 +1281,9 @@ def idle_reaper(
     stop_event: threading.Event | None = None,
     interval: float | None = None,
 ):
-    """Periodically unloads idle models so quiet stretches don't keep GBs pinned in RAM."""
-    if IDLE_UNLOAD_SECONDS <= 0 and interval is None:
-        return
-    wait = min(30.0, max(1.0, IDLE_UNLOAD_SECONDS / 4.0)) if interval is None else interval
+    """Periodically unloads idle models so quiet stretches don't keep GBs pinned in RAM (IDLE_UNLOAD_SECONDS 0
+    keeps them), and drops an abandoned dictation's words."""
+    wait = min(30.0, max(1.0, IDLE_UNLOAD_SECONDS / 4.0) if IDLE_UNLOAD_SECONDS > 0 else 30.0) if interval is None else interval
     while True:
         if stop_event is not None:
             if stop_event.wait(wait):
@@ -962,6 +1291,18 @@ def idle_reaper(
         else:
             time.sleep(wait)
         models.unload_idle()
+        drop_settled(SETTLED_KEPT_SECONDS)
+        drop_embedded(EMBEDDED_KEPT_SECONDS)
+
+
+def keep_ready(models: Models):
+    while True:
+        time.sleep(READY_SECONDS)
+        try:
+            models.stay_ready()
+        except Exception as error:  # only a slower first preview
+            print(f"keeping dictation ready failed: {type(error).__name__}", flush=True)
+            return
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -979,7 +1320,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        if self.path not in ("/embed-ranges", "/transcribe", "/dictate", "/owner-voice"):
+        if self.path not in ("/embed-ranges", "/transcribe", "/dictate", "/owner-voice", "/warm"):
             return self.reply(404, {"error": "not found"})
         given = self.headers.get("X-Identity-Secret", "").encode()
         if not hmac.compare_digest(given, self.secret):
@@ -998,14 +1339,30 @@ class Handler(BaseHTTPRequestHandler):
         if priority not in waiting:
             return self.reply(400, {"error": "X-Priority must be interactive or ordinary"})
         body = self.rfile.read(length)
+        early = self.headers.get("X-Early") == "1"
+        if not TRANSCRIBES and self.path != "/embed-ranges":
+            return self.reply(409, {"error": "this service only recognizes voices"})
         try:
+            if self.path == "/warm":
+                if self.models is None:
+                    return self.reply(503, {"error": "busy"}, {"Retry-After": RETRY_AFTER})
+                try:
+                    self.models.warm()
+                except Exception as error:
+                    return self.reply(500, {"error": type(error).__name__})
+                return self.reply(200, {"ok": True})
             if self.path == "/dictate":
                 samples = read_audio(body)
                 if self.models is None:
                     return self.reply(503, {"error": "busy"}, {"Retry-After": RETRY_AFTER})
                 preview = self.headers.get("X-Preview") == "1"
+                resumable = self.headers.get("X-Resumable") == "1"
+                if resumable:
+                    note_dictation()
                 try:
-                    heard = dictate(self.models, samples, preview=preview, gone=self.caller_gone)
+                    heard = dictate(
+                        self.models, samples, preview=preview, resumable=resumable, gone=self.caller_gone
+                    )
                 except Exception as error:
                     return self.reply(500, {"error": type(error).__name__})
                 if heard is None:
@@ -1026,7 +1383,9 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception as error:
                         return self.reply(500, {"error": type(error).__name__})
                     return self.reply(200, heard)
-                return self.run(lambda models: transcribe(models, samples), lambda heard: heard, priority)
+                return self.run(
+                    lambda models: transcribe(models, samples, languages=not early, gone=self.caller_gone),
+                    lambda heard: heard, priority)
             clips = clips_of(read_audio(body), parse_ranges(self.headers.get("X-Ranges", "")))
         except ValueError as error:
             return self.reply(400, {"error": str(error)})
@@ -1048,7 +1407,8 @@ class Handler(BaseHTTPRequestHandler):
             out = []
             for c in kept:
                 wait_for_interactive_clear()
-                out.append(embed(models, c))
+                stop_if(self.caller_gone)
+                out.append(embed_once(models, c, keep=early))
             return out
 
         self.run(embed_all, answer, priority)
@@ -1072,6 +1432,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(504, {"error": "timed out"})
             except CancelledError:  # the worker found it past its wait, or its caller gone
                 return None if self.caller_gone() else self.reply(504, {"error": "timed out"})
+            except CallerGone:
+                return None
             except Exception as error:
                 return self.reply(500, {"error": type(error).__name__})
         self.reply(200, answer(result))
@@ -1114,11 +1476,11 @@ def main():
     Handler.secret = secret.encode()
     models = Models()
     self_check(models)
-    print(f"self-check passed ({RUNTIME})", flush=True)
+    print(f"self-check passed ({RUNTIME if TRANSCRIBES else 'recognition only'})", flush=True)
     Handler.models = models
     threading.Thread(target=worker, args=(models,), daemon=True).start()
-    if IDLE_UNLOAD_SECONDS > 0:
-        threading.Thread(target=idle_reaper, args=(models,), daemon=True).start()
+    threading.Thread(target=idle_reaper, args=(models,), daemon=True).start()
+    threading.Thread(target=keep_ready, args=(models,), daemon=True).start()
     host = os.environ.get("HOST", "::")
     # "::" is dual stack: IPv4 and IPv6 hosts both reach it. Life.app's voice job sets 127.0.0.1.
     Server.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET

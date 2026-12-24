@@ -1,9 +1,9 @@
 import { HOUR } from "../../core/clock";
 import { isOn } from "../../core/outputs";
 import { localTime } from "../../memory/time/zone-store";
-import { JOB_FAILURE_LOOP } from "../watcher/job-status";
-import type { Card } from "./card";
-import { firstOf } from "./card";
+import type { Card } from "../health/card";
+import { firstOf } from "../health/card";
+import { JOB_FAILURE_LOOP } from "../health/job-status";
 import type { lifeStatus } from "./life";
 
 type Backup = Awaited<ReturnType<typeof lifeStatus>>["backup"];
@@ -71,7 +71,8 @@ export const jobCards = (
   const failed = jobs.find(
     (job) =>
       job.state === "stuck" ||
-      (job.state === "failed" &&
+      // Running again hides nothing: a job each restart cuts short is always running when read.
+      (job.state !== "off" &&
         (job.consecutiveFailures ?? 0) >= JOB_FAILURE_LOOP)
   );
   if (failed) {
@@ -85,7 +86,7 @@ export const jobCards = (
       id: "background-tasks",
       name: "Life",
       tone: "bad",
-      word: failed.state,
+      word: failed.state === "stuck" ? "stuck" : "failed",
     });
   }
   return cards;

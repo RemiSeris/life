@@ -14,7 +14,7 @@ import type {
   AgentToolRole,
   SharedWrite,
 } from "../../host/http/tools/shared-write";
-import { ANY_TURN, inputAt } from "../../host/http/tools/shared-write";
+import { inputAt } from "../../host/http/tools/shared-write";
 import { SHARED_WRITES } from "../../host/http/tools/shared-writes";
 import { BLOCKS, blockGuideOf } from "../../wire/answer-blocks";
 import { readSpokenEvidence } from "../main-session/spoken-evidence";
@@ -25,8 +25,9 @@ import { agentToolCallerOf } from "./agent-tool-caller";
 import { artifactToolsOf } from "./artifact-tools";
 import { mainSessionToolsOf } from "./main-session-tools";
 import { outsideWorkToolsOf } from "./outside-work-tools";
+import { pictureTools } from "./picture-tools";
 import type { RegisteredAgentTool } from "./registered-agent-tool";
-import { agentToolRoleOf } from "./registered-agent-tool";
+import { agentToolRoleOf, ANY_TURN } from "./registered-agent-tool";
 import { refuseAgentToolCall } from "./turn-refusal";
 import { workToolsOf } from "./work-tools";
 
@@ -73,6 +74,7 @@ export function readsServerOf(
   const server = buildServer("reads");
   const role = agentToolRoleOf(agentOf(agentService.db, id), grant?.power);
   if (role === "main") {
+    server.isMainSession = true;
     server.spokenEvidence = (conversation, refs) =>
       readSpokenEvidence(agentService.db, conversation, refs);
     server.pages.set(
@@ -107,6 +109,7 @@ const registeredAgentToolsOf = (agentService: AgentService, id: string) => [
   ...mainSessionToolsOf(agentService),
   ...artifactToolsOf(agentService),
   ...outsideWorkToolsOf(agentService, id),
+  ...pictureTools,
 ];
 
 /** The assignment a managed-turn call acts on: strictly the granted `(turnId, assignmentId, subjectId)`. */
@@ -165,10 +168,11 @@ export function registeredAgentToolServer(
 ) {
   const server = lifeServerOf(
     "registered-agent-tools",
-    // Declared here, not by the first tool: a role with none still answers an empty list.
+    // Declared here, not by the first tool: a role with none still answers an empty list. `listChanged` false: each
+    // request builds its own server, so the list never changes under one, and Claude keeps no stream open to hear it.
     new McpServer(
       { name: "agent_service", version: "1" },
-      { capabilities: { tools: {} } }
+      { capabilities: { tools: { listChanged: false } } }
     )
   );
   // A turn of read-only power gets the reader's tools alone, whatever its runtime let through (`AgentPower`).

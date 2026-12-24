@@ -15,8 +15,6 @@ import { CONNECTOR_WRITES } from "../../core/write-allowlists";
 import { OWNER_REQUESTS } from "../../memory/owner-requests/submitted-request-events";
 import { readPlacesVisited } from "../../memory/people/places";
 import { readToldLife, TOLD_LIFE } from "../../memory/units/told-life";
-import { apply } from "../../sources/voice-server/voice-server-feed";
-import type { Stay } from "../../sources/voice-server/voice-server-places";
 import { CONNECTOR_TOOL_SIGNATURES } from "../../test-data/connector/connector-tool-signatures";
 import {
   mcpConnector as connector,
@@ -36,7 +34,9 @@ import {
   turnFixture,
   voiceStore,
 } from "../../test-data/store-fixtures";
-import { requestsForReaderOf } from "../owner-requests/inbox";
+import { apply } from "../../voice-server/voice-server-feed";
+import type { Stay } from "../../voice-server/voice-server-places";
+import { requestsForReaderOf } from "../open-requests/open-requests";
 import { acceptsGzip, buildServer, maybeGzipMcpResponse } from "./mcp";
 import { capabilitiesAtConnector, notHis, withinBudgetOf } from "./mcp-tool";
 
@@ -44,6 +44,7 @@ const CHALLENGE = `Bearer resource_metadata="${metadata}", scope="life:read offl
 const HIS_ONLY = [
   "read_integrations",
   "read_hey_life_readiness",
+  "read_hey_life_request_end",
   "read_system_resource_samples",
   "read_model_spending",
   "read_life_conversation",
@@ -159,6 +160,7 @@ test("tools/list: the read-only tools; `correct_memory`, `answer_request_for_own
         "reconnect_messaging_network",
         "revoke_paired_app",
         "sleep_host",
+        "change_ai_account",
       ].includes(name),
       openWorldHint: false,
       readOnlyHint: false,
@@ -239,8 +241,15 @@ test("a call logs who asked, its arguments' names, and what surfaced without its
 
 test("his token only: an agent's read of read_system_resource_samples or read_model_spending is refused", async () => {
   const call = async (over: Record<string, unknown>, name: string) =>
-    (await rpc(await token(over), "tools/call", { arguments: {}, name })).json
-      .result;
+    (
+      await rpc(await token(over), "tools/call", {
+        arguments:
+          name === "read_hey_life_request_end"
+            ? { lines: ["Hey Life, call Ana"] }
+            : {},
+        name,
+      })
+    ).json.result;
   for (const agent of await Promise.all(
     HIS_ONLY.map((n) => call({ id: "agt_made" }, n))
   )) {
@@ -292,7 +301,7 @@ test("a refused token, invalid arguments and the SDK's own rejections are logged
   expect(logged().at(-1)?.refused).toBe("rejected");
 });
 
-test("a streamed request (subscriptions/listen) answers at once: nothing waits on its stream", async () => {
+test("a streamed request (subscriptions/listen) answers at once: nothing waits on its stream, and no list change is worth keeping it open for", async () => {
   const method = "subscriptions/listen";
   const res = await connector.request(
     new Request(RESOURCE, {
@@ -300,7 +309,7 @@ test("a streamed request (subscriptions/listen) answers at once: nothing waits o
         id: 1,
         jsonrpc: "2.0",
         method,
-        params: { _meta: META, notifications: {} },
+        params: { _meta: META, notifications: { toolsListChanged: true } },
       }),
       headers: {
         accept: "application/json, text/event-stream",
@@ -313,7 +322,11 @@ test("a streamed request (subscriptions/listen) answers at once: nothing waits o
     })
   );
   expect(res?.headers.get("content-type")).toContain("text/event-stream");
-  await res?.body?.cancel();
+  const reader = res?.body?.getReader();
+  const first = new TextDecoder().decode((await reader?.read())?.value);
+  expect(first).toContain("notifications/subscriptions/acknowledged");
+  expect(first).toContain('"notifications":{}');
+  await reader?.cancel();
 });
 
 test("reminders takes no instinct kind and needs his words: refused before anything acts", async () => {
@@ -473,15 +486,26 @@ test("a paired agent's card submits directly with shown and cursor; only he answ
     (await rpc(await token(over), "tools/call", { arguments: args, name })).json
       .result;
   const ownerRequest = {
+    ask: "Send the quote",
     context: "A made-up reason to ask.",
     deadline: new Date(Date.now() + DAY).toISOString(),
     options: [
       { id: "yes", label: "Send it" },
       { id: "no", label: "Not now" },
     ],
+    push: "none",
     question: "Send Kit the signed quote?",
+    recommended: "yes",
     title: "He asked for it by Friday.",
   };
+  expect(
+    JSON.stringify(
+      await call("submit_request_for_owner", {
+        ...ownerRequest,
+        push: undefined,
+      })
+    )
+  ).toContain("Not done: a card writes `push`");
   const asked = await call("submit_request_for_owner", ownerRequest);
   expect(asked.isError).toBe(false);
   const { cursor, deepLink, id, shown } = JSON.parse(asked.content[0].text);
@@ -489,10 +513,10 @@ test("a paired agent's card submits directly with shown and cursor; only he answ
   expect(deepLink).toBe(`life://open?kind=requestForOwner&ref=${id}`);
   expect(cursor).toBeString();
   const his = { agent: undefined };
-  const inbox = async () =>
+  const readListed = async () =>
     JSON.parse((await call("read_pending_owner_requests", {})).content[0].text)
       .requestsForOwner;
-  const [listed] = await inbox();
+  const [listed] = await readListed();
   expect(listed).toMatchObject({
     asker: "Orbit",
     group: "agent question",
@@ -534,7 +558,7 @@ test("a paired agent's card submits directly with shown and cursor; only he answ
     steps: [{ step: "plan" }, { step: "recorded" }],
     tool: "answer_request_for_owner",
   });
-  expect(await inbox()).toEqual([]);
+  expect(await readListed()).toEqual([]);
   const poll = async (over = {}) =>
     JSON.parse(
       (

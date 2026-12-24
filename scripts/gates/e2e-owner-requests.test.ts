@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Glob } from "bun";
 
 // The phone E2E's hand-made reads (`fixtures/e2e/`): every request for the owner carries `isOpen`, agreeing with its `state`
-// as the server works it out (`itemStateOf`, `apps/server/src/host/owner-requests/life-thread.ts`: open is `needs_you` or `later`).
+// as the server works it out (`itemStateOf`, `apps/server/src/host/life-thread/life-thread.ts`: open is `needs_you` or `later`).
 const FIXTURES = join(import.meta.dir, "../../fixtures");
 const E2E = join(FIXTURES, "e2e");
 const SCENARIOS = join(import.meta.dir, "../../apps/ios/LifeE2E/scenarios");
@@ -58,7 +58,6 @@ interface Read {
   decisions?: { ref: string }[];
   items?: (RequestForOwner & { id?: unknown })[];
   kind?: string;
-  opening?: { asks?: RequestForOwner[] };
   without?: string[];
 }
 
@@ -86,13 +85,11 @@ const readFixture = (path: string): Read => {
   };
 };
 
-/** The requests a step's thread read holds, by ref: its items' and its opening's. */
+/** The requests a step's thread read holds, by ref. */
 const threadRequestsOf = (thread: string | undefined) => {
   const read = thread ? readFixture(thread) : {};
   return new Set(
-    [...(read.items ?? []), ...(read.opening?.asks ?? [])]
-      .filter((i) => i.kind === "ask")
-      .map((i) => i.ref)
+    (read.items ?? []).filter((i) => i.kind === "ask").map((i) => i.ref)
   );
 };
 

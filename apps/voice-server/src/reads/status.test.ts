@@ -1,5 +1,5 @@
 // GET /status: what the owner's sessions read about capture and processing.
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 
 import { sha256Hex } from "@life/server/src/core/hash";
@@ -7,23 +7,27 @@ import type { JobState } from "@voice/db/schema";
 import {
   conversations,
   intelligenceRuns,
-  macWatch,
   speechFragments,
   transcriptionJobs,
 } from "@voice/db/schema";
 import { sql } from "drizzle-orm";
 
 import { createApp } from "../app";
-import { idle } from "../mac/quiet-dictation";
 import { services } from "../services";
 import { storeDiagnostic } from "../store/diagnostics";
 import { storeServerError } from "../store/error-reporting";
 import { record } from "../store/events";
 import { storeHeartbeat } from "../store/heartbeats";
 import type { Job } from "../store/jobs";
+import { completedJobTimes } from "../store/jobs";
 import { LATEST_VALID_SUMMARY_SQL } from "../store/runs";
 import { setSwitches } from "../store/switches";
-import { OWNER_TOKEN, testConfig, testDb } from "../test-support/testing";
+import {
+  OWNER_TOKEN,
+  seedTranscript,
+  testConfig,
+  testDb,
+} from "../test-support/testing";
 
 let env: Awaited<ReturnType<typeof testDb>>;
 beforeAll(() => {
@@ -33,7 +37,7 @@ afterAll(() => {
   env?.drop();
 });
 
-test("status gives the Pendant, the phone, the Mac, the chain's steps and the day's problems", async () => {
+test("status gives the Pendant, the phone, the model calls, the chain's steps and the day's problems", async () => {
   const app = createApp(
     services(testConfig("http://localhost:1"), env.db, { intelligence: null })
   );
@@ -65,13 +69,6 @@ test("status gives the Pendant, the phone, the Mac, the chain's steps and the da
       pagesSaved24h: 0,
     },
   });
-  env.db
-    .insert(macWatch)
-    .values({
-      heardAt: new Date(observedAt),
-      state: { ...idle, asleep: true },
-    })
-    .run();
   storeServerError(env.db, new Error("boom"), {
     method: "GET",
     route: "/x",
@@ -106,13 +103,8 @@ test("status gives the Pendant, the phone, the Mac, the chain's steps and the da
     recording: "recording",
     recordingKnownAt: "2026-10-01T02:29:00.000Z",
   });
-  expect(status.phoneHeartbeat.sync).toBe("caught_up");
-  expect(status.mac).toMatchObject({
-    asleep: true,
-    connected: false,
-    dictatingSince: null,
-    state: "asleep",
-  });
+  expect(status.phoneHeartbeats[0].sync).toBe("caught_up");
+  expect(status.mac).toEqual({ llm: { able: false, reason: null } });
   expect(status.problemsLast24h.server_error).toBeGreaterThanOrEqual(1);
   // An app error stands for its repeats.
   expect(status.problemsLast24h.app_error).toBeGreaterThanOrEqual(5);
@@ -123,7 +115,7 @@ test("status's pipeline: blocks waiting and submitted for transcription, open sp
   const s = services(testConfig("http://localhost:1"), env.db, {
     intelligence: null,
   });
-  // Summaries on (off by default), so they wait for the Mac.
+  // Summaries on (off by default), so they wait for its engine.
   setSwitches(env.db, { ai: true });
   const now = Date.now();
   const job = (state: JobState, seconds: number, at: Partial<Job> = {}) => ({
@@ -214,7 +206,7 @@ test("status's pipeline: blocks waiting and submitted for transcription, open sp
     waiting: { blocks: 2, forCredits: 0, seconds: 90 },
   });
   expect(pipeline.ai).toMatchObject({
-    // No Mac connected.
+    // No engine runs in tests.
     blockedBy: "macAway",
     running: [
       {
@@ -227,7 +219,7 @@ test("status's pipeline: blocks waiting and submitted for transcription, open sp
   });
   expect(pipeline.ai.lastSummaryAt).not.toBeNull();
 
-  // Summaries off: none is due, so nothing waits for the Mac.
+  // Summaries off: none is due, so nothing waits for the engine.
   setSwitches(env.db, { ai: false });
   await s.rolling.drain();
   const off = await (
@@ -255,7 +247,7 @@ test("the live status is the cheap part, open to readers too", async () => {
     "identity",
     "mac",
     "pendant",
-    "phoneHeartbeat",
+    "phoneHeartbeats",
     "phones",
     "pipeline",
     "switches",
@@ -299,4 +291,48 @@ test("voice-status-live-index: latest valid summary reads its partial index inst
   } finally {
     fixture.drop();
   }
+});
+
+// On an overloaded computer the archive check took the server's thread for minutes, and nothing else was answered.
+test("voice-answers-while-checking: while the archive check reads a large archive, plain requests are answered", async () => {
+  env.reset();
+  const job = seedTranscript(env.db, []);
+  env.db
+    .run(sql`with recursive n(i) as (select 0 union all select i + 1 from n where i < 200000)
+    insert into turns (job_id, turn_index, start_at, end_at, language, text, words)
+    select ${job}, i, i, i + 1, 'en', 'Made up.', '[]' from n`);
+  const app = createApp(
+    services(testConfig("http://localhost:1"), env.db, { intelligence: null })
+  );
+  const get = (path: string) =>
+    app.request(path, { headers: { Authorization: `Bearer ${OWNER_TOKEN}` } });
+  let isChecking = true;
+  const check = Promise.resolve(get("/status")).finally(() => {
+    isChecking = false;
+  });
+  // The check's own request is under way before the next one arrives.
+  await Bun.sleep(1);
+  expect((await get("/status/live")).status).toBe(200);
+  expect(isChecking).toBe(true);
+  const answer = await check;
+  expect(answer.status).toBe(200);
+  expect(await answer.json()).toMatchObject({
+    archive: { strayTurns: 200_001 },
+  });
+});
+
+test("voice-latency-plan: the day's jobs come from their completion index, not every completed job", () => {
+  const { $client: client } = env.db;
+  const prepared = spyOn(client, "prepare");
+  completedJobTimes(env.db, new Date());
+  const [text = ""] = prepared.mock.calls[0] ?? [];
+  prepared.mockRestore();
+  const plan = client
+    .prepare<{ detail: string }, []>(
+      `explain query plan ${text.replaceAll("?", "0")}`
+    )
+    .all()
+    .map((r) => r.detail)
+    .join("\n");
+  expect(plan).toContain("transcription_jobs_completed (completed_at>?)");
 });

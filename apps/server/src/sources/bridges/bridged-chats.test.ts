@@ -1,5 +1,6 @@
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -168,6 +169,46 @@ test("reactions, a reply, a link, a GIF, a voice note and stickers by format", (
   });
 });
 
+test("chat-row-reaction-to-him: a reaction of theirs on his message or sticker after the last one, while it stands", () => {
+  const { copy, event, reads, text } = setUp();
+  const react = (sender: string, on: string, key: string) =>
+    event("m.reaction", sender, {
+      "m.relates_to": { event_id: on, key, rel_type: "m.annotation" },
+    });
+  const toHim = () => {
+    copy();
+    return reads
+      .chatList(new Date(0))[0]
+      ?.reactionsToHim.map((r) => [r.key, r.on, r.sender]);
+  };
+  const his = text("dinner at 8", ME);
+  const sticker = event("m.sticker", ME, {
+    body: "😺",
+    info: { mimetype: "image/webp" },
+    url: "mxc://life.local/s",
+  });
+  react(ANA, his, "👍");
+  const theirs = text("ok");
+  // Older than the last message.
+  expect(toHim()).toEqual([]);
+  react(ME, theirs, "👍");
+  react(ANA, theirs, "👍");
+  // His own; on someone else's message.
+  expect(toHim()).toEqual([]);
+  const love = react(ANA, his, "❤️");
+  const sender = reads.page(ROOM, {}, 1)[0]?.sender ?? "";
+  expect(toHim()).toEqual([["❤️", idOf(streamOf(his)), sender]]);
+  // Replaced by another emoji: the bridge redacts the first.
+  event("m.room.redaction", ANA, {}, { redacts: love });
+  const fire = react(ANA, his, "🔥");
+  expect(toHim()).toEqual([["🔥", idOf(streamOf(his)), sender]]);
+  // Taken back.
+  event("m.room.redaction", ANA, {}, { redacts: fire });
+  expect(toHim()).toEqual([]);
+  react(ANA, sticker, "😂");
+  expect(toHim()).toEqual([["😂", idOf(streamOf(sticker)), sender]]);
+});
+
 test("versions: an edit A→B→A is 3 texts oldest first, each at its own edit's instant; a redaction by its sender is deleted, its text kept", () => {
   const { copy, event, reads, text } = setUp();
   const hi = text("A", ANA, {}, T0 + 1000);
@@ -274,7 +315,7 @@ test("the list: each chat once with its newest message, newest incoming and memb
   const db = openBridged("line", archive);
   db.run(
     `insert into messages (id, eventId, chat, chatName, sender, senderName, fromMe, at, type, text, deleted, seenAt)
-     values (1, 'export:1', 'export-chat', '\u202BOld Ana\u202C', 'ana_old', 'Ana', 0, ?, 'm.text', 'from the export', 0, ?)`,
+     values (1, 'export:1', 'export-chat', '\u202BOld Ana\u202C', 'ana_old', '\u202BOld Ana\u202C', 0, ?, 'm.text', 'from the export', 0, ?)`,
     [at(0), at(0)]
   );
   db.close();
@@ -298,6 +339,62 @@ test("the list: each chat once with its newest message, newest incoming and memb
       })
       .map((c) => c.chat)
   ).toEqual(["export-chat"]);
+});
+
+/** A LINE bridge whose one portal is `ROOM`, naming `other` as the person of a 1:1, or no one for a group. */
+function bridgeWithPortal(other: string | null) {
+  const bridges = mkdtempSync(join(tmpdir(), "bridges-"));
+  mkdirSync(join(bridges, "line"));
+  const db = new Database(join(bridges, "line", "line.db"));
+  db.run("create table ghost (bridge_id text, id text, identifiers text)");
+  db.run(
+    "create table portal (bridge_id text, id text, mxid text, other_user_id text)"
+  );
+  db.run("insert into portal values ('line', 'c1', ?, ?)", [ROOM, other]);
+  db.close();
+  return bridges;
+}
+
+test("bridged-group-left-with-one: a group whose other members are gone but one stays a group, by the bridge's record; a 1:1 stays 1:1; a room without a record is 1:1 only when named after that one", () => {
+  const { archive, copy, hs, synapse, text } = setUp();
+  text("hi");
+  const mine = text("mine", ME);
+  copy();
+  hs.run(
+    "create table receipts_linearized (stream_id integer, room_id text, receipt_type text, user_id text, event_id text)"
+  );
+  hs.run("insert into receipts_linearized values (1, ?, 'm.read', ?, ?)", [
+    ROOM,
+    ANA,
+    mine,
+  ]);
+  const read = (bridges: string) => {
+    const reads = bridgedMessaging(networkNamed("line"), {
+      archive,
+      bridges,
+      synapse,
+    });
+    const [chat] = reads.chatList(new Date(0));
+    return {
+      isGroup: chat?.isGroup,
+      members: chat?.members,
+      theirs: reads.readThrough([ROOM]).get(ROOM)?.theirs,
+    };
+  };
+  const rename = (name: string) => {
+    const db = openBridged("line", archive);
+    db.run("update messages set chatName = ?", [name]);
+    db.close();
+  };
+  const noRecord = () => mkdtempSync(join(tmpdir(), "bridges-"));
+  const group = { isGroup: true, members: ["u1"], theirs: null };
+  const direct = { isGroup: false, members: ["u1"], theirs: idOf(2) };
+
+  expect(read(bridgeWithPortal(null))).toEqual(group);
+  expect(read(noRecord())).toEqual(direct);
+  rename("Trip");
+  expect(read(bridgeWithPortal("u1"))).toEqual(direct);
+  expect(read(noRecord())).toEqual(group);
 });
 
 test("bridged-pre-chat-tables-archive: an archive no copier reopened since it learned stickers, reactions and details reads them as empty", () => {
@@ -469,4 +566,211 @@ test("capture-bridged-room-members-scoped: members are read for the rooms asked 
   expect(members([ROOM])).toEqual({ [ROOM]: ["u1"] });
   expect(members([ROOM, other])).toEqual({ [other]: ["u2"], [ROOM]: ["u1"] });
   expect(members([])).toEqual({});
+});
+
+test("bridged-audio-is-a-voice-note: an m.audio message is audio for memory and the page, whatever type its bridge wrote and with no voice mark", () => {
+  const { archive, copy, event, reads, synapse } = setUp();
+  // Instagram's voice note: AAC in an MP4 it calls a video. Another bridge's: no type, no voice mark.
+  event("m.room.message", ANA, {
+    body: "audioclip-1-2.mp4",
+    info: { mimetype: "video/mp4" },
+    msgtype: "m.audio",
+    "org.matrix.msc3245.voice": {},
+    url: "mxc://life.local/voice1",
+  });
+  event("m.room.message", ANA, {
+    body: "note",
+    msgtype: "m.audio",
+    url: "mxc://life.local/voice2",
+  });
+  event("m.room.message", ANA, {
+    body: "clip.mp4",
+    info: { mimetype: "video/mp4" },
+    msgtype: "m.video",
+    url: "mxc://life.local/video1",
+  });
+  copy();
+  const messages = reads.page(ROOM, {}, 5);
+  expect(messages.map((m) => [m.kind, m.files[0]?.mime, m.text])).toEqual([
+    ["video", "video/mp4", ""],
+    ["voice", "audio/octet-stream", ""],
+    ["voice", "audio/mp4", ""],
+  ]);
+  expect(reads.fileOf(ROOM, messages[2]?.id ?? "", { file: 0 })).toMatchObject({
+    kind: "voice",
+    mime: "audio/mp4",
+  });
+  expect(
+    readBridged(networkNamed("line"), new Date(0), undefined, {
+      archive,
+      synapse,
+    }).map((e) => [e.files?.[0]?.mime, e.text])
+  ).toEqual([
+    ["audio/mp4", ""],
+    ["audio/octet-stream", ""],
+    ["video/mp4", ""],
+  ]);
+});
+
+test("file-name-is-no-words: a file's name is not its message's text, in the list, a quote's parent, a reaction or its versions; a caption stays", () => {
+  const { archive, copy, event, reads, synapse } = setUp();
+  const video = event("m.room.message", ANA, {
+    body: "AbCdEf123.mp4",
+    info: { mimetype: "video/mp4" },
+    msgtype: "m.video",
+    url: "mxc://life.local/video1",
+  });
+  event("m.reaction", ME, {
+    "m.relates_to": { event_id: video, key: "👍", rel_type: "m.annotation" },
+  });
+  const captioned = event("m.room.message", ANA, {
+    body: "look at this",
+    filename: "XyZ.jpg",
+    info: { mimetype: "image/jpeg" },
+    msgtype: "m.image",
+    url: "mxc://life.local/photo1",
+  });
+  event("m.room.message", ANA, {
+    body: "Invoice.pdf",
+    filename: "Invoice.pdf",
+    info: { mimetype: "application/pdf" },
+    msgtype: "m.file",
+    url: "mxc://life.local/doc1",
+  });
+  copy();
+  const [doc, photo, clip] = reads.page(ROOM, {}, 5);
+  expect([doc?.text, photo?.text, clip?.text]).toEqual([
+    "",
+    "look at this",
+    "",
+  ]);
+  expect(doc?.files[0]).toMatchObject({ kind: "file", name: "Invoice.pdf" });
+  expect(reads.versions(ROOM, clip?.id ?? "")).toEqual([]);
+  const [summary] = reads.chatList(new Date(0), new Date(T0 + 1e9));
+  expect(summary?.last.text).toBe("");
+  const read = readBridged(networkNamed("line"), new Date(0), undefined, {
+    archive,
+    synapse,
+  });
+  expect(read.find((e) => e.isReaction)?.reaction?.onText).toBe("");
+  expect(read.find((e) => e.id === idOf(streamOf(captioned)))?.text).toBe(
+    "look at this"
+  );
+});
+
+test("bridged-unavailable-content: what only its own app can show is a person's message with a kind and a reason", () => {
+  const seen = (as: "line" | "instagram", body: string) => {
+    const { copy, notice, reads } = setUp(as);
+    notice(body);
+    copy();
+    const [m] = reads.page(ROOM, {}, 1);
+    return {
+      isText: m?.text === body,
+      kind: m?.kind,
+      sender: m?.sender !== "",
+      unavailable: m?.unavailable as object | undefined,
+    };
+  };
+  const person = (kind: string, reason: string) => ({
+    isText: true,
+    kind: "text" as const,
+    sender: true,
+    unavailable: { kind, reason },
+  });
+  for (const [body, kind, reason] of [
+    [
+      "This image can only be viewed once. Use the Instagram app to view.",
+      "photo",
+      "view-once",
+    ],
+    [
+      "This video can only be replayed once. Use the Instagram app to view.",
+      "video",
+      "view-once",
+    ],
+    [
+      "Unsupported message. Use the Instagram app to view.",
+      "message",
+      "unsupported",
+    ],
+    [
+      "Unrecognized generic attachment type\n\nOpen in Facebook: https://www.facebook.com/messages/t/1/",
+      "message",
+      "unsupported",
+    ],
+    ["Failed to transfer attachment", "message", "failed"],
+  ] as const) {
+    expect(seen("instagram", body)).toEqual(person(kind, reason));
+  }
+  expect(
+    seen(
+      "line",
+      "[Image unavailable — LINE media expired before it could be bridged]"
+    )
+  ).toEqual(person("photo", "expired"));
+  expect(
+    seen(
+      "line",
+      "[Audio unavailable — LINE media expired before it could be bridged]"
+    )
+  ).toEqual(person("voice", "expired"));
+  // Another network's sentence, and a line of the chat's own, stay system lines.
+  expect(
+    seen("line", "This image can only be viewed once. Use the app to view.")
+      .kind
+  ).toBe("system");
+  expect(seen("instagram", "Ana named the group Trip")).toEqual({
+    isText: true,
+    kind: "system",
+    sender: true,
+    unavailable: undefined,
+  });
+});
+
+test("instagram-shared-links: a bare link is titled from itself, and a post shared with its picture keeps its link and whole title", () => {
+  const { copy, event, reads, text } = setUp("instagram");
+  text("https://www.instagram.com/_u/made.up_name");
+  text("https://www.instagram.com/p/AbC123/");
+  text("look https://www.instagram.com/p/AbC123/");
+  const url = "https://www.instagram.com/reel/XyZ/";
+  const media = (extra: object) =>
+    event("m.room.message", ANA, {
+      body: `A long ti…\n\n${url}`,
+      filename: "reel.jpg",
+      info: { mimetype: "image/jpeg" },
+      msgtype: "m.image",
+      url: "mxc://life.local/reel1",
+      ...extra,
+    });
+  // As copied before the link was kept, then with it.
+  media({});
+  media({
+    "com.beeper.meta.full_post_title": "A long title, whole",
+    external_url: url,
+  });
+  copy();
+  const link = (title: string, at: string) => ({
+    description: null,
+    hasImage: false,
+    title,
+    url: at,
+  });
+  expect(
+    reads
+      .page(ROOM, {}, 5)
+      .toReversed()
+      .map((m) => [m.kind, m.link])
+  ).toEqual([
+    [
+      "link",
+      link(
+        "Instagram profile @made.up_name",
+        "https://www.instagram.com/_u/made.up_name"
+      ),
+    ],
+    ["link", link("Instagram post", "https://www.instagram.com/p/AbC123/")],
+    ["text", null],
+    ["photo", link("Instagram reel", url)],
+    ["photo", link("A long title, whole", url)],
+  ]);
 });

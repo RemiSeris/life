@@ -1,9 +1,11 @@
+import LifeReadState
 import LifeWire
 import LifeUI
 import SwiftUI
 
 struct InstructionsHistoryPage: View {
     @Environment(LifeStore.self) private var life
+    @Environment(ReadStore<InstructionsView>.self) private var instructions
     @Environment(OutsideThreadDoor.self) private var door
     @State private var failure: String?
     @State private var isSaving = false
@@ -11,8 +13,12 @@ struct InstructionsHistoryPage: View {
     var body: some View {
         SettingsScroll {
             if let failure { Text(failure).font(.line).foregroundStyle(Palette.flag) }
-            let history = life.instructions.value?.history ?? []
-            if history.isEmpty { SettingsNote(text: "No earlier preferences") }
+            let history = instructions.value?.history ?? []
+            if instructions.value == nil {
+                ReadWait(state: instructions[""])
+            } else if history.isEmpty {
+                SettingsNote(text: "No earlier instructions")
+            }
             ForEach(history) { line in
                 VStack(alignment: .leading, spacing: Metrics.Spacing.xs) {
                     Text(line.at.formatted()).font(.line).foregroundStyle(Palette.muted)
@@ -27,20 +33,20 @@ struct InstructionsHistoryPage: View {
                 }
             }
         }
-        .navigationTitle(GlanceCopy.history)
+        .navigationTitle("Earlier instructions")
         .navigationBarTitleDisplayMode(.inline)
     }
 
     private func confirm(_ request: InstructionRequest) {
-        let current = life.instructions.value?.groups.flatMap(\.lines).first { $0.id == request.replaces }
+        let current = instructions.value?.groups.flatMap(\.lines).first { $0.id == request.replaces }
         let change =
-            current.map { "This replaces the entire current preference:\n\n\($0.text)" }
-            ?? "Life will follow this preference again."
+            current.map { "This replaces the whole current instruction:\n\n\($0.text)" }
+            ?? "Life will follow this again."
         let end = request.until == nil ? " It will have no end date." : ""
         door.open(
             .confirm(
                 .init(
-                    title: "Restore preference?", message: change + end, action: "Restore",
+                    title: "Restore this?", message: change + end, action: "Restore",
                     isDestructive: current != nil
                 ) {
                     isSaving = true

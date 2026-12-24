@@ -6,19 +6,17 @@
 
 import { clock } from "@life/server/src/core/clock";
 import type { Db } from "@voice/db";
-import { isSettled, ownerEdits, people } from "@voice/db/schema";
+import { isOwnRecorder, isSettled, ownerEdits, people } from "@voice/db/schema";
 
 import { latestSummary, latestValid, rendererFor } from "../intelligence/index";
-import { macView } from "../mac/index";
 import { placeName } from "../phone/index";
-import type { MacView } from "../shared/index";
 import { personRow } from "../speakers/index";
 import type { ChangeKind } from "../store/index";
 import {
   assignmentsByJob,
   changePage,
+  ownRecorderJobs,
   conversationsByIds,
-  feedMacRows,
   feedOwner,
   feedTurns,
   holdersAroundInstants,
@@ -78,11 +76,10 @@ export async function waitForChange(
   }
 }
 
-// The page after `since`. `live` is the Mac's view while its socket is open (else the stored one).
+// The page after `since`.
 export function feed(
   db: Db,
   since: number,
-  live: MacView | null = null,
   page = PAGE,
   began: number | null = null
 ) {
@@ -114,7 +111,6 @@ export function feed(
   const pressRows = pressesByIds(db, refs("press"));
   const quiet = quietRangesByIds(db, refs("quietRange"));
   const edits = loadAll(db, ownerEdits, refs("edit"));
-  const [stored] = live ? [] : feedMacRows(db);
   const gone = (kind: ChangeKind, found: { id: string }[]) =>
     refs(kind)
       .filter((ref) => !found.some((r) => r.id === ref))
@@ -158,7 +154,12 @@ export function feed(
       state: j.state,
       wakeRange: j.settings.wake
         ? {
+            closed: j.settings.wake.closed ?? false,
             end: new Date(j.settings.wake.end).toISOString(),
+            speechEnd:
+              j.settings.wake.speechEnd === undefined
+                ? null
+                : new Date(j.settings.wake.speechEnd).toISOString(),
             start: new Date(j.settings.wake.start).toISOString(),
           }
         : null,
@@ -182,7 +183,6 @@ export function feed(
     ],
     turns: turnRows.turns,
     vocabulary: vocabularyTerms(db),
-    watch: live ?? (stored ? macView(stored) : null),
   };
 }
 
@@ -263,15 +263,23 @@ function edgesOf(
   };
 }
 
-// The live conversation each instant falls in ([start, end)), from one read of those around them.
-function holdersOf(db: Db, instants: number[]) {
-  if (instants.length === 0) {
-    return () => null;
-  }
+// The live conversation each turn starts in ([start, end), of its own recorder or of none: `holdsTurn`), from one read
+// of those around them.
+function holdersOf(db: Db, turns: { jobId: string; startAt: Date }[]) {
+  const instants = turns.map((t) => t.startAt.getTime());
   const rows = holdersAroundInstants(db, maxOf(instants), minOf(instants));
-  return (at: number) =>
-    rows.find((r) => r.start.getTime() <= at && at < r.end.getTime())?.id ??
-    null;
+  const recorders = ownRecorderJobs(
+    db,
+    turns.map((t) => t.jobId)
+  );
+  return (t: { jobId: string; startAt: Date }) =>
+    rows.find(
+      (r) =>
+        r.start <= t.startAt &&
+        t.startAt < r.end &&
+        (isOwnRecorder(r.sourceId) ? r.sourceId : undefined) ===
+          recorders.get(t.jobId)
+    )?.id ?? null;
 }
 
 // The turns asked for, and every turn of the conversations whose speakers changed names. Text as
@@ -297,17 +305,13 @@ function loadFeedTurns(
   if (rows.length === 0) {
     return { removed, turns: [] };
   }
-  const starts = rows.map((t) => t.startAt.getTime());
   const byJob = assignmentsByJob(
     db,
     rows.map((t) => t.jobId)
   );
   const quiet = quietForTurns(db, rows);
-  const holder = holdersOf(db, starts);
-  const names = namesIn(
-    db,
-    rows.map((t) => holder(t.startAt.getTime()))
-  );
+  const holder = holdersOf(db, rows);
+  const names = namesIn(db, rows.map(holder));
   return {
     removed,
     turns: rows.map((t) => {
@@ -317,7 +321,15 @@ function loadFeedTurns(
         t.turnIndex
       );
       const person = personOf(speaker);
-      const conversationId = holder(t.startAt.getTime());
+      // A split voice has its own rows, so an answer on the whole voice is read from the label's row too.
+      // The label's sound match says nothing of a split turn; only the owner's answer on the label does.
+      const isNoOne =
+        !person &&
+        (speaker?.status === "stranger" ||
+          [speaker, speakerOf(byJob.get(t.jobId), t.speakerLabel, null)].some(
+            isOwnersNoOne
+          ));
+      const conversationId = holder(t);
       const voices = names.get(conversationId ?? "");
       return {
         conversationId,
@@ -327,6 +339,7 @@ function loadFeedTurns(
         speaker: {
           basis: person ? (speaker?.source ?? null) : null,
           displayName: displayName(person, voices, t),
+          isNoOne,
           isOwner: person?.id === ownerPersonId,
           label: t.speakerLabel,
           personId: person?.id ?? null,
@@ -334,11 +347,15 @@ function loadFeedTurns(
         },
         startAt: t.startAt.toISOString(),
         turnIndex: t.turnIndex,
-        ...shownWords(t, speaker?.status === "media", quiet),
+        ...shownWords(t, speaker?.status === "media", quiet(t.jobId)),
       };
     }),
   };
 }
+
+// The owner's answer that names no one: a stranger, media, not relevant, several people.
+const isOwnersNoOne = (a?: { source: string; status: string }) =>
+  a?.source === "owner" && a.status !== "person";
 
 // The turn's speaker as its conversation's transcript names it: the person, else its voice there.
 const displayName = (

@@ -8,12 +8,13 @@ import { OWNER_DATA_DIR } from "../../core/paths";
 import { promptNameOf } from "../../models/prompt-parts";
 import type { SourceEvent } from "../../records/source";
 import type { Unit } from "../../records/unit";
+import { fakeMessaging } from "../../test-data/messaging-fake";
 import { madeBy, unit as unitFixture } from "../../test-data/record-fixtures";
 import * as kept from "../identity/party";
 import { OWNER } from "../identity/read-truth";
 import { readPersonUnits } from "../people/person-units";
 import type { Reach } from "../people/reach";
-import { reachOf } from "../people/reach";
+import { reachOf, readSeenAccounts } from "../people/reach";
 import { PART_CHARS } from "../refs/read-part";
 import { reindex } from "../search/index-writer";
 import {
@@ -110,8 +111,12 @@ test("a row: the closer of its two levels, its last exchange, and needsYou from 
   ).toEqual({ ...base, needsYou: false });
 });
 
-test("`now` holds under PART_CHARS with hundreds of open matters, the top-ranked first, and counts the rest", () => {
+test("`now` holds under PART_CHARS with hundreds of open matters, the top-ranked first, and counts the rest; a long situation is whole and takes none of their room", () => {
   const matters = Array.from({ length: 300 }, (_, i) => matter(i));
+  const situation = Array.from({ length: 60 }, (_, i) => ({
+    cites: ["ep_000000000001"],
+    markdown: `${i}: ${"On the move. ".repeat(20)}`,
+  }));
   const now = personNowOf({
     communicationStyle: [],
     details: [
@@ -137,10 +142,13 @@ test("`now` holds under PART_CHARS with hundreds of open matters, the top-ranked
       },
     ],
     row: row("person:me"),
-    situation: [{ cites: ["ep_000000000001"], markdown: "On the move." }],
+    situation,
     today: "2026-03-10",
   });
-  expect(JSON.stringify(now).length).toBeLessThanOrEqual(PART_CHARS);
+  expect(now.situation).toEqual(situation);
+  expect(JSON.stringify({ ...now, situation: [] }).length).toBeLessThanOrEqual(
+    PART_CHARS
+  );
   expect(now.open[0]?.id).toBe(matters[0]?.id);
   expect(now.open.length + (now.more?.open ?? 0)).toBe(300);
   expect(now.more?.open).toBeGreaterThan(0);
@@ -154,6 +162,7 @@ test("`now` holds under PART_CHARS with hundreds of open matters, the top-ranked
     },
     { from: "contacts", kind: "handles", text: "Facebook: ana.t" },
   ]);
+  now.situation = [];
   const few = personNowOf({ ...now, ...inputsOf(now), matters: [matter(1)] });
   expect(few.more).toBeUndefined();
   // Large asks are cut and counted after his details, which stay whole.
@@ -492,6 +501,80 @@ test("latest: their newest 1:1 exchanges, five a page by whole days, through one
   }
 });
 
+test("reach-group-as-theirs: a bridged room is theirs by its bridge's portal, never by who wrote or is left in it; a room the bridge no longer has, or a source that is off, gives nothing", async () => {
+  const [mine, group, gone] = [
+    "!ana:life.local",
+    "!team:life.local",
+    "!gone:life.local",
+  ];
+  const line = fakeMessaging([
+    { chat: mine, members: ["u0000001"] },
+    // Everyone else left the group: one member, as in a 1:1.
+    { chat: group, members: ["u0000001"] },
+    { chat: gone, members: ["u0000001"] },
+  ]);
+  const portals = spyOn(
+    sources.sourceOf("line"),
+    "portalHandleOf"
+  ).mockImplementation((room) => (room === mine ? "u0000001" : undefined));
+  for (const chat of [mine, group, gone]) {
+    line.add(chat, { at: "2026-11-10T10:00:00.000Z", id: `line:${chat}/1` });
+  }
+  const all = sources.enabledSources();
+  const on = (reads: typeof line.reads | undefined) =>
+    spyOn(sources, "enabledSources").mockReturnValue(
+      all.flatMap((s) => {
+        if (s.name !== "line") {
+          return [s];
+        }
+        return reads ? [{ ...s, messaging: reads }] : [];
+      })
+    );
+  await indexed(
+    [mine, group, gone].map((key, i) =>
+      unitFixture({
+        date: `2026-11-1${i}`,
+        end: `2026-11-1${i}T10:05:00.000Z`,
+        id: `unit_0000000000b${i}`,
+        key,
+        people: ["person:test-ana", "person:me"],
+        source: "line",
+        start: `2026-11-1${i}T10:00:00.000Z`,
+        title: i === 0 ? "Ana on LINE" : "The team",
+      })
+    )
+  );
+  const readLine = () =>
+    reachOf({ cards: [], seen: readSeenAccounts("person:test-ana") }).filter(
+      (r) => r.network === "line"
+    );
+  const spy = on(line.reads);
+  try {
+    expect(readLine()).toEqual([
+      {
+        accounts: [
+          {
+            handle: "u0000001",
+            lastAt: "2026-11-10T10:05:00.000Z",
+            open: {
+              lands: "chat",
+              url: "life://open?kind=chat&ref=chat%3Aline%7C%21ana%3Alife.local",
+            },
+            title: "Ana on LINE",
+          },
+        ],
+        label: "LINE",
+        network: "line",
+      },
+    ]);
+    on(undefined);
+    expect(readLine()).toEqual([]);
+  } finally {
+    spy.mockRestore();
+    portals.mockRestore();
+  }
+});
+
 test("latest: a mail thread someone else wrote in too is not theirs, though the index files it under them alone", async () => {
   const at = (m: number) => `2026-11-10T10:0${m}:00.000Z`;
   const mail = (m: number, sender: string, text: string): SourceEvent => ({
@@ -758,7 +841,7 @@ test("his own situation is checked against the episodes the index holds, by the 
   writeJson(situationPath(OWNER), {
     built: "2026-11-05T00:00:00.000Z",
     inputs: "0123456789abcdef",
-    madeBy: { ...madeBy, prompt: promptNameOf("memory-situation.v5") },
+    madeBy: { ...madeBy, prompt: promptNameOf("memory-situation.v6") },
     parts: [
       { cites: ["ep_00000000000e"], markdown: "You moved flats." },
       { cites: ["ep_00000000000f"], markdown: "An episode since gone." },

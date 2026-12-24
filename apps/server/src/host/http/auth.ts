@@ -122,7 +122,7 @@ export type RouteAdmission = "public" | "token" | "his-app";
 
 /**
  * Every route of the public port by its registered path (a trailing `/*` covers the path and all under it), by who may
- * call it: anyone (OAuth, Life's brand and icons, the voice server's own routes behind its own tokens), any paired
+ * call it: anyone (OAuth, Life's brand and icons, the artifacts he published, the voice server's own routes behind its own tokens), any paired
  * token (`/mcp`), or his own app's token only. `admittedPort` refuses to start with a route no path covers; a path with
  * no route still answers 404.
  */
@@ -141,12 +141,23 @@ export const PUBLIC_PORT_ROUTES: Readonly<
     "/unlock/key",
     "/unlock/challenge",
     "/unlock/grant",
+    "/computer-screen",
+    "/computer-screen/input",
+    "/computer-screen/still",
+    "/computer-sign-in",
+    "/computer-sign-in/start",
+    "/computer-sign-in/finish",
+    "/computer-sign-in/cancel",
     "/vault/1password",
     "/vault/1password/connect",
     "/vault/1password/disconnect",
     "/reporting/phone",
     "/live-activity-token",
     "/host-update",
+    "/notifications-test",
+    "/backup",
+    "/backup/start",
+    "/backup/key-saved",
   ],
   public: [
     "/voice/*",
@@ -156,6 +167,7 @@ export const PUBLIC_PORT_ROUTES: Readonly<
     "/assets/*",
     "/icon.svg",
     "/icon-512.png",
+    "/p/:token",
   ],
   token: ["/mcp"],
 };

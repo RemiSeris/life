@@ -19,6 +19,7 @@ const errorCodes = [
   "page_conflict",
   "payload_too_large",
   "search_unavailable",
+  "send_whole",
   "transcription_failed",
   "transcription_off",
 ] as const;
@@ -27,7 +28,7 @@ export const ApiError = z
   .openapi("Error");
 
 export interface ApiEnv {
-  Variables: { isMapToken: boolean };
+  Variables: { isLifeToken: boolean; isMapToken: boolean };
 }
 
 // Each domain's routes, answering invalid input in the routes' error shape.
@@ -45,6 +46,9 @@ export const router = () =>
           ),
   });
 
+/** A Live Activity's ask, as its rows are keyed: Swift writes a UUID in capitals, Life in small letters. */
+export const ActivityAskId = z.uuid().toLowerCase();
+
 export const IdParam = z.object({ id: z.uuid() });
 // A page batch's first index, in the path. Coerced, it would document as optional and nullable, which no client
 // generator accepts for a path parameter.
@@ -57,14 +61,15 @@ export const FirstPage = z.coerce
 export const SourceId = z
   .string()
   .regex(/^(?!\.{1,2}$)[A-Za-z0-9:._-]{1,128}$/)
-  .describe("A Pendant's deviceID, or import:<oldId>");
+  .describe("A Pendant's deviceID, import:<oldId>, or computer:<id>");
 export const json = <T extends z.ZodType>(schema: T, description: string) => ({
   content: { "application/json": { schema } },
   description,
 });
 export const notFound = json(ApiError, "No such job or transcript");
 export const Stored = z.object({ stored: z.boolean() });
-// A notice's answer: `sent` once Apple took it, else `reason` (`no_token`: the phone has given no token, or Apple's own).
+// A notice's answer: `sent` once Apple or Google took it for one phone, else `reason` (`no_token`: no phone has given a token,
+// `not_for_android`: only Android phones have and none takes this kind, or Apple's or Google's own).
 export const Notified = Stored.extend({
   reason: z.string().optional(),
   sent: z.boolean(),

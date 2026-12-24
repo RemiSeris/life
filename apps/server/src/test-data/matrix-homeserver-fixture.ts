@@ -10,16 +10,27 @@ import { BRIDGES, OWNER } from "../sources/matrix/matrix-homeserver";
 
 /**
  * A made-up homeserver database holding the `com.beeper.room_features` event of each room given, `events` (each taken
- * `stream` seconds past 1 Dec 2026), the rooms his account `joined`, and `reactions` (his, unless `sender` says).
+ * `stream` seconds past 1 Dec 2026), the rooms his account `joined`, `reactions` (his, unless `sender` says), and
+ * `notices` (the bridge bot's `m.notice` answering an event, or with a `status` its `com.beeper.message_send_status`,
+ * unless they say otherwise).
  */
 export function synapseWith(
   features: Record<string, object>,
   events: [room: string, event: string, stream: number][] = [],
   {
     joined = [],
+    notices = [],
     reactions = [],
   }: {
     joined?: string[];
+    notices?: {
+      body: string;
+      msgtype?: string;
+      on: string;
+      room: string;
+      sender?: string;
+      status?: string;
+    }[];
     reactions?: {
       event: string;
       key: string;
@@ -62,6 +73,35 @@ export function synapseWith(
       "insert into local_current_membership values (?, ?, '$join', 'join')",
       [room, OWNER]
     );
+  }
+  for (const [i, n] of notices.entries()) {
+    db.run("insert into events values (?, ?, ?, ?, ?, ?)", [
+      `$n${i}`,
+      n.room,
+      1_000_000 + i,
+      n.sender ?? BOT,
+      n.status !== undefined
+        ? "com.beeper.message_send_status"
+        : "m.room.message",
+      since,
+    ]);
+    db.run("insert into event_json values (?, ?)", [
+      `$n${i}`,
+      JSON.stringify({
+        content:
+          n.status !== undefined
+            ? {
+                "m.relates_to": { event_id: n.on, rel_type: "m.reference" },
+                message: n.body,
+                status: n.status,
+              }
+            : {
+                body: n.body,
+                "m.relates_to": { "m.in_reply_to": { event_id: n.on } },
+                msgtype: n.msgtype ?? "m.notice",
+              },
+      }),
+    ]);
   }
   for (const r of reactions) {
     db.run("insert into events values (?, ?, 0, ?, 'm.reaction', ?)", [
@@ -123,6 +163,13 @@ export function lineHomeserver() {
   bridge.run("create table if not exists user_login (id text)");
   bridge.run("delete from user_login");
   bridge.run("insert into user_login values ('uMe')");
+  // Its portals, none yet: a bridge's database always has these.
+  bridge.run(
+    "create table if not exists portal (bridge_id text, id text, mxid text, other_user_id text)"
+  );
+  bridge.run(
+    "create table if not exists ghost (bridge_id text, id text, identifiers text)"
+  );
   bridge.close();
   const synapse = join(
     mkdtempSync(join(tmpdir(), "synapse-")),
@@ -132,6 +179,10 @@ export function lineHomeserver() {
   hs.run(`create table events (stream_ordering integer primary key, event_id text, room_id text, type text,
     sender text, origin_server_ts integer, rejection_reason text, outlier integer default 0)`);
   hs.run("create table event_json (event_id text, json text)");
+  hs.run(
+    "create table stream_positions (stream_name text, instance_name text, stream_id integer)"
+  );
+  hs.run("insert into stream_positions values ('events', 'master', 0)");
   hs.run("create table rooms (room_id text)");
   hs.run("insert into rooms values (?)", [ROOM]);
   hs.run(`create table room_memberships (room_id text, user_id text, membership text, display_name text,
@@ -172,6 +223,7 @@ export function lineHomeserver() {
       id,
       JSON.stringify({ content, ...extra }),
     ]);
+    hs.run("update stream_positions set stream_id = ?", [n]);
     return id;
   };
   return { event, hs, synapse };

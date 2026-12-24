@@ -4,10 +4,10 @@ import { clock, iso, MIN } from "../../core/clock";
 import { settings } from "../../core/settings";
 import { localTime, time } from "../../memory/time/zone-store";
 import { readCalendarEvents } from "../../sources/calendar/google-calendar-events";
-import { voiceServerMissing } from "../../sources/voice-server/voice-server-call";
-import { whereAt } from "../../sources/voice-server/voice-server-places";
-import { readVoiceServerStatus } from "../../sources/voice-server/voice-server-status";
-import { newestTurn } from "../../sources/voice-server/voice-store";
+import { voiceServerMissing } from "../../voice-server/voice-server-call";
+import { whereAt } from "../../voice-server/voice-server-places";
+import { readVoiceServerStatus } from "../../voice-server/voice-server-status";
+import { newestTurn } from "../../voice-server/voice-store";
 
 // What he is doing now, in place of fixed quiet hours (the v4 plan, verdict 12): one line from the signals Life has,
 // for wherever Life chooses a moment (the gate first). Each signal read on its own; one that can't be read is left out,
@@ -64,18 +64,15 @@ async function calendarSignal(now: Date): Promise<Signal | null> {
     : null;
 }
 
-/** The phone's last report, when fresh: a Focus on, a call connected. */
+/** Each phone's last report, when fresh: a Focus on, a call connected, on any of them. */
 async function phoneSignals(now: Date): Promise<Signal[]> {
-  const beat = (await readVoiceServerStatus()).phoneHeartbeat;
-  if (
-    !beat?.observedAt ||
-    now.getTime() - Date.parse(beat.observedAt) > PHONE_FRESH
-  ) {
-    return [];
-  }
+  const beats = ((await readVoiceServerStatus()).phoneHeartbeats ?? []).filter(
+    (b) =>
+      b.observedAt && now.getTime() - Date.parse(b.observedAt) <= PHONE_FRESH
+  );
   const badUntil = now.getTime() + READ_AGAIN;
   return [
-    ...(beat.focus
+    ...(beats.some((b) => b.focus === true)
       ? [
           {
             badUntil,
@@ -83,7 +80,9 @@ async function phoneSignals(now: Date): Promise<Signal[]> {
           },
         ]
       : []),
-    ...(beat.onCall ? [{ badUntil, line: "on a phone call" }] : []),
+    ...(beats.some((b) => b.onCall === true)
+      ? [{ badUntil, line: "on a phone call" }]
+      : []),
   ];
 }
 

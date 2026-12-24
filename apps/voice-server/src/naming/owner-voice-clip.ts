@@ -1,6 +1,5 @@
 // Shared clip validation, exact-bounds sample matching, and local re-embedding for owner-voice recovery.
 
-import { clock, MIN } from "@life/server/src/core/clock";
 import type { Db } from "@voice/db";
 import type { JobMap, ParsedTranscript } from "@voice/db/schema";
 
@@ -42,7 +41,6 @@ export const OWNER_VOICE_REFUSAL_REASONS = [
   "someone_else",
   "quiet",
   "no_audio",
-  "too_recent",
   "answered",
   "model_unavailable",
   "identity_unavailable",
@@ -72,7 +70,12 @@ export interface ValidatedTurn {
   clipped: [number, number];
   endAt: Date;
   hasUsableSample: boolean;
-  job: { captureEnd: Date | null; map: JobMap; objectKey: string };
+  job: {
+    captureEnd: Date | null;
+    map: JobMap;
+    objectKey: string;
+    sourceId: string | null;
+  };
   jobId: string;
   parsed: ParsedTranscript;
   speakerLabel: string;
@@ -94,7 +97,6 @@ export type EmbedOutcome =
       transient: boolean;
     };
 
-const MIN_TURN_AGE_MS = 2 * MIN;
 const RANGE_TOLERANCE_SECONDS = 0.05;
 const MAX_PREPARED_SAMPLES = 256;
 
@@ -188,7 +190,6 @@ function assignmentRefusal(
 
 export function checkTxEligibility(
   tx: Db,
-  vouched: () => Date,
   jobId: string,
   turnIndex: number,
   speakerLabel: string,
@@ -209,7 +210,7 @@ export function checkTxEligibility(
   if (denied) {
     return { ok: false, reason: denied };
   }
-  if (touchesQuiet(tx, job.map) || heldBack(tx, job, vouched) !== null) {
+  if (touchesQuiet(tx, job.map, job.sourceId)) {
     return { ok: false, reason: "quiet" };
   }
   return { ok: true, ownerId: owners[0] };
@@ -359,20 +360,15 @@ function hasSampleReady(
 
 function quietBlockRefusal(
   db: Db,
-  job: { captureEnd: Date | null; map: JobMap },
-  vouched: () => Date
+  job: { captureEnd: Date | null; map: JobMap; sourceId: string | null }
 ): { ok: false; reason: "quiet"; transient: boolean } | null {
-  if (touchesQuiet(db, job.map)) {
-    return { ok: false, reason: "quiet", transient: false };
-  }
-  return heldBack(db, job, vouched) !== null
-    ? { ok: false, reason: "quiet", transient: true }
+  return touchesQuiet(db, job.map, job.sourceId)
+    ? { ok: false, reason: "quiet", transient: false }
     : null;
 }
 
 export function validateTurnDb(
   db: Db,
-  vouched: () => Date,
   model: IdentityModel,
   ref: OwnerVoiceTurnRef,
   minSamples: number
@@ -389,7 +385,7 @@ export function validateTurnDb(
   if (!job?.map) {
     return { ok: false, reason: "no_audio" };
   }
-  const quiet = quietBlockRefusal(db, { ...job, map: job.map }, vouched);
+  const quiet = quietBlockRefusal(db, { ...job, map: job.map });
   if (quiet) {
     return quiet;
   }
@@ -403,9 +399,6 @@ export function validateTurnDb(
     null;
   if (startMs === null || endMs === null) {
     return { ok: false, reason: "no_audio" };
-  }
-  if (clock().getTime() - endMs < MIN_TURN_AGE_MS) {
-    return { ok: false, reason: "too_recent", transient: true };
   }
   if (job.objectKey === null || job.objectKey === "") {
     return { ok: false, reason: "no_audio" };
@@ -434,6 +427,7 @@ export function validateTurnDb(
         captureEnd: job.captureEnd,
         map: job.map,
         objectKey: job.objectKey,
+        sourceId: job.sourceId,
       },
       jobId: ref.jobId,
       parsed: quality.parsed,
@@ -448,7 +442,6 @@ export function validateTurnDb(
 export async function embedCleanRange(
   config: OwnerVoiceIdentityConfig,
   db: Db,
-  vouched: () => Date,
   model: IdentityModel,
   job: ValidatedTurn["job"],
   ogg: Uint8Array,
@@ -459,7 +452,7 @@ export async function embedCleanRange(
     config,
     ogg,
     [range],
-    () => heldBack(db, job, vouched) !== null,
+    () => heldBack(db, job) !== null,
     "interactive",
     { localOnly: true, signal }
   );
@@ -468,7 +461,7 @@ export async function embedCleanRange(
       ok: false,
       reason: "quiet",
       serviceDown: false,
-      transient: !touchesQuiet(db, job.map),
+      transient: false,
     };
   }
   if (!("embeddings" in result)) {

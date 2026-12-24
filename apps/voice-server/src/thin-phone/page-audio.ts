@@ -34,7 +34,7 @@ export function* packetsIn(
         span[1] <= to &&
         !quiet.some((q) => overlaps(q, span))
       ) {
-        yield { at, data: packets[k] ?? new Uint8Array() };
+        yield { at, data: packets[(run.skip ?? 0) + k] ?? new Uint8Array() };
       }
     }
   }
@@ -58,9 +58,6 @@ export interface Labels {
   power: Float64Array;
   probabilities: Float32Array;
 }
-
-// A request whose packets may no longer go to Silero when its turn comes (`label`).
-export class PastLimit extends Error {}
 
 // The VAD worker (services.ts holds the one), started on first use; it holds no process open. `life` counts the
 // workers that ended: a piece left open in one is gone, and is labeled again from its first page.
@@ -112,22 +109,15 @@ export function vadWorker(workerUrl: string) {
 
   return {
     // Labels one piece, after every request before it: Silero runs one call at a time. Its packets are
-    // read when its turn comes (`packetsNow`), so what changed while it waited counts: null refuses it
-    // with PastLimit, and nothing goes.
+    // read when its turn comes (`packetsNow`), so a quiet range that came while it waited counts.
     label(
       req: Omit<LabelRequest, "packets">,
-      packetsNow: () => Packet[] | null
+      packetsNow: () => Packet[]
     ): Promise<Labels | null> {
       const run = chain.then(
         () =>
           new Promise<Labels | null>((resolve, reject) => {
             const packets = packetsNow();
-            if (!packets) {
-              reject(
-                new PastLimit("its audio reaches past what the Mac vouches for")
-              );
-              return;
-            }
             const id = nextId;
             nextId += 1;
             waiting.set(id, { reject, resolve });

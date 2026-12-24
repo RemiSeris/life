@@ -6,7 +6,7 @@ import type { T3Client, T3Instructions } from "../runtimes/t3/t3-client";
 import { T3CallFailed } from "../runtimes/t3/t3-client";
 import type { T3RuntimeDeps } from "../runtimes/t3/t3-runtime";
 import { REAL_T3_RUNTIME_DEPS, t3RuntimesOf } from "../runtimes/t3/t3-runtime";
-import type { T3Projection, T3Run, T3StreamItem } from "../runtimes/t3/t3-wire";
+import type { T3Run, T3StreamItem } from "../runtimes/t3/t3-wire";
 import { T3TurnItem } from "../runtimes/t3/t3-wire";
 
 // Shared scripted T3 runtime test harness for `t3-runtime*.test.ts`.
@@ -32,10 +32,10 @@ export function fakeT3Runtime(
     refuseDispatch?: (c: Record<string, unknown>) => boolean;
     /** T3 refuses the turn's instructions (a later revision held, or no host channel). */
     refuseInstructions?: boolean;
-    /** What a thread's projection adds (its lineage, the tasks it delegated). */
-    threads?: Record<string, Pick<T3Projection, "subagents" | "thread">>;
     /** Override the post-turn prompt-suggestion wait timeout in ms. */
     promptSuggestionWaitMs?: number;
+    /** Override how long the read that keeps a session warm may take. */
+    quietReadLimitMs?: number;
     /** Override the idle settings sync interval in ms. */
     settingsSyncIntervalMs?: number;
   } = {}
@@ -43,6 +43,8 @@ export function fakeT3Runtime(
   const calls: { kind: string; value: Record<string, unknown> }[] = [];
   const instructionsSet: T3Instructions[] = [];
   const listeners = new Map<string, (item: T3Heard) => void>();
+  /** Each thread's runs as last played, which its projection shows. */
+  const runsOf = new Map<string, Map<string, T3Run>>();
   const promptWatchers = new Map<
     string,
     (
@@ -89,7 +91,7 @@ export function fakeT3Runtime(
           .map(listed),
         settings: {
           hostedWebSearchOffThreads: ["life-reads-"],
-          personalHooksAndPlugins: false,
+          personalConfig: false,
           toolHooks: [{ argv: ["guard"], event: "preToolUse" }],
         },
       }),
@@ -146,9 +148,16 @@ export function fakeT3Runtime(
               },
             ],
             providerTurns: [],
-            runs: [],
-            turnItems: [],
-            ...o.threads?.[threadId],
+            runs: [...(runsOf.get(threadId)?.values() ?? [])],
+            subagents: [],
+            turnItems: [
+              {
+                id: "item_0",
+                runId: "run_1",
+                status: "completed",
+                type: "user_message",
+              },
+            ],
           });
     },
     refreshProvider: (instanceId) => {
@@ -194,6 +203,7 @@ export function fakeT3Runtime(
     newId: () => `id_${++n}`,
     prepare: () => Promise.resolve({ mcpServers: {}, toolHooks: [] }),
     promptSuggestionWaitMs: o.promptSuggestionWaitMs,
+    quietReadLimitMs: o.quietReadLimitMs,
     settingsSyncIntervalMs: o.settingsSyncIntervalMs,
     spendingStop: REAL_T3_RUNTIME_DEPS.spendingStop,
     start: () =>
@@ -212,23 +222,24 @@ export function fakeT3Runtime(
     messageId: string,
     status: T3Run["status"],
     ordinal = 1
-  ) =>
+  ) => {
+    const payload: T3Run = {
+      activeAttemptId: "att_1",
+      id: `run_${ordinal}`,
+      ordinal,
+      startedAt: null,
+      status,
+      threadId,
+      userMessageId: messageId,
+    };
+    const runs = runsOf.get(threadId) ?? new Map<string, T3Run>();
+    runsOf.set(threadId, runs.set(payload.id, payload));
     play(threadId, {
-      event: {
-        payload: {
-          activeAttemptId: "att_1",
-          id: `run_${ordinal}`,
-          ordinal,
-          startedAt: null,
-          status,
-          threadId,
-          userMessageId: messageId,
-        },
-        type: "run.updated",
-      },
+      event: { payload, type: "run.updated" },
       kind: "event",
       sequence: 1,
     });
+  };
   const item = (threadId: string, value: Record<string, unknown>) =>
     play(threadId, {
       event: {

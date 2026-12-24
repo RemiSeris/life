@@ -14,9 +14,9 @@ import type {
 } from "../asks/computer-handoff";
 import type { StoredDraft } from "../asks/draft";
 import type { needsShownOf } from "../asks/needs";
+import type { HOW_ASKED, HowAsked } from "../asks/what-waits";
 import type { Party } from "../identity/party";
 import type { AgentHold } from "../matters/held-matters";
-import type { HOW_ASKED, HowAsked } from "../reads/opening-part";
 import type { RefKind } from "../refs/refs";
 import type { PlanStep } from "./request-submission";
 import type {
@@ -35,7 +35,7 @@ import type {
 export interface AnswerClosure {
   /** Whether the tap marks the closed items done or drops them (removing linked to-dos instead of ticking them). */
   action: "done" | "drop";
-  /** The matter affected, when on a matter; null for a lone owner step. */
+  /** The matter affected, when on a matter; null when an agent's card closes a lone owner step. */
   matter: { id: string; name: string } | null;
   /** Whether the whole matter closes, stays open with other open steps, or no matter is involved. */
   matterOutcome: "closes_matter" | "keeps_matter_open" | "no_matter";
@@ -65,14 +65,16 @@ export interface OwnerAnswerOption {
   /** What the option is to his app (`optionRoleOf`), set on the way out. */
   role?: OptionRole;
   runs?: true;
+  /** Opens his computer's screen on his phone and answers nothing. */
+  showsComputer?: true;
   /** A sign-in card's one option his phone's sign-in form answers (`signInByHisWord`), never a tap of his. */
   signsIn?: true;
   takes: "note" | "person" | "person or name" | null;
-  /** Draft reply option where the owner takes over handling the reply himself (`role: "take-over"`): nothing is sent, obligation stays open, Life stops drafting. */
-  takesOver?: true;
+  /** A draft's Discard (`role: "discard"`): nothing is sent, the reply stays owed, and Life asks the same draft again only once a source changes or he asks. */
+  discards?: true;
   /** Internal to `ask_owner_to_unlock_host`'s card, beside `verifiesOwner`: his iPhone app unlocks his computer (Face ID-signed grant) before answering. */
   unlocksHost?: true;
-  /** Internal to `request_owner_face_id`'s card: his iPhone app runs Face ID or passcode before answering with `ownerVerified: true`. */
+  /** Internal to `request_owner_face_id`'s card: his phone app checks it is him (Face ID, a fingerprint or the phone's lock) before answering with `ownerVerified: true`. */
   verifiesOwner?: true;
 }
 
@@ -179,14 +181,6 @@ export const LIFE_OWNER_REQUESTS = {
     ],
     title: "Place a name",
   },
-  "new matter": {
-    context: "Nothing blocks its next step: an agent could move it now.",
-    options: [
-      { icon: "agent", id: "start", label: "Start an agent", takes: null },
-      { icon: "no", id: "dismiss", label: "No agent", takes: null },
-    ],
-    title: "Life found a new matter",
-  },
   "same person": {
     context: "They go by the same whole name; nothing Life holds joins them.",
     options: [
@@ -245,7 +239,6 @@ export type RequestForOwnerKind =
   | "agent question"
   | "ending"
   | "fix"
-  | "new matter"
   | "person"
   | "voice"
   | "your move";
@@ -254,6 +247,8 @@ export interface RequestMatterSummary {
   id: string;
   important?: true;
   name: string;
+  /** The one person or organization the matter is with (`onlyPartyOf`), on a card's own `matter` alone; absent when it is with several, no one, or someone Life only guesses. */
+  onlyParty?: Party;
 }
 
 /**
@@ -309,7 +304,7 @@ export interface RequestForOwner {
   draft: StoredDraft | null;
   /** On a plan card: what its plan was gathered from, one line (the source chip), which opens its `context`; null on a request with none; absent on every other kind. */
   gathered?: { text: string } | null;
-  /** A new matter's goal, the one his Start hands the agent (the question words it too); null for every other kind. */
+  /** A your move's matter's goal, the one his Start hands the agent; null for every other kind. */
   goal: string | null;
   group: RequestForOwnerGroup;
   /** A draft card's chat as his card heads it (`draftHeadOf`): its network and its name; absent on every other check. */
@@ -362,7 +357,7 @@ export interface RequestForOwner {
     observations: number;
     pages: number;
   };
-  /** The sentence the ask is about, as said: a name's own line (verbatim), a guessed person's message its guess rests on, the open step of an ending, the step a new matter began with; null for every other kind. */
+  /** The sentence the ask is about, as said: a name's own line (verbatim), a guessed person's message its guess rests on, the open step of an ending; null for every other kind. */
   said: Said | null;
   /** A request's session, what its "Open in" opens: a registered agent's card, its holder's session now (host's `requestHoldersOf`), never a link it was asked with; any other ask, its first link; absent when none, and on every other kind. */
   session?: string;
@@ -378,7 +373,7 @@ export interface RequestForOwner {
   visual?: VisualBody | null;
   /** A voice's: the people the voice naming guessed (known today), each with why, code's words (`whyOf`), null for a guess made before it; absent on every other kind. */
   voiceGuesses?: { person: Party; why: string | null }[];
-  /** A your move card's: whether it blocks him and whether it is on its matter's page only (`askOfStep`); never on the wire; absent on every other kind. */
+  /** A your move card's: how its matter's gate lets it ask; never on the wire; absent on every other kind. */
   [HOW_ASKED]?: HowAsked;
 }
 
@@ -387,9 +382,9 @@ export type RequestHoldersById = Readonly<
   Record<string, { agent: string; session?: string }>
 >;
 
-/** What registered agents hold, as the inbox reads it from the agent service: a cheap stamp for the key (host's `heldStampOf`), and the facts (`heldByAgents`), read only when the list is read again; null facts when the agent service can't be read then. */
+/** What registered agents hold, as the open requests read it from the agent service: a cheap stamp for the key (host's `heldStampOf`), and the facts (`heldByAgents`), read only when the list is read again; null facts when the agent service can't be read then. */
 export interface HeldRead {
-  /** Each of the open `requestsForOwner` a registered agent asked, as its holder's, with that agent's session now (host's `requestHoldersOf`): given the one list the inbox reads, so a card asked meanwhile is never shown without it. */
+  /** Each of the open `requestsForOwner` a registered agent asked, as its holder's, with that agent's session now (host's `requestHoldersOf`): given the one list the open requests read, so a card asked meanwhile is never shown without it. */
   cardHolders?: (
     requestsForOwner: readonly SubmittedRequestForOwner[]
   ) => RequestHoldersById;

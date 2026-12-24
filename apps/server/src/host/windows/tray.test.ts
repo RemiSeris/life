@@ -3,20 +3,40 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { computerHandoffShownLine } from "../../memory/asks/computer-handoff";
+import type { OverviewAction } from "../../wire/overview";
 import type { IntegrationState } from "../integrations/integration-health";
+import {
+  archiveWhyOf,
+  PHONE_SILENT_WHY,
+} from "../integrations/integration-health";
 import type { Integration } from "../integrations/integrations";
+import { WINDOWS_HOST } from "../platform/host-platform-windows";
+import { SPEECH_NEEDS_SETUP_WHY } from "../processes/voice";
+import { aiNodeOf } from "../status/life-nodes";
+import type { SourcesRead } from "../status/source-nodes";
+import { sourceNodesOf } from "../status/source-nodes";
+import { diagnosticsRecordOf } from "./diagnostics";
+import { overviewActions } from "./overview/overview-actions";
 import { dispatchTrayLine, handleWindowsHandoffClick } from "./supervise";
 import type { TrayUpdateAction } from "./tray";
 import {
   clickOf,
+  failureClickOf,
   handoffAckOf,
   handoffClickOf,
   handoffDismissOf,
+  recordingsPickOf,
   trayMenuOf,
   trayMessageOf,
   trayRowsOf,
   updateActionOf,
+  withFailures,
 } from "./tray";
+
+const NO_DIAGNOSTICS = diagnosticsRecordOf().summary({
+  phonePaired: false,
+  started: false,
+});
 
 /** An integration as the tray sees it, with the parts a test changes. */
 const integration = (o: {
@@ -71,6 +91,250 @@ test("one row per integration that is on, what needs him first, then the list's 
   ]);
 });
 
+/** A made-up integration as Life lists it, in the state a row needs him in. */
+const needing = (
+  id: string,
+  state: IntegrationState,
+  over: Partial<Integration> = {}
+): Integration => ({
+  ...integration({ name: id, state }),
+  id,
+  ...over,
+});
+const gmail = (state: IntegrationState) =>
+  needing("source:gmail", state, { source: "gmail" });
+const pendant = (state: IntegrationState) =>
+  needing("pendant", state, { group: "voice", source: "voice" });
+const whatsapp = (state: IntegrationState, over: Partial<Integration> = {}) =>
+  needing("network:whatsapp", state, {
+    bridgeLinked: true,
+    group: "messaging",
+    source: "whatsapp",
+    ...over,
+  });
+
+/** The button Life's window shows on Windows for the part a row names, from the same integrations. */
+const fixInWindow = (
+  node: string,
+  integrations: Integration[],
+  own: Partial<SourcesRead> = {}
+) => {
+  const now = new Date("2026-12-23T12:00:00.000Z");
+  const engine = { id: "claude", label: "Claude", privacy: "" } as const;
+  const ai = integrations.find((i) => i.id === "ai");
+  const nodes = [
+    ...sourceNodesOf(
+      {
+        bridges: { checking: [], down: [], linked: [] },
+        engine,
+        google: {
+          accounts: [{ address: "me@example.com", valid: true }],
+          short: [],
+        },
+        hidden: [],
+        holdings: new Map(
+          ["gmail", "whatsapp"].map((source) => [
+            source,
+            {
+              count: 3,
+              earliest: "2026-01-01T00:00:00.000Z",
+              noun: "messages" as const,
+            },
+          ])
+        ),
+        host: WINDOWS_HOST,
+        integrations,
+        now,
+        transcriber: "local",
+        ...own,
+      },
+      new Set()
+    ),
+    aiNodeOf({
+      engine,
+      ...(ai && {
+        integration: {
+          isOffline: ai.state === "broken",
+          isWaiting: ai.state === "waiting_on_user",
+        },
+      }),
+      isNew: false,
+      now,
+      zone: "UTC",
+    }),
+  ];
+  return nodes.find((n) => n.id === node)?.action?.does;
+};
+
+/** What Windows did with a press of that button: the setup page it opens, or what it started. */
+const pressOnWindows = async (does: OverviewAction) => {
+  const started: string[] = [];
+  const pressed = await overviewActions({
+    onMutate: undefined,
+    // The supervisor starts only a part it runs.
+    retry: (part) => {
+      started.push(part);
+      return Promise.resolve(SUPERVISED.includes(part));
+    },
+    run: (args) => {
+      started.push(args.join(" "));
+      return Promise.resolve({ code: 0 });
+    },
+    whatsapp: {
+      command: (command) => {
+        started.push(`whatsapp ${command}`);
+        return Promise.resolve(true);
+      },
+      hasArchive: () => true,
+      status: () => ({ qr: "", state: "starting" }),
+    },
+  })(does, new AbortController().signal);
+  return { pressed, started };
+};
+const SUPERVISED = WINDOWS_HOST.supervised({
+  agentService: true,
+  canRunVoiceServer: true,
+}).map((args) => args.join(" "));
+
+test.each<
+  [string, string, Integration[], Partial<SourcesRead>, OverviewAction]
+>([
+  [
+    "a voice server that runs but doesn't answer",
+    "voice",
+    [needing("voice", "broken", { group: "voice" }), pendant("working")],
+    {},
+    { kind: "retry", part: "voice run server" },
+  ],
+  [
+    "speech to text never set up",
+    "voice",
+    [
+      needing("voice", "broken", {
+        group: "voice",
+        why: SPEECH_NEEDS_SETUP_WHY.cloudChosen,
+      }),
+      pendant("working"),
+    ],
+    {},
+    { kind: "page", page: "langs" },
+  ],
+  [
+    "an unreadable archive he hid from memory",
+    "gmail",
+    [gmail("broken")],
+    { hidden: ["gmail"] },
+    { kind: "retry", part: "archive" },
+  ],
+  [
+    "an unreadable Gmail archive, a row setup hides",
+    "gmail",
+    [{ ...gmail("broken"), isHiddenInSetup: true }],
+    {},
+    { kind: "retry", part: "archive" },
+  ],
+  [
+    "an unreadable WhatsApp archive",
+    "whatsapp",
+    [whatsapp("broken", { why: archiveWhyOf("network:whatsapp") })],
+    { bridges: { checking: [], down: ["whatsapp"], linked: [] } },
+    { kind: "retry", part: "archive" },
+  ],
+  [
+    "WhatsApp's connection down",
+    "whatsapp",
+    [whatsapp("broken")],
+    {
+      bridges: { checking: [], down: ["whatsapp"], linked: ["whatsapp"] },
+    },
+    { kind: "retry", part: "whatsapp" },
+  ],
+  [
+    "WhatsApp signed out",
+    "whatsapp",
+    [
+      whatsapp("waiting_on_user", {
+        requirements: [{ done: false, kind: "sign_in", with: "network" }],
+      }),
+    ],
+    {},
+    { account: null, kind: "sign_in", with: "whatsapp" },
+  ],
+  [
+    "Google signed out",
+    "gmail",
+    [needing("google", "waiting_on_user"), gmail("working")],
+    {
+      google: {
+        accounts: [{ address: "me@example.com", valid: false }],
+        short: [],
+      },
+    },
+    { account: "me@example.com", kind: "sign_in", with: "google" },
+  ],
+  [
+    "the AI's missing key",
+    "ai",
+    [
+      needing("ai", "waiting_on_user", {
+        group: "ai",
+        requirements: [
+          { done: false, kind: "key", name: "API key", opens: "" },
+        ],
+      }),
+    ],
+    {},
+    { kind: "page", page: "ai" },
+  ],
+  [
+    "the AI signed out",
+    "ai",
+    [
+      needing("ai", "waiting_on_user", {
+        group: "ai",
+        requirements: [{ done: false, kind: "sign_in", with: "claude" }],
+      }),
+    ],
+    {},
+    { kind: "page", page: "ai" },
+  ],
+])(
+  "%s: its row opens Life's window, which fixes it",
+  async (_, node, list, own, fix) => {
+    expect(trayRowsOf(list)[0]?.opensLife).toBe(true);
+    expect(fixInWindow(node, list, own)).toEqual(fix);
+    const { pressed, started } = await pressOnWindows(fix);
+    expect(pressed.why).toBeUndefined();
+    expect(pressed.page !== undefined || started.length > 0).toBe(true);
+  }
+);
+
+test("a row Life's window can't fix opens nothing, nor does one that works", () => {
+  const opens = (...list: Integration[]) => trayRowsOf(list)[0]?.opensLife;
+  const health = needing("source:apple-health", "broken", {
+    isHiddenInSetup: true,
+    source: "apple-health",
+  });
+  const phoneSilent = { ...pendant("broken"), why: PHONE_SILENT_WHY };
+  expect(opens(needing("payments", "broken", { isHiddenInSetup: true }))).toBe(
+    undefined
+  );
+  expect(opens(needing("source:git", "broken", { source: "git" }))).toBe(
+    undefined
+  );
+  expect(opens(health)).toBeUndefined();
+  expect(opens(phoneSilent)).toBeUndefined();
+  expect(fixInWindow("voice", [phoneSilent])).toBeUndefined();
+  // Google for the calendar alone: the window shows Google only on its Gmail.
+  expect(opens(needing("google", "waiting_on_user"), gmail("off"))).toBe(
+    undefined
+  );
+  expect(opens(whatsapp("working"))).toBeUndefined();
+  expect(opens(needing("ai", "connecting"))).toBeUndefined();
+  const script = readFileSync(join(import.meta.dir, "tray.ps1"), "utf-8");
+  expect(script).toContain("elseif (Prop $row 'opensLife')");
+});
+
 test("the icon carries the flag's dot while anything is broken, even one that is off", () => {
   const working = [integration({ name: "Google", state: "working" })];
   expect(trayMenuOf(working).broken).toBe(false);
@@ -82,7 +346,7 @@ test("the icon carries the flag's dot while anything is broken, even one that is
   expect(trayMenuOf(broken)).toEqual({
     broken: true,
     rows: [
-      { dot: "broken", line: "Not answering", text: "Voice" },
+      { dot: "broken", line: "Not answering", opensLife: true, text: "Voice" },
       { dot: "ok", text: "Google" },
     ],
   });
@@ -93,20 +357,115 @@ test("the icon carries the flag's dot while anything is broken, even one that is
   ).toBe(false);
 });
 
-test("the menu the tray reads is one JSON line, and its clicks are the four it knows", () => {
+test("the menu the tray reads is one JSON line, and its clicks are the ones it knows", () => {
   const menu = trayMenuOf([integration({ name: "Google", state: "working" })]);
-  expect(trayMessageOf(menu)).toBe(
-    '{"broken":false,"rows":[{"dot":"ok","text":"Google"}]}'
-  );
+  const message = trayMessageOf(menu, NO_DIAGNOSTICS);
+  expect(message).not.toContain("\n");
+  expect(JSON.parse(message)).toEqual({ ...menu, diagnostics: NO_DIAGNOSTICS });
   expect(clickOf('{"click":"pair-an-app"}')).toBe("pair-an-app");
   expect(clickOf('{"click":"set-up-life"}')).toBe("set-up-life");
+  expect(clickOf('{"click":"open-life"}')).toBe("open-life");
   expect(clickOf('{"click":"quit"}')).toBe("quit");
   expect(clickOf('{"click":"agent-accounts"}')).toBe("agent-accounts");
+  expect(clickOf('{"click":"teach-your-voice"}')).toBe("teach-your-voice");
   // A step `tray.ps1` never writes is not one of its clicks.
   expect(clickOf('{"click":"setup"}')).toBeUndefined();
+  expect(clickOf('{"click":"step:langs"}')).toBeUndefined();
   // A child's own output is never a click.
   expect(clickOf("Compiling…")).toBeUndefined();
   expect(clickOf('{"click":"rm -rf"}')).toBeUndefined();
+});
+
+test("Life's own failures sit after the handed-off steps, in the Mac's order, and flag the icon", () => {
+  const menu = trayMenuOf(
+    [integration({ name: "Google", state: "working" })],
+    [
+      {
+        acknowledgedAt: null,
+        action: { kind: "none" as const },
+        id: "fix:sample",
+        requestedAt: "2026-12-18T14:00:00.000Z",
+        title: "Sample step",
+      },
+    ]
+  );
+  expect(withFailures(menu, [])).toBe(menu);
+  const failing = withFailures({ ...menu, broken: false }, [
+    { canRetry: true, id: "nightly", reason: "Night" },
+    { canDismiss: true, id: "voiceExport", reason: "Export" },
+    { canRetry: true, id: "gateway", reason: "Gateway" },
+    { canRetry: true, id: "integrations", reason: "Connections" },
+    { canRetry: true, id: "app", reason: "App" },
+  ]);
+  expect(failing.broken).toBe(true);
+  expect(failing.rows.map((row) => row.text)).toEqual([
+    "Sample step",
+    "App",
+    "Connections",
+    "Gateway",
+    "Export",
+    "Night",
+    "Google",
+  ]);
+  expect(failing.rows[4]).toEqual({
+    dot: "broken",
+    failure: { canDismiss: true, id: "voiceExport" },
+    text: "Export",
+  });
+});
+
+test("Try again and Dismiss name one failure, and nothing else is a failure's click", () => {
+  expect(failureClickOf('{"click":"failure-retry:voice run server"}')).toEqual({
+    action: "retry",
+    id: "voice run server",
+  });
+  expect(failureClickOf('{"click":"failure-dismiss:voiceImport"}')).toEqual({
+    action: "dismiss",
+    id: "voiceImport",
+  });
+  expect(failureClickOf('{"click":"failure-retry:"}')).toBeUndefined();
+  expect(failureClickOf('{"click":"failure-stop:gateway"}')).toBeUndefined();
+  expect(failureClickOf('{"click":"quit"}')).toBeUndefined();
+});
+
+test("a recordings folder is a full Windows path with one of two actions, its letters kept", () => {
+  const line = (recordings: unknown) => JSON.stringify({ recordings });
+  expect(
+    recordingsPickOf(
+      String.raw`{"recordings":{"action":"import","path":"D:\\Caf\u00e9 copies"}}`
+    )
+  ).toEqual({ action: "import", path: String.raw`D:\Café copies` });
+  expect(
+    recordingsPickOf(line({ action: "export", path: "--help" }))
+  ).toBeUndefined();
+  expect(
+    recordingsPickOf(line({ action: "delete", path: String.raw`D:\Copies` }))
+  ).toBeUndefined();
+  expect(recordingsPickOf("not json")).toBeUndefined();
+});
+
+test("Imports and Voice sit before AI accounts, the words both menus share in the Mac's own, off while recordings run", () => {
+  const script = readFileSync(join(import.meta.dir, "tray.ps1"), "utf-8");
+  const mac = readFileSync(
+    join(import.meta.dir, "../../../../mac/Sources/LifeApp/MenuBar.swift"),
+    "utf-8"
+  );
+  // The Mac imports from Life's window. Windows keeps its menu: a web page can't give Life a folder.
+  expect(script).toContain('ToolStripMenuItem("Imports")');
+  expect(script).toContain('ToolStripMenuItem("Voice recordings"');
+  for (const label of ["Voice", "Export recordings", "Try again", "Dismiss"]) {
+    expect(script).toContain(`"${label}"`);
+    expect(mac).toMatch(new RegExp(`"${label}…?"`, "u"));
+  }
+  expect(script.indexOf('("Open Life")')).toBeLessThan(
+    script.indexOf("  AddRecordings (")
+  );
+  expect(script.indexOf("  AddRecordings (")).toBeLessThan(
+    script.indexOf('("AI accounts"')
+  );
+  expect(script.match(/\.Enabled = -not \$running/gu)).toHaveLength(2);
+  // Windows never downloads the search model, so its tray shows no download of it.
+  expect(script).not.toContain("semantic search");
 });
 
 test("S6 Windows tray: handed-off steps sit first with flag dot and broken badge, and ack/click lines parse cleanly", () => {
@@ -153,7 +512,14 @@ test("S6 Windows supervisor wiring: tray lines dispatch clicks, acks, and dismis
   const handoffClicks: string[] = [];
   const handoffDismisses: string[] = [];
   const updateActions: TrayUpdateAction[] = [];
+  const others: unknown[] = [];
   const handlers = {
+    onFailureClick: (click: unknown) => {
+      others.push(click);
+    },
+    onRecordingsPick: (pick: unknown) => {
+      others.push(pick);
+    },
     onClick: (c: string) => {
       clicks.push(c);
     },
@@ -172,6 +538,11 @@ test("S6 Windows supervisor wiring: tray lines dispatch clicks, acks, and dismis
   };
 
   dispatchTrayLine('{"click":"pair-an-app"}', handlers);
+  dispatchTrayLine('{"click":"failure-retry:nightly"}', handlers);
+  dispatchTrayLine(
+    '{"recordings":{"action":"export","path":"D:\\\\Copies"}}',
+    handlers
+  );
   dispatchTrayLine('{"ack":["setup:backup"]}', handlers);
   dispatchTrayLine('{"click":"handoff:setup:backup"}', handlers);
   dispatchTrayLine('{"click":"handoff-dismiss:setup:backup"}', handlers);
@@ -185,6 +556,10 @@ test("S6 Windows supervisor wiring: tray lines dispatch clicks, acks, and dismis
   );
 
   expect(clicks).toEqual(["pair-an-app"]);
+  expect(others).toEqual([
+    { action: "retry", id: "nightly" },
+    { action: "export", path: "D:\\Copies" },
+  ]);
   expect(acks).toEqual([["setup:backup"]]);
   expect(handoffClicks).toEqual(["setup:backup"]);
   expect(handoffDismisses).toEqual(["setup:backup"]);
@@ -252,8 +627,9 @@ test("Windows tray update offer serializes cleanly and updateActionOf validates 
     }
   );
   expect(menu.broken).toBe(false);
-  expect(JSON.parse(trayMessageOf(menu))).toEqual({
+  expect(JSON.parse(trayMessageOf(menu, NO_DIAGNOSTICS))).toEqual({
     broken: false,
+    diagnostics: NO_DIAGNOSTICS,
     rows: [{ dot: "ok", text: "Google" }],
     update: {
       notes: "Faster startup\nSafer prompts",
@@ -300,7 +676,14 @@ test("Windows tray update offer serializes cleanly and updateActionOf validates 
 test("tray.ps1 stays ASCII-safe, nonblocking, guards hidden-launch ShowWindow visibility, and exposes the native update prompt UIA contract", () => {
   const script = readFileSync(join(import.meta.dir, "tray.ps1"), "utf-8");
   expect(Array.from(script).every((ch) => ch.charCodeAt(0) < 128)).toBe(true);
-  expect(script).not.toContain("ShowDialog(");
+  // The one modal window, the folder's, runs on a thread of its own: never on the menu's.
+  const folder = script.slice(
+    script.indexOf("public static class LifeFolder"),
+    script.indexOf("public static class LifeStdin")
+  );
+  expect(folder).toContain("ApartmentState.STA");
+  expect(folder).toContain("t.IsBackground = true");
+  expect(script.replace(folder, "")).not.toContain("ShowDialog(");
   expect(script).not.toContain("MessageBox");
   for (const token of [
     '"LifeUpdatePrompt"',
@@ -340,6 +723,71 @@ test("tray.ps1 stays ASCII-safe, nonblocking, guards hidden-launch ShowWindow vi
   );
   expect(platform).not.toContain("ShowBalloonTip");
   expect(platform).not.toContain("handoff");
+});
+
+test("Save diagnostics saves the supervisor's last fixed summary itself, never a log, and says when it couldn't", () => {
+  const script = readFileSync(join(import.meta.dir, "tray.ps1"), "utf-8");
+  const copy = script.slice(
+    script.indexOf("function CopyDiagnostics"),
+    script.indexOf("function AddDiagnostics")
+  );
+  expect(copy).toContain("'setup-summary.json'");
+  expect(copy).toContain("'setup-events.json'");
+  expect(copy).toContain("supervisorFrozen");
+  expect(copy).toContain('"t save diagnostics."');
+  expect(copy).toContain("ShowBalloonTip(");
+  expect(copy).not.toContain("$Logs");
+  expect(copy).not.toContain("Get-ChildItem");
+  expect(script).not.toContain("CheckLog");
+});
+
+test("the diagnostics summary holds fixed words alone: no name, address, reason or error text", () => {
+  const record = diagnosticsRecordOf();
+  record.stage("started", "ok");
+  record.stage("minute", "failed");
+  record.integrations([
+    {
+      ...integration({
+        name: "Avery’s notes",
+        state: "broken",
+        why: "C:\\Users\\Avery is unreadable",
+      }),
+      id: "source:notes",
+    },
+    {
+      ...integration({ name: "Google", state: "working" }),
+      id: "google:avery@example.com",
+    },
+  ]);
+  const saved = record.summary({ phonePaired: false, started: true });
+  expect(saved.summary).toMatchObject({
+    activeFailureIds: ["minute"],
+    integrations: [
+      {
+        group: "sources",
+        id: "source:notes",
+        needsSignIn: false,
+        state: "broken",
+      },
+    ],
+    phonePaired: false,
+    platform: "windows",
+    schemaVersion: 1,
+    started: true,
+  });
+  expect(saved.events.map((e) => [e.operation, e.outcome])).toEqual([
+    ["started", "ok"],
+    ["minute", "failed"],
+  ]);
+  expect(JSON.stringify(saved)).not.toMatch(/avery|users|unreadable/iu);
+  // The next minute tries again: what failed before it is an event, no longer a failure now.
+  record.minute();
+  for (let i = 0; i < 150; i += 1) {
+    record.stage("menu_told", "ok");
+  }
+  const later = record.summary({ phonePaired: true, started: true });
+  expect(later.summary.activeFailureIds).toEqual([]);
+  expect(later.events).toHaveLength(100);
 });
 
 test("check-windows-update.ps1 preserves full real-UI consent proof and captures tray window and log diagnostics on failure", () => {

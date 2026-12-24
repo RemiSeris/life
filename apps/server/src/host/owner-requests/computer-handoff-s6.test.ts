@@ -18,6 +18,7 @@ import {
 } from "../../core/imessage-automation";
 import { LIFE_STATE_DIR, TEST_SHARES_COPY } from "../../core/paths";
 import { HOME } from "../../core/platform";
+import { readSettings, setSettings } from "../../core/settings";
 import { ACCESS_STATUSES } from "../../memory/asks/access";
 import {
   COMPUTER_HANDOFFS,
@@ -25,29 +26,29 @@ import {
   readComputerHandoffs,
 } from "../../memory/asks/computer-handoff";
 import { recordCorrection } from "../../memory/corrections/record-corrections";
-import { forgetSignIn } from "../../memory/owner-requests/fix-owner-requests";
+import { submitOwnerRequest } from "../../memory/needs-owner/submit-owner-request";
 import { STALE_OWNER_REQUEST } from "../../memory/owner-requests/owner-request-version";
-import { submitOwnerRequest } from "../../memory/owner-requests/submit-owner-request";
 import { OWNER_REQUESTS } from "../../memory/owner-requests/submitted-request-events";
 import { CORRECTIONS } from "../../memory/store/memory-paths";
 import { BRIDGES } from "../../sources/matrix/matrix-homeserver";
 import { LOCAL_PORT } from "../connector/connector-http";
 import { keyRefusal, localKey } from "../connector/local-key";
+import { forgetSignIn } from "../health/networks-to-sign-in";
 import { createStatusReads } from "../http/status-reads";
+import { readPendingOwnerRequests } from "../open-requests/open-requests";
 import {
   acknowledgeComputerHandoffs,
   putComputerHandoff,
   readComputerHandoffsReply,
-} from "../setup/computer-handoffs";
+} from "../platform/computer-handoffs";
 import {
   checkMessagesAutomation,
   readAccessNow,
   startMessagesAutomationCheck,
-} from "../setup/mac-access";
+} from "../platform/mac-access";
 import { openComputerHandoffAction } from "../setup/open-computer-handoff";
 import { answerWithResult } from "./answer-result";
 import { lookAtMac, lookForAccessDone } from "./done-seen";
-import { readPendingOwnerRequests } from "./inbox";
 
 // End-to-end consumer proof for Vertical 1 S6 PR 1:
 // 1. `done-seen.ts` and phone `checkMessagesAutomation` never open permission prompts or System Settings by themselves.
@@ -87,7 +88,9 @@ const ALL_DONE = {
   automation: "done",
   calendars: "done",
   contacts: "done",
+  microphone: "done",
   photos: "done",
+  screen_recording: "done",
 };
 
 const callAnswer = (
@@ -110,12 +113,16 @@ const callAnswer = (
 const readCards = async () => {
   const res = await readPendingOwnerRequests(50, { his: true });
   if ("unchanged" in res) {
-    throw new Error("expected full inbox");
+    throw new Error("expected full read");
   }
   return res.requestsForOwner;
 };
 
+// Only an app he uses asks to be signed in again (`wantsSignIn`).
+const { sources } = readSettings();
+
 beforeEach(() => {
+  setSettings({ sources: [...new Set([...sources, "messenger" as const])] });
   rmSync(OWNER_REQUESTS, { force: true });
   rmSync(ACCESS_STATUSES, { force: true });
   rmSync(COMPUTER_HANDOFFS, { force: true });
@@ -138,6 +145,7 @@ afterEach(() => {
 });
 
 afterAll(() => {
+  setSettings({ sources });
   rmSync(OWNER_REQUESTS, { force: true });
   rmSync(ACCESS_STATUSES, { force: true });
   rmSync(COMPUTER_HANDOFFS, { force: true });
@@ -185,10 +193,11 @@ test("S6 PR 1 end-to-end: Show on my computer only puts permission steps in Life
   );
   const openAccessCard = beforeCards.find((c) => c.ref === accessCard.id);
   if (!(messengerCard && openAccessCard)) {
-    throw new Error("expected fix and access cards in inbox");
+    throw new Error("expected fix and access cards");
   }
 
-  expect(messengerCard.options.map((o) => o.role)).toEqual(["later"]);
+  // Only the fix ends it: no Later on broken setup.
+  expect(messengerCard.options).toEqual([]);
   expect(messengerCard.context).not.toContain("computer");
   expect(messengerCard.desktopSurface).toBeUndefined();
   expect(openAccessCard.options[0]).toMatchObject({
@@ -650,7 +659,7 @@ test("S6 long-poll clamp, abort, in-process wake, and cross-process wake + file-
 
   // 3. Cross-process write wakes long poll promptly, and concurrent multi-process writes lose no entries.
   const writerCode = `
-    const { putComputerHandoff } = await import(${JSON.stringify(join(process.cwd(), "apps/server/src/host/setup/computer-handoffs.ts"))});
+    const { putComputerHandoff } = await import(${JSON.stringify(join(process.cwd(), "apps/server/src/host/platform/computer-handoffs.ts"))});
     const id = process.argv[1];
     const count = Number(process.argv[2] ?? "1");
     for (let i = 0; i < count; i += 1) {
