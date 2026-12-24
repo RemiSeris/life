@@ -176,12 +176,12 @@ public enum CaptureTimeline {
                     if jump > silenceFillMillis + step { pending.insert(.timeGap) }
                     // A late ring page can sort before an earlier Omi live recording. Do not carry its
                     // end into that independent clock. Jitter still joins packets back to back.
-                    if jump < -(continuityToleranceMillis + step), steppedBack {
+                    let independent =
+                        independentBandWidth.map { width in
+                            prior.pages.upperBound / width != page.index / width
+                        } ?? false
+                    if jump < -(continuityToleranceMillis + step), steppedBack || independent {
                         pending.insert(.overlap)
-                        let independent =
-                            independentBandWidth.map { width in
-                                prior.pages.upperBound / width != page.index / width
-                            } ?? false
                         if !independent { start = end }
                     } else if jump <= continuityToleranceMillis + step {
                         start = end
